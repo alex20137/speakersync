@@ -150,7 +150,11 @@ final class RenderState {
     static let processingLatency = fftN
     static var maxDelayFrames: Int { ringSize - 2 * maxFrames - fftN }
 
-    enum Source: Int32 { case tap = 0, file = 1, noise = 2, silence = 3, orbit = 4 }
+    enum Source: Int32 { case tap = 0, file = 1, noise = 2, silence = 3, orbit = 4, multichannel = 5 }
+    static let maxInputChannels = 16
+
+    /// What a discrete surround input channel is.
+    enum ChannelKind: Int32 { case unused = 0, speaker = 1, lfe = 2, overhead = 3 }
 
     private let mask = RenderState.ringSize - 1
     private let mv = UpmixLayout.maxVirtual
@@ -247,6 +251,22 @@ final class RenderState {
     private var filePos = 0
     var filePlaying = true
 
+    // Discrete multichannel input (5.1 / 7.1 / 7.1.4 from a virtual surround device)
+    /// Index of the first input buffer belonging to the surround device (-1 = none).
+    var surroundInputBuffer = -1
+    private let mcIn = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxInputChannels * RenderState.maxFrames)
+    let chAzimuth = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxInputChannels)
+    let chKind = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxInputChannels)
+    let chGain = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxInputChannels)
+    var chCount = 0
+    /// Per input channel level (UI reads) — shows whether an app is really sending surround.
+    let inChPeak = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxInputChannels)
+    private let mix = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxInputChannels * UpmixLayout.maxVirtual)
+    private var silentSurroundFrames = 0
+    /// True while non-front channels carry signal: render them discretely instead of upmixing L/R.
+    private(set) var discreteActive = false
+    private var wasDiscrete = false
+
     init() {
         func alloc(_ n: Int) -> UnsafeMutablePointer<Float> {
             let p = UnsafeMutablePointer<Float>.allocate(capacity: n)
@@ -278,7 +298,24 @@ final class RenderState {
         for p in [targetDelay, curDelay, calibOrder] { p.initialize(repeating: 0, count: RenderState.maxSlots) }
         slotChannels.initialize(repeating: 2, count: RenderState.maxSlots)
         chirp.initialize(to: 0)
+        mcIn.initialize(repeating: 0, count: RenderState.maxInputChannels * RenderState.maxFrames)
+        for p in [chAzimuth, chGain, inChPeak] { p.initialize(repeating: 0, count: RenderState.maxInputChannels) }
+        chKind.initialize(repeating: 0, count: RenderState.maxInputChannels)
+        mix.initialize(repeating: 0, count: RenderState.maxInputChannels * UpmixLayout.maxVirtual)
         configureBass()
+    }
+
+    /// Positions of the discrete input channels (UI thread).
+    func setDiscreteChannels(_ chans: [(azimuth: Double, kind: ChannelKind, gain: Float)]) {
+        let n = min(chans.count, RenderState.maxInputChannels)
+        for j in 0..<RenderState.maxInputChannels {
+            if j < n {
+                chAzimuth[j] = Float(chans[j].azimuth); chKind[j] = chans[j].kind.rawValue; chGain[j] = chans[j].gain
+            } else {
+                chKind[j] = ChannelKind.unused.rawValue
+            }
+        }
+        chCount = n
     }
 
     private func configureBass() {
@@ -385,7 +422,15 @@ final class RenderState {
         var ip: Float = 0
         let invN = 1 / Float(n)
         let hop = RenderState.hop
-        for i in 0..<n {
+        let discrete = source == .multichannel && discreteActive
+        if discrete {
+            renderDiscrete(lay, n, m0, mt)
+        } else if wasDiscrete {
+            // Back to upmixing: drop stale overlap-add state.
+            ola.update(repeating: 0, count: mv * N)
+        }
+        wasDiscrete = discrete
+        for i in 0..<n where !discrete {
             let g = m0 + (mt - m0) * Float(i) * invN
             let sl = scratchL[i], sr = scratchR[i]
             ip = max(ip, abs(sl), abs(sr))
@@ -400,6 +445,7 @@ final class RenderState {
             }
         }
         masterCur = mt
+        if discrete { for j in 0..<chCount { ip = max(ip, inChPeak[j]) } }
         inputPeak = max(ip, inputPeak * 0.8)
 
         let now = frameCounter
@@ -565,6 +611,47 @@ final class RenderState {
         }
     }
 
+    // MARK: Discrete surround
+
+    /// Real 5.1 / 7.1 / 7.1.4 input: every channel already has a direction, so just pan each one
+    /// to its standard angle across the real speakers (no guessing, no FFT).
+    private func renderDiscrete(_ lay: UpmixLayout, _ n: Int, _ m0: Float, _ mt: Float) {
+        let V = lay.count
+        guard V > 0 else { inCount += Int64(n); return }
+        let spread = 1 / Float(V).squareRoot()
+        for j in 0..<chCount {
+            let kind = chKind[j]
+            for v in 0..<V {
+                var g: Float = 0
+                if kind == ChannelKind.speaker.rawValue {
+                    g = lay.pan[Int(azIndex(chAzimuth[j])) * mv + v] * chGain[j]
+                } else if kind == ChannelKind.lfe.rawValue {
+                    g = 1.4 * spread * chGain[j]          // LFE to every speaker (bass management)
+                } else if kind == ChannelKind.overhead.rawValue {
+                    g = spread * chGain[j]
+                }
+                mix[j * mv + v] = g
+            }
+        }
+        let invN = 1 / Float(n)
+        let maxF = RenderState.maxFrames
+        for i in 0..<n {
+            let g = m0 + (mt - m0) * Float(i) * invN
+            let idx = Int(inCount) & mask
+            for v in 0..<V {
+                var acc: Float = 0
+                for j in 0..<chCount { acc += mix[j * mv + v] * mcIn[j * maxF + i] }
+                vring[v * RenderState.ringSize + idx] = acc * g
+            }
+            // Keep the upmixer's history fresh so switching back is seamless.
+            let w = Int(inCount & Int64(N - 1))
+            inHistL[w] = mcIn[i] * g
+            inHistR[w] = mcIn[maxF + i] * g
+            inCount += 1
+        }
+        hopCounter = 0
+    }
+
     // MARK: Sources
 
     @inline(__always)
@@ -613,6 +700,42 @@ final class RenderState {
                 }
             }
             os_unfair_lock_unlock(fileLock)
+        case .multichannel:
+            let inp = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
+            let bi = surroundInputBuffer
+            let maxF = RenderState.maxFrames
+            guard bi >= 0, inp.count > bi, let d = inp[bi].mData else {
+                scratchL.update(repeating: 0, count: n)
+                scratchR.update(repeating: 0, count: n)
+                mcIn.update(repeating: 0, count: RenderState.maxInputChannels * maxF)
+                return
+            }
+            let ch = Int(inp[bi].mNumberChannels)
+            let p = d.assumingMemoryBound(to: Float.self)
+            let m = min(n, Int(inp[bi].mDataByteSize) / MemoryLayout<Float>.size / max(ch, 1))
+            var surroundEnergy: Float = 0
+            for j in 0..<RenderState.maxInputChannels {
+                let dst = mcIn + j * maxF
+                var pk: Float = 0
+                if j < ch {
+                    for i in 0..<m { let x = p[i * ch + j]; dst[i] = x; pk = max(pk, abs(x)) }
+                    if m < n { (dst + m).update(repeating: 0, count: n - m) }
+                } else {
+                    dst.update(repeating: 0, count: n)
+                }
+                inChPeak[j] = max(pk, inChPeak[j] * 0.85)
+                // Anything beyond front L/R (center, surrounds, heights) means real surround content.
+                if j >= 2 && j < chCount && chKind[j] != ChannelKind.unused.rawValue { surroundEnergy = max(surroundEnergy, pk) }
+            }
+            scratchL.update(from: mcIn, count: n)
+            scratchR.update(from: mcIn + maxF, count: n)
+            if surroundEnergy > 3e-4 {          // about -70 dBFS
+                silentSurroundFrames = 0
+                discreteActive = true
+            } else {
+                silentSurroundFrames += n
+                if silentSurroundFrames > Int(1.5 * sampleRate) { discreteActive = false }
+            }
         case .noise, .orbit:
             for i in 0..<n {
                 let v = nextPink() * 0.5

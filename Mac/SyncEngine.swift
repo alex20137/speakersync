@@ -17,6 +17,8 @@ final class SyncEngine {
         case none
         case system
         case process(AudioObjectID)
+        /// Read discrete channels from another device's input (e.g. BlackHole set up as 7.1.4).
+        case device(String)
     }
 
     struct EngineError: LocalizedError {
@@ -54,7 +56,10 @@ final class SyncEngine {
 
         // 2. Process tap for system / app audio.
         var tapUUID: String?
-        if capture != .none {
+        var surroundUID: String?
+        if case .device(let uid) = capture {
+            surroundUID = uid
+        } else if capture != .none {
             let desc: CATapDescription
             if case .process(let obj) = capture {
                 desc = CATapDescription(stereoMixdownOfProcesses: [obj])
@@ -85,10 +90,14 @@ final class SyncEngine {
 
         // 3. Private aggregate device: clock speaker first, others drift-compensated.
         let ordered = [clock] + slots.filter { $0.uid != clock.uid }
-        let subs: [[String: Any]] = ordered.map { d in
+        var subs: [[String: Any]] = ordered.map { d in
             [kAudioSubDeviceUIDKey: d.uid,
              kAudioSubDeviceDriftCompensationKey: d.uid == clock.uid ? 0 : 1]
         }
+        if let surroundUID, !ordered.contains(where: { $0.uid == surroundUID }) {
+            subs.append([kAudioSubDeviceUIDKey: surroundUID, kAudioSubDeviceDriftCompensationKey: 1])
+        }
+        let expectedSubs = subs.count
         var desc: [String: Any] = [
             kAudioAggregateDeviceNameKey: "SpeakerSync Engine",
             kAudioAggregateDeviceUIDKey: "\(Self.aggregateUIDPrefix).\(UUID().uuidString)",
@@ -114,7 +123,7 @@ final class SyncEngine {
         var active: [AudioObjectID] = []
         for _ in 0..<20 {
             active = CA.ids(agg, CA.addr(kAudioAggregateDevicePropertyActiveSubDeviceList))
-            if active.count >= ordered.count { break }
+            if active.count >= expectedSubs { break }
             Thread.sleep(forTimeInterval: 0.05)
         }
         CA.setNominalRate(agg, rate)
@@ -130,10 +139,18 @@ final class SyncEngine {
         rs.configure(sampleRate: sampleRate)
         var b = 0
         var subInputStreams = 0
+        var surroundStreams = 0..<0
         var mapped = Set<Int>()
+        rs.surroundInputBuffer = -1
         for sub in active {
             let uid = CA.uid(sub) ?? ""
             let slot = slots.firstIndex { $0.uid == uid } ?? -1
+            if uid == surroundUID {
+                let n = CA.streamChannelCounts(sub, scope: kAudioObjectPropertyScopeInput).count
+                rs.surroundInputBuffer = subInputStreams
+                surroundStreams = subInputStreams..<(subInputStreams + n)
+                subInputStreams += n
+            }
             let outStreams = CA.streamChannelCounts(sub, scope: kAudioObjectPropertyScopeOutput)
             var offset = 0
             for chs in outStreams {
@@ -147,7 +164,9 @@ final class SyncEngine {
             if slot >= 0 {
                 rs.slotChannels[slot] = Int32(max(offset, 1))
                 mapped.insert(slot)
-                subInputStreams += CA.streamChannelCounts(sub, scope: kAudioObjectPropertyScopeInput).count
+                if uid != surroundUID {
+                    subInputStreams += CA.streamChannelCounts(sub, scope: kAudioObjectPropertyScopeInput).count
+                }
             }
         }
         rs.bufferCount = min(b, RenderState.maxBuffers)
@@ -171,7 +190,9 @@ final class SyncEngine {
         // hands-free mode). Only the tap's input stream stays on.
         let totalInputs = CA.ids(agg, CA.addr(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput)).count
         if totalInputs > 0 {
-            Self.setInputStreamUsage(agg, pid, (0..<totalInputs).map { $0 >= subInputStreams && tapUUID != nil })
+            Self.setInputStreamUsage(agg, pid, (0..<totalInputs).map {
+                ($0 >= subInputStreams && tapUUID != nil) || surroundStreams.contains($0)
+            })
         }
 
         let startErr = AudioDeviceStart(agg, pid)

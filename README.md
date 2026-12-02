@@ -58,6 +58,24 @@ infers direction from the stereo image, the way receivers do with "Dolby Surroun
 Defaults: built-in speakers → Center (used as an L/R pair), anything named JBL/Go 4 → Front Left,
 Spark → Front Right.
 
+## Real surround input (5.1 / 7.1 / Dolby Atmos)
+
+Apps never get the raw Dolby stream on a Mac. macOS decodes it and renders it for whatever speaker
+layout the output device reports. SpeakerSync uses this:
+
+1. Install the free virtual driver BlackHole 16ch: `brew install --cask blackhole-16ch`.
+2. In SpeakerSync pick **Source › Surround input › BlackHole 16ch** and a format (5.1, 7.1, 7.1.4).
+   SpeakerSync sets BlackHole's speaker layout for you (what Audio MIDI Setup › Configure Speakers
+   does) and switches the Mac's output to it while playing. It switches back when you stop or quit.
+3. Each discrete channel is placed at its standard angle (C 0°, L/R ±30°, side ±90°, rear ±145°)
+   across your real speakers. LFE goes to every speaker. With 7.1.4, the height channels fold onto
+   the matching ear-level direction.
+4. Per-channel meters show what's really arriving. If only L/R carry sound, it automatically falls
+   back to the 3D upmixer.
+
+Netflix in a browser often sends only stereo on macOS. The Apple TV and Music apps are the reliable
+sources for Atmos.
+
 ## Build & run
 
 Requirements: Xcode 16+ (built with Xcode 27), macOS 14.4+, iOS 17+.
@@ -93,7 +111,7 @@ open build/Release/SpeakerSync.app
 
 ```bash
 ./Tests/run-analyzer-test.sh   # calibration math: recovers offsets within 0.1 ms, even with strong reflections
-./Tests/run-render-test.sh     # renderer: sample-exact reconstruction/delays + 3D steering checks
+./Tests/run-render-test.sh     # renderer: sample-exact delays, 3D steering, discrete 7.1 routing
 ```
 
 ## Layout

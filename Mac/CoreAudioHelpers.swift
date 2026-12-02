@@ -192,3 +192,110 @@ enum CA {
         .sorted { ($0.isPlaying ? 0 : 1, $0.name) < ($1.isPlaying ? 0 : 1, $1.name) }
     }
 }
+
+// MARK: - Surround input helpers
+
+struct InputDeviceInfo: Identifiable, Hashable {
+    var id: String { uid }
+    let objectID: AudioObjectID
+    let uid: String
+    let name: String
+    let inputChannels: Int
+    let outputChannels: Int
+}
+
+/// The speaker layouts SpeakerSync can ask macOS to render into a virtual surround device.
+enum SurroundFormat: String, Codable, CaseIterable, Identifiable {
+    case s51 = "5.1"
+    case s71 = "7.1"
+    case s714 = "7.1.4"
+    var id: String { rawValue }
+
+    struct Channel {
+        let label: AudioChannelLabel
+        let name: String
+        let azimuth: Double
+        let kind: RenderState.ChannelKind
+        let gain: Float
+    }
+
+    /// Channel order matches what Audio MIDI Setup / Dolby use (L R C LFE Ls Rs Lrs Rrs + heights).
+    var channels: [Channel] {
+        var c: [Channel] = [
+            Channel(label: kAudioChannelLabel_Left, name: "L", azimuth: -30, kind: .speaker, gain: 1),
+            Channel(label: kAudioChannelLabel_Right, name: "R", azimuth: 30, kind: .speaker, gain: 1),
+            Channel(label: kAudioChannelLabel_Center, name: "C", azimuth: 0, kind: .speaker, gain: 1),
+            Channel(label: kAudioChannelLabel_LFEScreen, name: "LFE", azimuth: 0, kind: .lfe, gain: 1),
+        ]
+        if self == .s51 {
+            c += [Channel(label: kAudioChannelLabel_LeftSurround, name: "Ls", azimuth: -110, kind: .speaker, gain: 1),
+                  Channel(label: kAudioChannelLabel_RightSurround, name: "Rs", azimuth: 110, kind: .speaker, gain: 1)]
+        } else {
+            c += [Channel(label: kAudioChannelLabel_LeftSurround, name: "Lss", azimuth: -90, kind: .speaker, gain: 1),
+                  Channel(label: kAudioChannelLabel_RightSurround, name: "Rss", azimuth: 90, kind: .speaker, gain: 1),
+                  Channel(label: kAudioChannelLabel_RearSurroundLeft, name: "Lrs", azimuth: -145, kind: .speaker, gain: 1),
+                  Channel(label: kAudioChannelLabel_RearSurroundRight, name: "Rrs", azimuth: 145, kind: .speaker, gain: 1)]
+        }
+        if self == .s714 {
+            // No ceiling speakers: fold heights onto the matching ear-level direction, a bit quieter.
+            c += [Channel(label: kAudioChannelLabel_VerticalHeightLeft, name: "Ltf", azimuth: -30, kind: .speaker, gain: 0.75),
+                  Channel(label: kAudioChannelLabel_VerticalHeightRight, name: "Rtf", azimuth: 30, kind: .speaker, gain: 0.75),
+                  Channel(label: kAudioChannelLabel_TopBackLeft, name: "Ltr", azimuth: -145, kind: .speaker, gain: 0.75),
+                  Channel(label: kAudioChannelLabel_TopBackRight, name: "Rtr", azimuth: 145, kind: .speaker, gain: 0.75)]
+        }
+        return c
+    }
+}
+
+extension CA {
+    /// Devices with enough input channels to carry surround (e.g. BlackHole 16ch).
+    static func surroundCapableInputs() -> [InputDeviceInfo] {
+        ids(system, addr(kAudioHardwarePropertyDevices)).compactMap { dev in
+            guard let uid = uid(dev), !uid.hasPrefix(SyncEngine.aggregateUIDPrefix) else { return nil }
+            let inputs = channelCount(dev, scope: kAudioObjectPropertyScopeInput)
+            let outputs = channelCount(dev, scope: kAudioObjectPropertyScopeOutput)
+            let transport = value(dev, addr(kAudioDevicePropertyTransportType), UInt32(0))
+            guard inputs >= 6, outputs >= 6, transport != kAudioDeviceTransportTypeAggregate else { return nil }
+            return InputDeviceInfo(objectID: dev, uid: uid, name: string(dev, addr(kAudioObjectPropertyName)) ?? uid,
+                                   inputChannels: inputs, outputChannels: outputs)
+        }
+    }
+
+    static func device(forUID uid: String) -> AudioObjectID? {
+        ids(system, addr(kAudioHardwarePropertyDevices)).first { CA.uid($0) == uid }
+    }
+
+    static func defaultOutput() -> AudioObjectID {
+        value(system, addr(kAudioHardwarePropertyDefaultOutputDevice), AudioObjectID(kAudioObjectUnknown))
+    }
+
+    @discardableResult
+    static func setDefaultOutput(_ dev: AudioObjectID) -> Bool {
+        set(system, addr(kAudioHardwarePropertyDefaultOutputDevice), dev) == noErr
+    }
+
+    /// Tell macOS which speaker each channel of `dev` is (what Audio MIDI Setup › Configure Speakers does),
+    /// so apps and the system's Dolby Atmos renderer send real discrete surround channels to it.
+    @discardableResult
+    static func setPreferredLayout(_ dev: AudioObjectID, format: SurroundFormat, totalChannels: Int) -> OSStatus {
+        let labels = format.channels.map(\.label)
+        let n = max(totalChannels, labels.count)
+        let offset = MemoryLayout<AudioChannelLayout>.offset(of: \AudioChannelLayout.mChannelDescriptions) ?? 12
+        let size = offset + n * MemoryLayout<AudioChannelDescription>.stride
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 8)
+        defer { raw.deallocate() }
+        memset(raw, 0, size)
+        let layout = raw.assumingMemoryBound(to: AudioChannelLayout.self)
+        layout.pointee.mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions
+        layout.pointee.mChannelBitmap = AudioChannelBitmap(rawValue: 0)
+        layout.pointee.mNumberChannelDescriptions = UInt32(n)
+        let descs = (raw + offset).assumingMemoryBound(to: AudioChannelDescription.self)
+        for i in 0..<n {
+            descs[i] = AudioChannelDescription(mChannelLabel: i < labels.count ? labels[i] : kAudioChannelLabel_Unused,
+                                               mChannelFlags: AudioChannelFlags(rawValue: 0),
+                                               mCoordinates: (0, 0, 0))
+        }
+        var a = addr(kAudioDevicePropertyPreferredChannelLayout, kAudioObjectPropertyScopeOutput)
+        return AudioObjectSetPropertyData(dev, &a, 0, nil, UInt32(size), raw)
+    }
+}

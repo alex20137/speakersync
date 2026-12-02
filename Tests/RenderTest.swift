@@ -33,6 +33,28 @@ struct Rig {
         inABL.count = 0
     }
 
+    /// Plays a 16-channel interleaved input (as from BlackHole) through the renderer.
+    mutating func runMulti(_ active: [Int: [Float]], cycles: Int) -> [[[Float]]] {
+        let ch = 16
+        let inBuf = UnsafeMutablePointer<Float>.allocate(capacity: n * ch)
+        let mABL = AudioBufferList.allocate(maximumBuffers: 1)
+        mABL[0] = AudioBuffer(mNumberChannels: UInt32(ch), mDataByteSize: UInt32(n * ch * 4), mData: inBuf)
+        rs.source = .multichannel
+        rs.surroundInputBuffer = 0
+        var out = slots.map { s in [[Float]](repeating: [], count: s.channels) }
+        for cyc in 0..<cycles {
+            inBuf.update(repeating: 0, count: n * ch)
+            for (j, sig) in active { for i in 0..<n { inBuf[i * ch + j] = sig[(cyc * n + i) % sig.count] } }
+            rs.render(UnsafePointer(mABL.unsafePointer), outABL.unsafeMutablePointer)
+            for s in slots.indices {
+                for c in 0..<slots[s].channels {
+                    for i in 0..<n { out[s][c].append(bufs[s][i * slots[s].channels + c]) }
+                }
+            }
+        }
+        return out
+    }
+
     /// Plays stereo input through the renderer; returns output per slot/channel.
     mutating func run(left: [Float], right: [Float], cycles: Int) -> [[[Float]]] {
         rs.setFile(left: left, right: right)
@@ -135,6 +157,31 @@ struct RenderTest {
         var wide = UpmixSettings(); wide.stageWidth = 120
         let pano = shares(a, zero, settings: wide); show("hard left, 120°", pano)
         check(pano[4] > 0.25, "wide stage (panorama) wraps hard-left sounds toward the back")
+
+        // 3. Discrete 7.1 input (e.g. a movie via a virtual surround device).
+        do {
+            let fmt = SurroundFormat.s71
+            func multiShares(_ active: [Int: [Float]], format: SurroundFormat = fmt) -> (shares: [Double], discrete: Bool) {
+                var rig = Rig(slots: layout, settings: UpmixSettings())
+                rig.rs.setDiscreteChannels(format.channels.map { ($0.azimuth, $0.kind, $0.gain) })
+                let out = rig.runMulti(active, cycles: 90)
+                let skip = 20 * 512
+                let e = [energy(out[0][0], from: skip), energy(out[1][0], from: skip), energy(out[1][1], from: skip),
+                         energy(out[2][0], from: skip), energy(out[3][0], from: skip)]
+                let tot = e.reduce(0, +)
+                return (e.map { $0 / tot }, rig.rs.discreteActive)
+            }
+            let c = multiShares([2: a]); show("7.1 Center     ", c.shares)
+            check(c.discrete && c.shares[1] + c.shares[2] > 0.95, "discrete Center channel plays from the MacBook")
+            let lrs = multiShares([6: a]); show("7.1 Rear Left  ", lrs.shares)
+            check(lrs.shares[4] > 0.7 && lrs.shares[0] > lrs.shares[3], "Rear-left surround channel comes from behind, leaning left")
+            let lss = multiShares([4: a]); show("7.1 Side Left  ", lss.shares)
+            check(lss.shares[0] > 0.6, "Side-left channel sits between the JBL and the back")
+            let lfe = multiShares([3: a]); show("7.1 LFE        ", lfe.shares)
+            check(lfe.shares.allSatisfy { $0 > 0.15 }, "LFE plays from every speaker")
+            let st = multiShares([0: a, 1: a]); show("stereo only    ", st.shares)
+            check(!st.discrete && st.shares[1] + st.shares[2] > 0.85, "stereo-only input falls back to the 3D upmix")
+        }
 
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
         exit(failures == 0 ? 0 : 1)

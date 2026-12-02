@@ -30,6 +30,7 @@ struct ContentView: View {
             .background(.background.secondary)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { StatusBar() }
+        .sheet(isPresented: $model.showSurroundHelp) { SurroundSetupSheet() }
         .toolbar { TransportBar() }
     }
 }
@@ -94,6 +95,14 @@ struct TransportBar: ToolbarContent {
                     Divider()
                     Button("Refresh list") { model.refreshProcesses() }
                 }
+                Section("Surround input (5.1 / 7.1 / Atmos)") {
+                    ForEach(model.surroundInputs) { d in
+                        Button(d.name) { model.source = .surround(d.uid, d.name) }
+                    }
+                    Button(model.surroundInputs.isEmpty ? "Set up surround input…" : "How surround input works…") {
+                        model.showSurroundHelp = true
+                    }
+                }
                 Button("Audio file…") {
                     model.source = .file
                     model.pickFile()
@@ -140,6 +149,7 @@ struct TransportBar: ToolbarContent {
         case .file: "music.note"
         case .noise: "waveform"
         case .orbit: "arrow.triangle.2.circlepath"
+        case .surround: "hifispeaker.2.fill"
         }
     }
 }
@@ -252,6 +262,65 @@ struct SpeakerRow: View {
         HStack(spacing: 8) {
             Text(title).font(.caption).foregroundStyle(.secondary).frame(width: 40, alignment: .leading)
             content()
+        }
+    }
+}
+
+struct SurroundSetupSheet: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    private let command = "brew install --cask blackhole-16ch"
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Label("Real surround input", systemImage: "hifispeaker.2.fill").font(.title2.weight(.semibold))
+            Text("Apps never get the raw Dolby stream on a Mac. macOS decodes it and renders it for whatever speaker system the output device says it is. So SpeakerSync uses a virtual 16-channel device, tells macOS it's a 5.1 / 7.1 / 7.1.4 system, and places each discrete channel at its real angle around you.")
+                .fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 10) {
+                step(1, "Install the free BlackHole 16ch driver (asks for your password):")
+                HStack {
+                    Text(command).font(.system(.body, design: .monospaced))
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(.quaternary))
+                    Button("Copy") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(command, forType: .string)
+                    }
+                }
+                .padding(.leading, 28)
+                step(2, "Pick \"BlackHole 16ch\" under Source › Surround input. SpeakerSync switches your Mac's output to it while playing and switches back when you stop.")
+                step(3, "Play something in surround. The channel meters show what's really arriving. Plain stereo is upmixed in 3D automatically.")
+            }
+            Text("Works best with the Apple TV and Music apps (Dolby Atmos). Netflix in a browser often only sends stereo; the meters will tell you.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Check again") { model.refreshDevices() }
+                Spacer()
+                if let d = model.surroundInputs.first {
+                    Button("Use \(d.name)") {
+                        model.source = .surround(d.uid, d.name)
+                        dismiss()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 540)
+    }
+
+    private func step(_ n: Int, _ text: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text("\(n)")
+                .font(.caption.weight(.bold))
+                .frame(width: 18, height: 18)
+                .background(Circle().fill(Color.accentColor.opacity(0.25)))
+            Text(text).fixedSize(horizontal: false, vertical: true)
         }
     }
 }

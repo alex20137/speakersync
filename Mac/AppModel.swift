@@ -22,6 +22,8 @@ enum SourceChoice: Hashable {
     case file
     case noise
     case orbit
+    /// Discrete 5.1 / 7.1 / 7.1.4 from a virtual surround device (uid, name).
+    case surround(String, String)
 
     var label: String {
         switch self {
@@ -30,14 +32,18 @@ enum SourceChoice: Hashable {
         case .file: "Audio file"
         case .noise: "Test noise"
         case .orbit: "Circling test sound"
+        case .surround(_, let name): "Surround in: \(name)"
         }
     }
+
+    var isSurround: Bool { if case .surround = self { return true } else { return false } }
 
     var capture: SyncEngine.Capture {
         switch self {
         case .system: .system
         case .app(let obj, _): .process(obj)
         case .file, .noise, .orbit: .none
+        case .surround(let uid, _): .device(uid)
         }
     }
 }
@@ -56,6 +62,8 @@ final class Meters: ObservableObject {
     @Published var input: Float = 0
     @Published var fileProgress: Double = 0
     @Published var orbitAzimuth: Double?
+    @Published var inChannels: [Float] = []
+    @Published var discrete = false
 }
 
 final class AppModel: ObservableObject {
@@ -72,6 +80,12 @@ final class AppModel: ObservableObject {
     @Published var processes: [AudioProcessInfo] = []
     @Published var masterDB: Double = -3 { didSet { pushParams(); save(); scheduleBroadcast() } }
     @Published var upmix = UpmixSettings() { didSet { pushParams(); save(); scheduleBroadcast() } }
+    @Published var surroundInputs: [InputDeviceInfo] = []
+    @Published var surroundFormat: SurroundFormat = .s714 {
+        didSet { save(); if source.isSurround { configureSurroundDevice(); pushParams() } }
+    }
+    @Published var showSurroundHelp = false
+    private var previousDefaultOutput: AudioObjectID?
     @Published var fileURL: URL?
     @Published var filePlaying = true { didSet { pushParams() } }
     @Published var clockUID: String? { didSet { if oldValue != clockUID { save(); if running { start() } } } }
@@ -135,6 +149,7 @@ final class AppModel: ObservableObject {
             cfgs[d.uid] = Self.defaultConfig(for: d)
         }
         devices = list
+        surroundInputs = CA.surroundCapableInputs()
         if cfgs != configs { configs = cfgs }
         if running {
             let present = Set(list.map(\.uid))
@@ -177,6 +192,7 @@ final class AppModel: ObservableObject {
         }
         let capture = source.capture
         let clock = clockUID
+        if source.isSurround { configureSurroundDevice() } else { restoreDefaultOutput() }
         starting = true
         status = "Starting…"
         engineQueue.async { [weak self, engine] in
@@ -213,6 +229,7 @@ final class AppModel: ObservableObject {
     }
 
     func stop() {
+        restoreDefaultOutput()
         engineQueue.async { [engine] in engine.stop() }
         running = false
         starting = false
@@ -220,6 +237,33 @@ final class AppModel: ObservableObject {
         status = "Stopped"
         if calibPhase != .idle && calibPhase != .done { calibPhase = .idle }
         scheduleBroadcast()
+    }
+
+    /// Called at quit: put the Mac's output back and tear everything down synchronously.
+    func shutdown() {
+        restoreDefaultOutput()
+        engine.stop()
+    }
+
+    /// Makes the virtual device a 5.1/7.1/7.1.4 "speaker system" and routes the Mac's audio into it.
+    private func configureSurroundDevice() {
+        guard case .surround(let uid, _) = source, let dev = CA.device(forUID: uid) else { return }
+        let chans = CA.channelCount(dev, scope: kAudioObjectPropertyScopeOutput)
+        let err = CA.setPreferredLayout(dev, format: surroundFormat, totalChannels: chans)
+        if err != noErr { print("SpeakerSync: couldn't set speaker layout (\(err))") }
+        let current = CA.defaultOutput()
+        if current != dev {
+            if previousDefaultOutput == nil { previousDefaultOutput = current }
+            CA.setDefaultOutput(dev)
+        }
+    }
+
+    private func restoreDefaultOutput() {
+        guard let prev = previousDefaultOutput else { return }
+        previousDefaultOutput = nil
+        if CA.ids(CA.system, CA.addr(kAudioHardwarePropertyDevices)).contains(prev) {
+            CA.setDefaultOutput(prev)
+        }
     }
 
     func toggle() { running || starting ? stop() : start() }
@@ -242,6 +286,7 @@ final class AppModel: ObservableObject {
         if source == .file && fileURL == nil {
             DispatchQueue.main.async { self.pickFile() }
         }
+        if old.isSurround && !source.isSurround { restoreDefaultOutput() }
         if running && source.capture != old.capture {
             start()
         } else {
@@ -274,7 +319,9 @@ final class AppModel: ObservableObject {
         case .file: rs.source = fileData == nil ? .silence : .file
         case .noise: rs.source = .noise
         case .orbit: rs.source = .orbit
+        case .surround: rs.source = .multichannel
         }
+        rs.setDiscreteChannels(surroundFormat.channels.map { ($0.azimuth, $0.kind, $0.gain) })
     }
 
     /// Before calibration: align using the latencies CoreAudio reports (often decent for Bluetooth, never exact).
@@ -508,6 +555,10 @@ final class AppModel: ObservableObject {
         meters.input = rs.inputPeak
         meters.fileProgress = rs.fileProgress
         meters.orbitAzimuth = source == .orbit ? Double(rs.orbitAzimuth) : nil
+        if source.isSurround {
+            meters.inChannels = (0..<surroundFormat.channels.count).map { rs.inChPeak[$0] }
+            meters.discrete = rs.discreteActive
+        }
     }
 
     // MARK: Persistence
@@ -518,6 +569,7 @@ final class AppModel: ObservableObject {
         if let data = try? JSONEncoder().encode(configs) { d.set(data, forKey: "configs.v2") }
         if let data = try? JSONEncoder().encode(upmix) { d.set(data, forKey: "upmix") }
         d.set(masterDB, forKey: "masterDB")
+        d.set(surroundFormat.rawValue, forKey: "surroundFormat")
         d.set(clockUID, forKey: "clockUID")
         d.set(matchLevels, forKey: "matchLevels")
         d.set(Array(calibratedSet), forKey: "calibratedSet")
@@ -532,6 +584,7 @@ final class AppModel: ObservableObject {
             upmix = u
         }
         if d.object(forKey: "masterDB") != nil { masterDB = d.double(forKey: "masterDB") }
+        if let f = d.string(forKey: "surroundFormat").flatMap(SurroundFormat.init(rawValue:)) { surroundFormat = f }
         if d.object(forKey: "matchLevels") != nil { matchLevels = d.bool(forKey: "matchLevels") }
         clockUID = d.string(forKey: "clockUID")
         calibratedSet = Set(d.stringArray(forKey: "calibratedSet") ?? [])

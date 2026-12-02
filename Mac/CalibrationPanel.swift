@@ -157,6 +157,10 @@ struct SurroundControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if model.source.isSurround {
+                SurroundInputPanel()
+                Divider()
+            }
             Text("Sound field").font(.headline)
             Picker("Mode", selection: $model.upmix.mode) {
                 ForEach(UpmixMode.allCases) { m in Text(m.label).tag(m) }
@@ -208,5 +212,42 @@ struct SurroundControls: View {
             Slider(value: value, in: range)
         }
         .help(help)
+    }
+}
+
+/// Format picker + live per-channel meters for discrete surround input.
+struct SurroundInputPanel: View {
+    @EnvironmentObject var model: AppModel
+    @EnvironmentObject var meters: Meters
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Surround input").font(.headline)
+            Picker("Format", selection: $model.surroundFormat) {
+                ForEach(SurroundFormat.allCases) { f in Text(f.rawValue).tag(f) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .help("The speaker system macOS will think it's playing to. 7.1.4 lets Dolby Atmos send height channels (folded onto your speakers).")
+
+            if model.running {
+                Label(meters.discrete ? "Receiving real surround — channels placed around you"
+                                      : "Only stereo arriving — using 3D upmix",
+                      systemImage: meters.discrete ? "checkmark.circle.fill" : "waveform")
+                    .font(.caption)
+                    .foregroundStyle(meters.discrete ? .green : .secondary)
+            }
+
+            let chans = model.surroundFormat.channels
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
+                ForEach(chans.indices, id: \.self) { i in
+                    let level = i < meters.inChannels.count ? meters.inChannels[i] : 0
+                    VStack(spacing: 3) {
+                        LevelBar(level: level).frame(height: 5)
+                        Text(chans[i].name).font(.caption2.monospaced()).foregroundStyle(level > 0.001 ? .primary : .secondary)
+                    }
+                }
+            }
+        }
     }
 }
