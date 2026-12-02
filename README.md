@@ -79,6 +79,14 @@ infers direction from the stereo image, the way receivers do with "Dolby Surroun
 Defaults: built-in speakers → Center (used as an L/R pair), anything named JBL/Go 4 → Front Left,
 Spark → Front Right.
 
+## Equalizer
+
+A 10-band graphic EQ (the Music app's bands: 32 Hz – 16 kHz) applied to everything SpeakerSync
+plays, from any app. Calibration chirps and test sounds bypass it. Presets: **Warm & open**
+(hi-fi style, the default), Bass boost, Vocal clarity, Late night, Flat. Each preset's preamp keeps
+the combined curve at or below 0 dB, so boosts don't clip. Small speakers can't play 32 Hz, so the
+presets put bass at 64–125 Hz instead. Double-click a band's number to reset it.
+
 ## Real surround input (5.1 / 7.1 / Dolby Atmos)
 
 Apps never get the raw Dolby stream on a Mac. macOS decodes it and renders it for whatever speaker

@@ -215,6 +215,39 @@ struct RenderTest {
             }
         }
 
+        // 5. Master graphic EQ: each band boosts its own frequency, leaves others alone, preamp scales all.
+        do {
+            func level(_ freq: Double, _ eq: EQSettings?) -> Double {
+                var st = UpmixSettings(); st.bassToAll = false
+                var rig = Rig(slots: [SlotLayout(azimuth: 0, stereoPair: false, spread: 0, channels: 2)], settings: st)
+                var e = eq ?? EQSettings()
+                if eq == nil { e.on = false }
+                rig.rs.setMasterEQ(e)
+                let sine = (0..<48000).map { Float(0.1 * sin(2 * Double.pi * freq * Double($0) / 48000)) }
+                let out = rig.run(left: sine, right: sine, cycles: 60)
+                let skip = 20 * 512
+                return 10 * log10(energy(out[0][0], from: skip) / Double(out[0][0].count - skip))
+            }
+            func eqWith(_ band: Int, _ db: Double, preamp: Double = 0) -> EQSettings {
+                var e = EQSettings(); e.on = true; e.preampDB = preamp
+                e.gainsDB = Array(repeating: 0, count: 10); e.gainsDB[band] = db
+                return e
+            }
+            let cases: [(String, Double, EQSettings, Double)] = [
+                ("+6 dB at 125 Hz band", 125, eqWith(2, 6), 6),
+                ("-6 dB at 1 kHz band", 1000, eqWith(5, -6), -6),
+                ("+6 dB at 32 Hz band", 32, eqWith(0, 6), 6),
+                ("+6 dB at 8 kHz band", 8000, eqWith(8, 6), 6),
+                ("125 Hz boost leaves 4 kHz alone", 4000, eqWith(2, 6), 0),
+                ("preamp -4 dB, flat bands", 1000, eqWith(5, 0, preamp: -4), -4),
+                ("flat EQ on = unchanged", 500, eqWith(4, 0), 0),
+            ]
+            for (name, f, e, expected) in cases {
+                let change = level(f, e) - level(f, nil)
+                check(abs(change - expected) < 0.6, String(format: "EQ %@: %+.1f dB (expected %+.0f)", name, change, expected))
+            }
+        }
+
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
         exit(failures == 0 ? 0 : 1)
     }

@@ -81,6 +81,12 @@ struct CalibrationPanel: View {
 
             SurroundControls()
 
+            Divider()
+
+            EqualizerControls()
+
+            Divider()
+
             Picker("Clock", selection: Binding(get: { model.clockUID ?? "" }, set: { model.clockUID = $0.isEmpty ? nil : $0 })) {
                 Text("Automatic (built-in)").tag("")
                 ForEach(model.activeDevices.filter { !$0.isBluetooth }) { d in Text(d.name).tag(d.uid) }
@@ -302,5 +308,84 @@ struct VideoSyncControls: View {
         if model.source != .system { return "Works with the System audio source." }
         if !model.running { return "When playing, the Mac's output becomes \"SpeakerSync\" so video players (Safari, Chrome, TV, QuickTime, IINA) hold the picture back to match. It switches back when you stop." }
         return "Mac output is set to \"SpeakerSync\" so videos wait for the speakers. Use SpeakerSync's volume; the keyboard volume keys don't control it."
+    }
+}
+
+/// 10-band graphic EQ for everything SpeakerSync plays (all apps, not just Music).
+struct EqualizerControls: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Toggle(isOn: $model.eq.on) { Text("Equalizer").font(.headline) }
+                    .toggleStyle(.switch)
+                Spacer()
+                Menu(model.eq.preset) {
+                    ForEach(EQSettings.presets) { p in
+                        Button(p.name) { model.eq.apply(p) }
+                    }
+                }
+                .fixedSize()
+                .disabled(!model.eq.on)
+            }
+            Text(caption)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(alignment: .bottom, spacing: 2) {
+                band(label: "Pre", value: Binding(
+                    get: { model.eq.preampDB },
+                    set: { model.eq.preampDB = $0; model.eq.preset = "Custom" }))
+                    .padding(.trailing, 6)
+                ForEach(0..<EQSettings.bands.count, id: \.self) { i in
+                    band(label: EQSettings.bandNames[i], value: Binding(
+                        get: { model.eq.gainsDB[i] },
+                        set: { model.eq.gainsDB[i] = $0; model.eq.preset = "Custom" }))
+                }
+            }
+            .frame(height: 150)
+            .disabled(!model.eq.on)
+            .opacity(model.eq.on ? 1 : 0.45)
+        }
+    }
+
+    private var caption: String {
+        if !model.eq.on { return "Off: speakers play the source as-is." }
+        if let p = EQSettings.presets.first(where: { $0.name == model.eq.preset }) { return p.help }
+        return "Custom curve. Keep the preamp at about minus your biggest boost to avoid distortion."
+    }
+
+    private func band(label: String, value: Binding<Double>) -> some View {
+        VStack(spacing: 4) {
+            Text(String(format: "%+.0f", value.wrappedValue))
+                .font(.system(size: 9).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .onTapGesture(count: 2) { value.wrappedValue = 0 }
+            VerticalSlider(value: value, range: -12...12)
+            Text(label)
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .help("\(label): double-click the number to reset")
+    }
+}
+
+/// A standard Slider turned upright.
+struct VerticalSlider: View {
+    @Binding var value: Double
+    var range: ClosedRange<Double>
+
+    var body: some View {
+        GeometryReader { g in
+            Slider(value: $value, in: range, step: 0.5)
+                .controlSize(.mini)
+                .frame(width: g.size.height)
+                .rotationEffect(.degrees(-90))
+                .position(x: g.size.width / 2, y: g.size.height / 2)
+        }
+        .frame(minWidth: 18)
     }
 }

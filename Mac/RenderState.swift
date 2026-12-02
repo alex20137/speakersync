@@ -204,6 +204,21 @@ final class RenderState {
 
     // Global parameters
     var masterTarget: Float = 1
+
+    // Master graphic EQ (10 peaking bands, Double precision for clean low bands).
+    // The UI thread writes `meqPending*` and raises `meqDirty`; the audio thread adopts it at the next block.
+    static let eqBandCount = 10
+    private let meqCoef = UnsafeMutablePointer<Double>.allocate(capacity: 10 * 5)
+    private let meqPending = UnsafeMutablePointer<Double>.allocate(capacity: 10 * 5)
+    private let meqBandOn = UnsafeMutablePointer<Bool>.allocate(capacity: 10)
+    private let meqPendingBandOn = UnsafeMutablePointer<Bool>.allocate(capacity: 10)
+    private let meqState = UnsafeMutablePointer<Double>.allocate(capacity: (RenderState.maxInputChannels + 2) * 10 * 2)
+    private var meqPendingGain: Float = 1
+    private var meqPendingOn = false
+    private var meqDirty = false
+    private var meqOn = false
+    private var meqGain: Float = 1
+    private var meqGainCur: Float = 1
     private var masterCur: Float = 1
     var source: Source = .silence
     var stereoMode = false
@@ -315,6 +330,11 @@ final class RenderState {
         for p in [targetDelay, curDelay, calibOrder] { p.initialize(repeating: 0, count: RenderState.maxSlots) }
         slotChannels.initialize(repeating: 2, count: RenderState.maxSlots)
         eqCoef.initialize(repeating: 0, count: RenderState.maxSlots * 5)
+        meqCoef.initialize(repeating: 0, count: 10 * 5)
+        meqPending.initialize(repeating: 0, count: 10 * 5)
+        meqBandOn.initialize(repeating: false, count: 10)
+        meqPendingBandOn.initialize(repeating: false, count: 10)
+        meqState.initialize(repeating: 0, count: (RenderState.maxInputChannels + 2) * 10 * 2)
         eqOn.initialize(repeating: false, count: RenderState.maxSlots)
         eqState.initialize(repeating: 0, count: RenderState.maxSlots * 8 * 2)
         chirp.initialize(to: 0)
@@ -373,6 +393,81 @@ final class RenderState {
     // MARK: Control (UI thread)
 
     /// Low-shelf EQ below ~150 Hz for one speaker (RBJ cookbook), in dB. 0 = off.
+    /// RBJ peaking filter, one octave wide (Q 1.41), as in a classic graphic EQ.
+    static func peakingCoefs(freq: Double, gainDB: Double, sampleRate: Double, q: Double = 1.41) -> [Double] {
+        let f = min(freq, sampleRate * 0.45)
+        let A = pow(10, gainDB / 40)
+        let w0 = 2 * Double.pi * f / sampleRate
+        let alpha = sin(w0) / (2 * q)
+        let cs = cos(w0)
+        let a0 = 1 + alpha / A
+        return [(1 + alpha * A) / a0, -2 * cs / a0, (1 - alpha * A) / a0, -2 * cs / a0, (1 - alpha / A) / a0]
+    }
+
+    func setMasterEQ(_ eq: EQSettings, sampleRate rate: Double? = nil) {
+        let sampleRate = rate ?? self.sampleRate
+        for b in 0..<RenderState.eqBandCount {
+            let g = b < eq.gainsDB.count ? eq.gainsDB[b] : 0
+            let c = RenderState.peakingCoefs(freq: EQSettings.bands[b], gainDB: g, sampleRate: sampleRate)
+            for k in 0..<5 { meqPending[b * 5 + k] = c[k] }
+            meqPendingBandOn[b] = abs(g) >= 0.05
+        }
+        meqPendingGain = Float(pow(10, eq.preampDB / 20))
+        meqPendingOn = eq.on
+        meqDirty = true
+    }
+
+    /// Runs the master EQ in place on one channel. `stateIndex` picks that channel's filter memory.
+    private func applyMasterEQ(_ x: UnsafeMutablePointer<Float>, _ n: Int, _ stateIndex: Int, _ g0: Float, _ g1: Float) {
+        let invN = 1 / Float(n)
+        for b in 0..<RenderState.eqBandCount where meqBandOn[b] {
+            let c = meqCoef + b * 5
+            let b0 = c[0], b1 = c[1], b2 = c[2], a1 = c[3], a2 = c[4]
+            let z = meqState + (stateIndex * 10 + b) * 2
+            var z1 = z[0], z2 = z[1]
+            for i in 0..<n {
+                let v = Double(x[i])
+                let y = b0 * v + z1
+                z1 = b1 * v - a1 * y + z2
+                z2 = b2 * v - a2 * y
+                x[i] = Float(y)
+            }
+            z[0] = z1; z[1] = z2
+        }
+        for i in 0..<n { x[i] *= g0 + (g1 - g0) * Float(i) * invN }
+    }
+
+    private func runMasterEQ(_ n: Int) {
+        if meqDirty {
+            meqDirty = false
+            meqCoef.update(from: meqPending, count: 10 * 5)
+            meqBandOn.update(from: meqPendingBandOn, count: 10)
+            if meqPendingOn && !meqOn {
+                meqState.update(repeating: 0, count: (RenderState.maxInputChannels + 2) * 10 * 2)
+                meqGainCur = meqPendingGain
+            }
+            meqOn = meqPendingOn
+            meqGain = meqPendingGain
+        }
+        guard meqOn else { return }
+        let g0 = meqGainCur, g1 = meqGain
+        switch source {
+        case .tap, .file:
+            applyMasterEQ(scratchL, n, 0, g0, g1)
+            applyMasterEQ(scratchR, n, 1, g0, g1)
+        case .multichannel:
+            let maxF = RenderState.maxFrames
+            for j in 0..<min(chCount, RenderState.maxInputChannels) {
+                applyMasterEQ(mcIn + j * maxF, n, 2 + j, g0, g1)
+            }
+            scratchL.update(from: mcIn, count: n)
+            scratchR.update(from: mcIn + maxF, count: n)
+        case .noise, .orbit, .silence:
+            break   // test sounds stay neutral
+        }
+        meqGainCur = g1
+    }
+
     func setBass(slot s: Int, db: Double) {
         guard s < RenderState.maxSlots else { return }
         if abs(db) < 0.05 { eqOn[s] = false; return }
@@ -455,6 +550,7 @@ final class RenderState {
         let lay = useB ? layoutB : layoutA
 
         fillSource(inData, n)
+        runMasterEQ(n)
 
         // Master gain, then feed the STFT upmixer one hop at a time.
         let mt = masterTarget, m0 = masterCur
@@ -894,5 +990,44 @@ final class RenderState {
             z[1] = eq ? z2 : 0
         }
         slotPeak[s] = max(pk, slotPeak[s] * 0.8)
+    }
+}
+
+/// 10-band graphic EQ (same bands as the Music app's), applied to everything SpeakerSync plays
+/// except calibration chirps and test sounds.
+struct EQSettings: Codable, Equatable {
+    static let bands: [Double] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+    static let bandNames = ["32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"]
+
+    var on = true
+    var preset = "Warm & open"
+    var preampDB: Double = -5
+    var gainsDB: [Double] = [0, 2, 4, 1, -1, 0, -1, 0, 2, 3]
+
+    struct Preset: Identifiable {
+        let name: String
+        let preampDB: Double
+        let gainsDB: [Double]
+        let help: String
+        var id: String { name }
+    }
+
+    static let presets: [Preset] = [
+        Preset(name: "Flat", preampDB: 0, gainsDB: Array(repeating: 0, count: 10),
+               help: "No EQ."),
+        Preset(name: "Warm & open", preampDB: -5, gainsDB: [0, 2, 4, 1, -1, 0, -1, 0, 2, 3],
+               help: "Hi-fi style: bass where small speakers can play it, less boxiness, smooth vocals, airy top."),
+        Preset(name: "Bass boost", preampDB: -8, gainsDB: [0, 4, 6, 3, 0, 0, 0, 0, 1, 1],
+               help: "More low end without pushing frequencies small speakers can't play."),
+        Preset(name: "Vocal clarity", preampDB: -4, gainsDB: [0, 0, -1, -2, -1, 1, 3, 2, 1, 0],
+               help: "Dialogue and vocals forward: good for films and podcasts."),
+        Preset(name: "Late night", preampDB: -3, gainsDB: [0, -3, -2, 0, 0, 1, 2, 1, 0, 0],
+               help: "Less boom through walls, voices stay clear."),
+    ]
+
+    mutating func apply(_ p: Preset) {
+        preset = p.name
+        preampDB = p.preampDB
+        gainsDB = p.gainsDB
     }
 }

@@ -101,6 +101,8 @@ final class AppModel: ObservableObject {
     @Published var processes: [AudioProcessInfo] = []
     @Published var masterDB: Double = -3 { didSet { pushParams(); save(); scheduleBroadcast() } }
     @Published var upmix = UpmixSettings() { didSet { pushParams(); save(); scheduleBroadcast() } }
+    @Published var eq = EQSettings() { didSet { pushParams(); save() } }
+    private var lastEQ: (EQSettings, Double)?
     @Published var surroundInputs: [InputDeviceInfo] = []
     @Published var surroundFormat: SurroundFormat = .s714 {
         didSet { save(); if source.isSurround { configureSurroundDevice(); pushParams() } }
@@ -251,6 +253,7 @@ final class AppModel: ObservableObject {
 
     private func didStart() {
         lastLayout = nil
+        lastEQ = nil
         starting = false
         running = true
         activeUIDs = engine.slots.map(\.uid)
@@ -375,6 +378,10 @@ final class AppModel: ObservableObject {
             lastLayout = (layout, upmix)
         }
         rs.masterTarget = Float(pow(10, masterDB / 20))
+        if lastEQ == nil || lastEQ!.0 != eq || lastEQ!.1 != engine.sampleRate {
+            rs.setMasterEQ(eq, sampleRate: engine.sampleRate)
+            lastEQ = (eq, engine.sampleRate)
+        }
         rs.filePlaying = filePlaying
         switch source {
         case .system, .app: rs.source = .tap
@@ -802,6 +809,7 @@ final class AppModel: ObservableObject {
         d.set(matchLevels, forKey: "matchLevels")
         d.set(Array(calibratedSet), forKey: "calibratedSet")
         d.set(lipSyncOn, forKey: "lipSyncOn")
+        if let data = try? JSONEncoder().encode(eq) { d.set(data, forKey: "eq.v1") }
         d.set(videoAdjustMs, forKey: "videoAdjustMs")
     }
 
@@ -820,6 +828,7 @@ final class AppModel: ObservableObject {
         if d.object(forKey: "matchLevels") != nil { matchLevels = d.bool(forKey: "matchLevels") }
         clockUID = d.string(forKey: "clockUID")
         calibratedSet = Set(d.stringArray(forKey: "calibratedSet") ?? [])
+        if let data = d.data(forKey: "eq.v1"), let e = try? JSONDecoder().decode(EQSettings.self, from: data) { eq = e }
         if d.object(forKey: "lipSyncOn") != nil { lipSyncOn = d.bool(forKey: "lipSyncOn") }
         videoAdjustMs = d.double(forKey: "videoAdjustMs")
     }
