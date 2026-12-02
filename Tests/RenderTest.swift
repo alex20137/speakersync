@@ -295,6 +295,26 @@ struct RenderTest {
             check(corr > 0.9, String(format: "circling test front/rear in step at the side: correlation %.2f (want > 0.9)", corr))
         }
 
+        // 7. Point-to-place heading math (CoreMotion yaw grows counter-clockwise; azimuth grows to the right).
+        do {
+            let f = 0.3
+            let cases: [(String, Double, Double)] = [
+                ("straight ahead", f, 0),
+                ("turned right 90°", f - .pi / 2, 90),
+                ("turned left 90°", f + .pi / 2, -90),
+                ("rear right 135°", f - 3 * .pi / 4, 135),
+                ("rear left 115°", f + 115 * .pi / 180, -115),
+                ("behind", f + .pi, 180),
+                ("yaw wraps past -pi", -3.0, Placement.normalize(-(-3.0 - f) * 180 / .pi)),
+            ]
+            for (name, yaw, expected) in cases {
+                let got = Placement.azimuth(frontYaw: f, yaw: yaw)
+                check(abs(Placement.normalize(got - expected)) < 0.01, String(format: "pointing %@: %.1f° (expected %.1f°)", name, got, expected))
+            }
+            let wrap = Placement.azimuth(frontYaw: 3.0, yaw: -3.0)   // tiny turn across the ±pi seam
+            check(abs(wrap) < 20, String(format: "pointing across the yaw seam stays small: %.1f°", wrap))
+        }
+
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
         exit(failures == 0 ? 0 : 1)
     }

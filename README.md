@@ -136,9 +136,13 @@ metadata that `codesign` rejects.
 
 1. Pair the JBL Go 4 and Spark Mini with the Mac (System Settings › Bluetooth).
 2. Turn them on in SpeakerSync, drag each one on the map to where it really sits, and press **Start**.
-3. Sit in your listening spot with the iPhone app open → **Calibrate** (≈12 s, keep quiet).
+3. Sit in your listening spot with the iPhone app open → **Place speakers by pointing**: hold the
+   phone flat like a compass, point it at the front, then at each speaker while it hisses. The phone's
+   motion sensors give each direction and the Mac's map is set for you. (One microphone can't tell
+   directions apart, so this uses the phone's heading instead.)
+4. Then **Calibrate** (≈16 s, keep quiet).
    No iPhone? Use **Calibrate** under "Or use this Mac's microphone".
-4. Fine-tune by ear with **Nudge** (ms), or run **Verify & fine-tune**.
+5. Fine-tune by ear with **Nudge** (ms), or run **Verify & fine-tune**.
    The ((·)) button plays noise on one speaker so you can tell them apart.
 
 ## Tests

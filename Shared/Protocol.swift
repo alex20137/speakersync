@@ -23,6 +23,13 @@ enum Placement {
         return "\(Int(abs(a).rounded()))° \(side)"
     }
 
+    /// Point-to-place: the speaker's direction from the phone's heading when pointed at the front
+    /// and when pointed at the speaker. CoreMotion yaw (radians) grows counter-clockwise seen from
+    /// above, while our azimuth grows clockwise (to the right), hence the minus sign.
+    static func azimuth(frontYaw: Double, yaw: Double) -> Double {
+        normalize(-(yaw - frontYaw) * 180 / .pi)
+    }
+
     static func shortName(for az: Double) -> String {
         let a = normalize(az)
         switch abs(a) {
@@ -139,6 +146,8 @@ enum ClientMessage: Codable {
     case setRunning(Bool)
     case setUpmix(UpmixSettings)
     case orbitTest(Bool)
+    /// Point-to-place result: where the speaker sits around the listener (degrees, + = right).
+    case setAzimuth(slotID: String, azimuth: Double)
 }
 
 /// Mac -> iPhone

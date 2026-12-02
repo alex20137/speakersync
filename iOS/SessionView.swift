@@ -2,14 +2,32 @@ import SwiftUI
 
 struct SessionView: View {
     @EnvironmentObject var model: RemoteModel
+    @State private var placing = false
 
     var body: some View {
         NavigationStack {
             List {
+                if let st = model.state, !st.slots.isEmpty {
+                    Section {
+                        Button {
+                            placing = true
+                        } label: {
+                            Label("Place speakers by pointing", systemImage: "location.north.circle")
+                                .font(.headline)
+                        }
+                    } footer: {
+                        Text("Step 1: from your seat, point the phone at each speaker while it plays. The Mac's map is set for you.")
+                    }
+                    .sheet(isPresented: $placing) {
+                        PlaceSpeakersView(slots: st.slots)
+                            .environmentObject(model)
+                    }
+                }
+
                 Section {
                     CalibrateCard()
                 } footer: {
-                    Text("Sit where you normally listen, hold the phone at ear height and keep the room quiet. Each speaker plays a few chirps in turn; your phone works out how late each one arrives.")
+                    Text("Step 2: sit where you normally listen, hold the phone at ear height and keep the room quiet. Each speaker plays a few chirps in turn; your phone works out how late each one arrives.")
                 }
 
                 if !model.lastResult.isEmpty {

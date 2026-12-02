@@ -721,6 +721,8 @@ final class AppModel: ObservableObject {
             configs[id]?.muted = muted
         case .identify(let id):
             identify(id)
+        case .setAzimuth(let id, let az):
+            configs[id]?.azimuth = Placement.normalize(az.rounded())
         case .setMaster(let db):
             masterDB = db
         case .setRunning(let on):
