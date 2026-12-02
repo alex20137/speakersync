@@ -315,6 +315,58 @@ struct RenderTest {
             check(abs(wrap) < 20, String(format: "pointing across the yaw seam stays small: %.1f°", wrap))
         }
 
+        // 8. Bass management: MacBook pair in front, JBL rear-left, Spark rear-right plays the bass (120 Hz LR4).
+        do {
+            let lay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2),
+                       SlotLayout(azimuth: -115, stereoPair: false, spread: 0, channels: 1),
+                       SlotLayout(azimuth: 115, stereoPair: false, spread: 0, channels: 1)]
+            let names = ["MacBook", "JBL", "Spark"]
+            func levels(_ sig: [Float], mode: UpmixMode, bassOn: Bool) -> [Double] {
+                var st = UpmixSettings(); st.mode = mode; st.bassToAll = false
+                var rig = Rig(slots: lay, settings: st)
+                rig.rs.setBassManagement(on: bassOn, slot: 2, crossoverHz: 120, levelDB: 0, sampleRate: 48000)
+                let out = rig.run(left: sig, right: sig, cycles: 60)
+                let skip = 25 * 512
+                return out.map { slot in
+                    10 * log10(slot.reduce(0.0) { $0 + energy($1, from: skip) } / Double(slot[0].count - skip) + 1e-20)
+                }
+            }
+            func sine(_ f: Double) -> [Float] { (0..<48000).map { Float(0.2 * sin(2 * Double.pi * f * Double($0) / 48000)) } }
+            for mode in [UpmixMode.stereo, .surround] {
+                let m = mode == .stereo ? "stereo" : "3D"
+                let off40 = levels(sine(40), mode: mode, bassOn: false), on40 = levels(sine(40), mode: mode, bassOn: true)
+                for k in 0..<2 {
+                    let drop = on40[k] - off40[k]
+                    check(drop < -24, String(format: "%@: 40 Hz leaves the %@ (%.1f dB)", m, names[k], drop))
+                }
+                // The bass speaker plays at least as much bass as the loudest speaker did before.
+                let before = off40.max() ?? 0
+                check(on40[2] > before - 1, String(format: "%@: 40 Hz reaches the Spark (%+.1f dB vs loudest speaker before)", m, on40[2] - before))
+                let off2k = levels(sine(2000), mode: mode, bassOn: false), on2k = levels(sine(2000), mode: mode, bassOn: true)
+                for k in 0..<3 where off2k[k] > -60 {   // (in 3D a centred tone only plays on the MacBook)
+                    check(abs(on2k[k] - off2k[k]) < 0.3, String(format: "%@: 2 kHz on the %@ unchanged (%+.2f dB)", m, names[k], on2k[k] - off2k[k]))
+                }
+            }
+            // Timing: the bass lane lines up with the FRONT speakers (like a subwoofer aligned to the mains),
+            // so a 60 Hz burst on the Spark starts when the MacBook's would without bass management, plus only
+            // the crossover's few-ms group delay. Checked in the zero-latency and the upmix path.
+            for mode in [UpmixMode.stereo, .surround] {
+                func onset(_ bassOn: Bool) -> Int {
+                    var st = UpmixSettings(); st.mode = mode; st.bassToAll = false
+                    var rig = Rig(slots: lay, settings: st)
+                    rig.rs.setBassManagement(on: bassOn, slot: 2, crossoverHz: 120, levelDB: 0, sampleRate: 48000)
+                    var sig = [Float](repeating: 0, count: 48000)
+                    for i in 9600..<14400 { sig[i] = Float(0.3 * sin(2 * Double.pi * 60 * Double(i - 9600) / 48000)) }
+                    let y = rig.run(left: sig, right: sig, cycles: 40)[bassOn ? 2 : 0][0]
+                    let peak = y.map { abs($0) }.max() ?? 0
+                    return y.firstIndex { abs($0) > 0.2 * peak } ?? -1
+                }
+                let a = onset(false), b = onset(true)
+                let ms = Double(b - a) / 48
+                check(ms >= 0 && ms < 8, String(format: "%@: bass on the Spark arrives with the front speakers (%+.1f ms)", mode == .stereo ? "stereo" : "3D", ms))
+            }
+        }
+
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
         exit(failures == 0 ? 0 : 1)
     }

@@ -233,7 +233,7 @@ struct SpeakerRow: View {
                         Slider(value: config.bassDB, in: -12...12, step: 0.5)
                         Text(String(format: "%+.0f dB", c.bassDB)).monospacedDigit().frame(width: 48, alignment: .trailing)
                     }
-                    .help("Turn this speaker's bass (below ~150 Hz) up or down")
+                    .help("This speaker's low end below ~250 Hz. Turn it down if the speaker sounds boomy or boxy, up if it sounds thin.")
                 }
                 HStack(spacing: 18) {
                     labeled("Nudge") {

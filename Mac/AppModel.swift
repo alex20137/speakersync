@@ -102,6 +102,8 @@ final class AppModel: ObservableObject {
     @Published var masterDB: Double = -3 { didSet { pushParams(); save(); scheduleBroadcast() } }
     @Published var upmix = UpmixSettings() { didSet { pushParams(); save(); scheduleBroadcast() } }
     @Published var eq = EQSettings() { didSet { pushParams(); save() } }
+    @Published var bass = BassSettings() { didSet { pushParams(); save() } }
+    private var lastBass: (BassSettings, Int, Double)?
     private var lastEQ: (EQSettings, Double)?
     @Published var surroundInputs: [InputDeviceInfo] = []
     @Published var surroundFormat: SurroundFormat = .s714 {
@@ -254,6 +256,7 @@ final class AppModel: ObservableObject {
     private func didStart() {
         lastLayout = nil
         lastEQ = nil
+        lastBass = nil
         starting = false
         running = true
         activeUIDs = engine.slots.map(\.uid)
@@ -373,9 +376,18 @@ final class AppModel: ObservableObject {
             let frames = Int((eff[uid] ?? 0) / 1000 * rate)
             rs.targetDelay[i] = Int32(min(frames, RenderState.maxDelayFrames))
         }
-        if lastLayout == nil || lastLayout!.0 != layout || lastLayout!.1 != upmix {
-            rs.setLayout(layout, settings: upmix)
-            lastLayout = (layout, upmix)
+        // With a bass speaker, "bass to all" has nothing left to do (the crossover already took the bass).
+        var up = upmix
+        if bass.on && bassSlotIndex != nil { up.bassToAll = false }
+        if lastLayout == nil || lastLayout!.0 != layout || lastLayout!.1 != up {
+            rs.setLayout(layout, settings: up)
+            lastLayout = (layout, up)
+        }
+        let bi = bassSlotIndex ?? -1
+        if lastBass == nil || lastBass!.0 != bass || lastBass!.1 != bi || lastBass!.2 != engine.sampleRate {
+            rs.setBassManagement(on: bass.on && bi >= 0, slot: bi, crossoverHz: bass.crossoverHz,
+                                 levelDB: bass.levelDB, sampleRate: engine.sampleRate)
+            lastBass = (bass, bi, engine.sampleRate)
         }
         rs.masterTarget = Float(pow(10, masterDB / 20))
         if lastEQ == nil || lastEQ!.0 != eq || lastEQ!.1 != engine.sampleRate {
@@ -392,6 +404,33 @@ final class AppModel: ObservableObject {
         }
         rs.setDiscreteChannels(surroundFormat.channels.map { ($0.azimuth, $0.kind, $0.gain) })
         scheduleLipSync()
+    }
+
+    // MARK: Bass management
+
+    /// The speaker that plays the deep bass: your pick if it's on, otherwise the most capable guess
+    /// (a Spark, then the built-in speakers, then anything that isn't a tiny "Go" or "Clip" speaker).
+    var bassSpeakerUID: String? {
+        let on = running ? activeUIDs : activeDevices.map(\.uid)
+        guard on.count > 1 else { return nil }
+        if let u = bass.speakerUID, on.contains(u) { return u }
+        return Self.autoBassSpeaker(on.compactMap { uid in devices.first { $0.uid == uid } })
+    }
+
+    static func autoBassSpeaker(_ devs: [AudioDeviceInfo]) -> String? {
+        func score(_ d: AudioDeviceInfo) -> Int {
+            let n = d.name.lowercased()
+            if n.contains("spark") { return 3 }
+            if d.isBuiltIn { return 2 }
+            if n.contains("go") || n.contains("clip") || n.contains("mini") { return 0 }
+            return 1
+        }
+        return devs.max { score($0) < score($1) }?.uid
+    }
+
+    private var bassSlotIndex: Int? {
+        guard let u = bassSpeakerUID, let i = activeUIDs.firstIndex(of: u), i < RenderState.maxSlots else { return nil }
+        return i
     }
 
     /// Measured alignment + manual nudge per speaker, shifted so the earliest is 0 ms.
@@ -812,6 +851,7 @@ final class AppModel: ObservableObject {
         d.set(Array(calibratedSet), forKey: "calibratedSet")
         d.set(lipSyncOn, forKey: "lipSyncOn")
         if let data = try? JSONEncoder().encode(eq) { d.set(data, forKey: "eq.v1") }
+        if let data = try? JSONEncoder().encode(bass) { d.set(data, forKey: "bass.v1") }
         d.set(videoAdjustMs, forKey: "videoAdjustMs")
     }
 
@@ -833,6 +873,7 @@ final class AppModel: ObservableObject {
         clockUID = d.string(forKey: "clockUID")
         calibratedSet = Set(d.stringArray(forKey: "calibratedSet") ?? [])
         if let data = d.data(forKey: "eq.v1"), let e = try? JSONDecoder().decode(EQSettings.self, from: data) { eq = e }
+        if let data = d.data(forKey: "bass.v1"), let b = try? JSONDecoder().decode(BassSettings.self, from: data) { bass = b }
         if d.object(forKey: "lipSyncOn") != nil { lipSyncOn = d.bool(forKey: "lipSyncOn") }
         videoAdjustMs = d.double(forKey: "videoAdjustMs")
     }

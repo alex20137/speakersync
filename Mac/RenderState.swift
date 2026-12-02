@@ -219,6 +219,23 @@ final class RenderState {
     private var meqOn = false
     private var meqGain: Float = 1
     private var meqGainCur: Float = 1
+
+    // Bass management: a Linkwitz-Riley 4th-order crossover takes the deep bass out of every channel
+    // and sends it (summed to mono) to one capable speaker, like a receiver with a subwoofer.
+    // Coefficients: [LP b0 b1 b2 a1 a2, HP b0 b1 b2 a1 a2]; each LR4 filter is two identical Butterworth biquads.
+    private let bmCoef = UnsafeMutablePointer<Double>.allocate(capacity: 10)
+    private let bmPending = UnsafeMutablePointer<Double>.allocate(capacity: 10)
+    /// High-pass state per input channel (2 sections x 2 values), plus the low-pass state of the mono sum.
+    private let bmHPState = UnsafeMutablePointer<Double>.allocate(capacity: (RenderState.maxInputChannels + 2) * 4)
+    private let bmLPState = UnsafeMutablePointer<Double>.allocate(capacity: 4)
+    /// The mono bass lane, on the same time base as the virtual speaker rings.
+    private let lowRing = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.ringSize)
+    private var bmPendingOn = false, bmPendingSlot: Int32 = -1, bmPendingLevel: Float = 1
+    private var bmDirty = false
+    private var bmOn = false
+    /// Slot that plays the bass lane (-1 = none).
+    private(set) var bassSlot: Int32 = -1
+    private var bmLevel: Float = 1
     private var masterCur: Float = 1
     var source: Source = .silence
     var stereoMode = false
@@ -335,6 +352,11 @@ final class RenderState {
         meqBandOn.initialize(repeating: false, count: 10)
         meqPendingBandOn.initialize(repeating: false, count: 10)
         meqState.initialize(repeating: 0, count: (RenderState.maxInputChannels + 2) * 10 * 2)
+        bmCoef.initialize(repeating: 0, count: 10)
+        bmPending.initialize(repeating: 0, count: 10)
+        bmHPState.initialize(repeating: 0, count: (RenderState.maxInputChannels + 2) * 4)
+        bmLPState.initialize(repeating: 0, count: 4)
+        lowRing.initialize(repeating: 0, count: RenderState.ringSize)
         eqOn.initialize(repeating: false, count: RenderState.maxSlots)
         eqState.initialize(repeating: 0, count: RenderState.maxSlots * 8 * 2)
         chirp.initialize(to: 0)
@@ -468,11 +490,105 @@ final class RenderState {
         meqGainCur = g1
     }
 
+    /// Butterworth (Q 0.7071) low- or high-pass biquad: [b0, b1, b2, a1, a2].
+    static func butterworth(lowPass: Bool, freq: Double, sampleRate: Double) -> [Double] {
+        let w0 = 2 * Double.pi * min(freq, sampleRate * 0.45) / sampleRate
+        let cs = cos(w0)
+        let alpha = sin(w0) / (2 * 0.7071067811865476)
+        let a0 = 1 + alpha
+        let b0 = (lowPass ? (1 - cs) : (1 + cs)) / 2
+        let b1 = lowPass ? (1 - cs) : -(1 + cs)
+        return [b0 / a0, b1 / a0, b0 / a0, -2 * cs / a0, (1 - alpha) / a0]
+    }
+
+    /// Route deep bass to `slot` only (crossover at `crossoverHz`), or turn bass management off.
+    func setBassManagement(on: Bool, slot: Int, crossoverHz: Double, levelDB: Double, sampleRate rate: Double? = nil) {
+        let sr = rate ?? sampleRate
+        let lp = RenderState.butterworth(lowPass: true, freq: crossoverHz, sampleRate: sr)
+        let hp = RenderState.butterworth(lowPass: false, freq: crossoverHz, sampleRate: sr)
+        for k in 0..<5 { bmPending[k] = lp[k]; bmPending[5 + k] = hp[k] }
+        bmPendingOn = on && slot >= 0 && slot < RenderState.maxSlots
+        bmPendingSlot = Int32(bmPendingOn ? slot : -1)
+        bmPendingLevel = Float(pow(10, levelDB / 20))
+        bmDirty = true
+    }
+
+    /// Two cascaded biquads (= one LR4 half) over one sample. `z` holds 4 state values.
+    @inline(__always)
+    private func lr4(_ x: Double, _ c: UnsafeMutablePointer<Double>, _ z: UnsafeMutablePointer<Double>) -> Double {
+        let b0 = c[0], b1 = c[1], b2 = c[2], a1 = c[3], a2 = c[4]
+        let y1 = b0 * x + z[0]
+        z[0] = b1 * x - a1 * y1 + z[1]
+        z[1] = b2 * x - a2 * y1
+        let y2 = b0 * y1 + z[2]
+        z[2] = b1 * y1 - a1 * y2 + z[3]
+        z[3] = b2 * y1 - a2 * y2
+        return y2
+    }
+
+    /// Splits the source: high-passes every channel in place and writes the mono low band to `lowRing`.
+    /// `zeroLatency`: the render path that follows adds no delay (clean stereo, discrete), so the bass
+    /// lane is written `fftN` back, exactly like those paths write the speaker rings.
+    private func runBassManagement(_ n: Int, discrete: Bool, zeroLatency: Bool, _ m0: Float, _ mt: Float) {
+        if bmDirty {
+            bmDirty = false
+            bmCoef.update(from: bmPending, count: 10)
+            if bmPendingOn && !bmOn {
+                bmHPState.update(repeating: 0, count: (RenderState.maxInputChannels + 2) * 4)
+                bmLPState.update(repeating: 0, count: 4)
+            }
+            bmOn = bmPendingOn
+            bassSlot = bmPendingSlot
+            bmLevel = bmPendingLevel
+        }
+        let base = inCount - (zeroLatency ? Int64(N) : 0)
+        let active = bmOn && (source == .tap || source == .file || source == .multichannel)
+        guard active else {
+            for i in 0..<n { lowRing[Int(base + Int64(i)) & mask] = 0 }
+            return
+        }
+        let lpC = bmCoef, hpC = bmCoef + 5
+        let invN = 1 / Float(n)
+        let lvl = bmLevel
+        let maxF = RenderState.maxFrames
+        if discrete {
+            let lfe = ChannelKind.lfe.rawValue, unused = ChannelKind.unused.rawValue
+            for i in 0..<n {
+                var sum = 0.0
+                for j in 0..<min(chCount, RenderState.maxInputChannels) where chKind[j] != unused {
+                    let p = mcIn + j * maxF + i
+                    if chKind[j] == lfe {
+                        sum += Double(p.pointee * chGain[j]) * 1.4     // LFE only feeds the bass speaker
+                        p.pointee = 0
+                    } else {
+                        sum += Double(p.pointee * chGain[j]) * 0.5
+                        p.pointee = Float(lr4(Double(p.pointee), hpC, bmHPState + (2 + j) * 4))
+                    }
+                }
+                let g = m0 + (mt - m0) * Float(i) * invN
+                lowRing[Int(base + Int64(i)) & mask] = Float(lr4(sum, lpC, bmLPState)) * lvl * g
+            }
+            scratchL.update(from: mcIn, count: n)
+            scratchR.update(from: mcIn + maxF, count: n)
+        } else {
+            for i in 0..<n {
+                let l = Double(scratchL[i]), r = Double(scratchR[i])
+                // L+R at -3 dB: centred (mono) bass keeps its level, hard-panned bass loses 3 dB.
+                let low = lr4((l + r) * 0.7071, lpC, bmLPState)
+                scratchL[i] = Float(lr4(l, hpC, bmHPState))
+                scratchR[i] = Float(lr4(r, hpC, bmHPState + 4))
+                let g = m0 + (mt - m0) * Float(i) * invN
+                lowRing[Int(base + Int64(i)) & mask] = Float(low) * lvl * g
+            }
+        }
+    }
+
     func setBass(slot s: Int, db: Double) {
         guard s < RenderState.maxSlots else { return }
         if abs(db) < 0.05 { eqOn[s] = false; return }
         let A = pow(10, db / 40)
-        let w0 = 2 * Double.pi * 150 / sampleRate
+        // 250 Hz corner: reaches the 150-350 Hz "boom/boxiness" of small speakers, not just deep bass.
+        let w0 = 2 * Double.pi * 250 / sampleRate
         let cs = cos(w0), sn = sin(w0)
         let alpha = sn / 2 * 2.0.squareRoot()          // shelf slope S = 1
         let sq = 2 * A.squareRoot() * alpha
@@ -559,6 +675,7 @@ final class RenderState {
         let hop = RenderState.hop
         let discrete = source == .multichannel && discreteActive
         let direct = !discrete && stereoMode && source != .orbit
+        runBassManagement(n, discrete: discrete, zeroLatency: discrete || direct, m0, mt)
         if discrete {
             renderDiscrete(lay, n, m0, mt)
         } else if direct {
@@ -956,6 +1073,10 @@ final class RenderState {
         let d0 = Int(curDelay[s]), d1 = Int(targetDelay[s])
         let invN = 1 / Float(n)
         let lat = Int64(RenderState.processingLatency)
+        let isBass = bmOn && Int32(s) == bassSlot
+        // A speaker used as an L/R pair gets the mono bass on both drivers at -3 dB each.
+        let lowShare: Float = lay.slotVirtual[s * 2] != lay.slotVirtual[s * 2 + 1] ? 0.7071 : 1
+        let lStart1 = now - lat - Int64(d1), lStart0 = now - lat - Int64(d0)
         for c in 0..<ch {
             let gc = min(chOff + c, 1)
             let z = eqState + (s * 8 + min(chOff + c, 7)) * 2
@@ -974,6 +1095,14 @@ final class RenderState {
                     // Crossfade when the delay changes so nudging doesn't click.
                     let x0 = r[Int(start0 + Int64(i)) & mask]
                     x = x0 + (x - x0) * t
+                }
+                if isBass {
+                    var lo = lowRing[Int(lStart1 + Int64(i)) & mask]
+                    if d0 != d1 {
+                        let l0 = lowRing[Int(lStart0 + Int64(i)) & mask]
+                        lo = l0 + (lo - l0) * t
+                    }
+                    x += lo * lowShare
                 }
                 if eq {
                     // Transposed direct form II biquad
@@ -1031,4 +1160,14 @@ struct EQSettings: Codable, Equatable {
         preampDB = p.preampDB
         gainsDB = p.gainsDB
     }
+}
+
+/// Where the deep bass goes. Below ~80-120 Hz your ears can't tell direction, so a receiver sends it
+/// to the one speaker that can play it (the subwoofer) and filters it out of the small ones.
+struct BassSettings: Codable, Equatable {
+    var on = true
+    /// nil = automatic choice
+    var speakerUID: String?
+    var crossoverHz: Double = 120
+    var levelDB: Double = 0
 }

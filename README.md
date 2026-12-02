@@ -79,6 +79,24 @@ infers direction from the stereo image, the way receivers do with "Dolby Surroun
 Defaults: built-in speakers → Center (used as an L/R pair), anything named JBL/Go 4 → Front Left,
 Spark → Front Right.
 
+## Bass speaker (bass management)
+
+Like a receiver with a subwoofer: a Linkwitz-Riley 4th-order crossover (default **120 Hz**) takes the
+deep bass out of every channel and sends it, summed to mono, to the one speaker that can play it.
+Below ~100 Hz your ears can't tell where bass comes from, so nothing is lost. The small speakers stop
+straining, so they sound cleaner and less boomy.
+
+- **Plays the bass:** Automatic picks a Spark, then the built-in speakers, then anything that isn't a
+  tiny "Go"/"Clip"/"Mini" speaker. Or choose one. Example: Spark Mini (down to ~45 Hz) plays the bass,
+  JBL Go 4 (~100 Hz and up) doesn't.
+- **Crossover:** set it above the smallest speaker's bass limit (LR4 is −6 dB at the crossover).
+- The bass lane is aligned with the **front** speakers, like a subwoofer aligned to the mains, even when
+  the bass speaker sits behind you.
+- Per-speaker **Bass** is a low shelf at 250 Hz, which reaches the 150–350 Hz boxiness of small speakers.
+
+Tests: 40 Hz drops ~38 dB in the other speakers, 2 kHz is unchanged, and the bass arrives within the
+crossover's ~3 ms group delay of the front speakers in both clean-stereo and 3D modes.
+
 ## Equalizer
 
 A 10-band graphic EQ (the Music app's bands: 32 Hz – 16 kHz) applied to everything SpeakerSync

@@ -83,6 +83,10 @@ struct CalibrationPanel: View {
 
             Divider()
 
+            BassControls()
+
+            Divider()
+
             EqualizerControls()
 
             Divider()
@@ -204,8 +208,10 @@ struct SurroundControls: View {
                        text: "\(Int(model.upmix.rearDelayMs)) ms",
                        help: "A little extra delay on speakers behind you keeps voices anchored in front.")
             }
-            Toggle("Bass to all speakers", isOn: $model.upmix.bassToAll)
-                .help("Like a receiver's bass management: low bass plays from every speaker, so the small ones add up.")
+            if !model.bass.on {
+                Toggle("Bass to all speakers", isOn: $model.upmix.bassToAll)
+                    .help("Like a receiver's bass management: low bass plays from every speaker, so the small ones add up.")
+            }
 
             Button {
                 model.setOrbit(model.source != .orbit)
@@ -387,5 +393,52 @@ struct VerticalSlider: View {
                 .position(x: g.size.width / 2, y: g.size.height / 2)
         }
         .frame(minWidth: 18)
+    }
+}
+
+/// Receiver-style bass management: deep bass from every channel goes to one capable speaker.
+struct BassControls: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle(isOn: $model.bass.on) { Text("Bass speaker").font(.headline) }
+                .toggleStyle(.switch)
+            Text(model.bass.on
+                 ? "Deep bass can't be heard from a direction, so it all goes to one speaker and the others skip it. Small speakers sound cleaner and less boomy."
+                 : "Off: every speaker plays its own bass.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if model.bass.on {
+                Picker("Plays the bass", selection: Binding(
+                    get: { model.bass.speakerUID ?? "" },
+                    set: { model.bass.speakerUID = $0.isEmpty ? nil : $0 })) {
+                    Text("Automatic (\(autoName))").tag("")
+                    ForEach(model.activeDevices) { d in Text(d.name).tag(d.uid) }
+                }
+                row("Crossover", value: $model.bass.crossoverHz, range: 60...200, step: 5,
+                    text: "\(Int(model.bass.crossoverHz)) Hz",
+                    help: "Bass below this goes only to the bass speaker. Lower = more directional sound from the small speakers; higher = less boom from them. 100-150 Hz suits small Bluetooth speakers.")
+                row("Bass level", value: $model.bass.levelDB, range: -12...12, step: 0.5,
+                    text: String(format: "%+.1f dB", model.bass.levelDB),
+                    help: "How loud the bass speaker plays the deep bass.")
+            }
+        }
+    }
+
+    private var autoName: String {
+        let uid = AppModel.autoBassSpeaker(model.activeDevices)
+        return model.activeDevices.first { $0.uid == uid }?.name ?? "none"
+    }
+
+    private func row(_ label: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double,
+                     text: String, help: String) -> some View {
+        HStack(spacing: 8) {
+            Text(label).frame(width: 74, alignment: .leading)
+            Slider(value: value, in: range, step: step)
+            Text(text).monospacedDigit().frame(width: 64, alignment: .trailing)
+        }
+        .help(help)
     }
 }
