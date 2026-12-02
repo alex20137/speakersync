@@ -229,6 +229,13 @@ struct SpeakerRow: View {
                         Slider(value: config.gainDB, in: -24...6)
                         Text(String(format: "%+.1f dB", c.gainDB)).monospacedDigit().frame(width: 60, alignment: .trailing)
                     }
+                    labeled("Bass") {
+                        Slider(value: config.bassDB, in: -12...12, step: 0.5)
+                        Text(String(format: "%+.0f dB", c.bassDB)).monospacedDigit().frame(width: 48, alignment: .trailing)
+                    }
+                    .help("Turn this speaker's bass (below ~150 Hz) up or down")
+                }
+                HStack(spacing: 18) {
                     labeled("Nudge") {
                         Slider(value: config.trimMs, in: -60...60, step: 0.5)
                         Text(String(format: "%+.1f ms", c.trimMs)).monospacedDigit().frame(width: 64, alignment: .trailing)

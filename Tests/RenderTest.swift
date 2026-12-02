@@ -197,6 +197,24 @@ struct RenderTest {
             check(!st.discrete && st.shares[1] + st.shares[2] > 0.85, "stereo-only input falls back to the 3D upmix")
         }
 
+        // 4. Per-speaker bass EQ: low shelf below ~150 Hz.
+        do {
+            func level(_ freq: Double, bassDB: Double) -> Double {
+                var st = UpmixSettings(); st.bassToAll = false
+                var rig = Rig(slots: [SlotLayout(azimuth: 0, stereoPair: false, spread: 0, channels: 2)], settings: st)
+                rig.rs.setBass(slot: 0, db: bassDB)
+                let sine = (0..<48000).map { Float(0.2 * sin(2 * Double.pi * freq * Double($0) / 48000)) }
+                let out = rig.run(left: sine, right: sine, cycles: 60)
+                let skip = 20 * 512
+                let e = energy(out[0][0], from: skip) / Double(out[0][0].count - skip)
+                return 10 * log10(e)
+            }
+            for (f, db, expected) in [(40.0, -6.0, -6.0), (40.0, 6.0, 6.0), (3000.0, -6.0, 0.0), (3000.0, 6.0, 0.0)] {
+                let change = level(f, bassDB: db) - level(f, bassDB: 0)
+                check(abs(change - expected) < 1.0, String(format: "bass %+.0f dB at %.0f Hz changes level by %+.1f dB (expected %+.0f)", db, f, change, expected))
+            }
+        }
+
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
         exit(failures == 0 ? 0 : 1)
     }

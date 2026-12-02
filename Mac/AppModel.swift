@@ -14,6 +14,25 @@ struct SpeakerConfig: Codable, Equatable {
     var trimMs: Double = 0
     var alignMs: Double = 0
     var muted = false
+    /// Low-shelf bass EQ (below ~150 Hz), dB.
+    var bassDB: Double = 0
+}
+
+extension SpeakerConfig {
+    // Tolerant decoding so settings saved by older versions (missing keys) still load.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init()
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? enabled
+        azimuth = try c.decodeIfPresent(Double.self, forKey: .azimuth) ?? azimuth
+        stereoPair = try c.decodeIfPresent(Bool.self, forKey: .stereoPair) ?? stereoPair
+        spread = try c.decodeIfPresent(Double.self, forKey: .spread) ?? spread
+        gainDB = try c.decodeIfPresent(Double.self, forKey: .gainDB) ?? gainDB
+        trimMs = try c.decodeIfPresent(Double.self, forKey: .trimMs) ?? trimMs
+        alignMs = try c.decodeIfPresent(Double.self, forKey: .alignMs) ?? alignMs
+        muted = try c.decodeIfPresent(Bool.self, forKey: .muted) ?? muted
+        bassDB = try c.decodeIfPresent(Double.self, forKey: .bassDB) ?? bassDB
+    }
 }
 
 enum SourceChoice: Hashable {
@@ -306,6 +325,7 @@ final class AppModel: ObservableObject {
             let chs = engine.slots.first { $0.uid == uid }?.outputChannels ?? 2
             layout.append(SlotLayout(azimuth: c.azimuth, stereoPair: c.stereoPair, spread: c.spread, channels: chs))
             rs.targetGain[i] = c.muted ? 0 : Float(pow(10, c.gainDB / 20))
+            rs.setBass(slot: i, db: c.bassDB)
             let frames = Int(max(0, c.alignMs + c.trimMs) / 1000 * rate)
             rs.targetDelay[i] = Int32(min(frames, RenderState.maxDelayFrames))
         }

@@ -197,6 +197,10 @@ final class RenderState {
     private let curGain = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxSlots)
     private let curDelay = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxSlots)
     let slotPeak = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxSlots)
+    // Per-speaker bass (low-shelf) EQ: 5 biquad coefficients per slot, state per slot channel.
+    private let eqCoef = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxSlots * 5)
+    private let eqOn = UnsafeMutablePointer<Bool>.allocate(capacity: RenderState.maxSlots)
+    private let eqState = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxSlots * 8 * 2)
 
     // Global parameters
     var masterTarget: Float = 1
@@ -310,6 +314,9 @@ final class RenderState {
         for p in [targetGain, curGain, slotPeak] { p.initialize(repeating: 0, count: RenderState.maxSlots) }
         for p in [targetDelay, curDelay, calibOrder] { p.initialize(repeating: 0, count: RenderState.maxSlots) }
         slotChannels.initialize(repeating: 2, count: RenderState.maxSlots)
+        eqCoef.initialize(repeating: 0, count: RenderState.maxSlots * 5)
+        eqOn.initialize(repeating: false, count: RenderState.maxSlots)
+        eqState.initialize(repeating: 0, count: RenderState.maxSlots * 8 * 2)
         chirp.initialize(to: 0)
         mcIn.initialize(repeating: 0, count: RenderState.maxInputChannels * RenderState.maxFrames)
         for p in [chAzimuth, chGain, inChPeak] { p.initialize(repeating: 0, count: RenderState.maxInputChannels) }
@@ -364,6 +371,25 @@ final class RenderState {
     }
 
     // MARK: Control (UI thread)
+
+    /// Low-shelf EQ below ~150 Hz for one speaker (RBJ cookbook), in dB. 0 = off.
+    func setBass(slot s: Int, db: Double) {
+        guard s < RenderState.maxSlots else { return }
+        if abs(db) < 0.05 { eqOn[s] = false; return }
+        let A = pow(10, db / 40)
+        let w0 = 2 * Double.pi * 150 / sampleRate
+        let cs = cos(w0), sn = sin(w0)
+        let alpha = sn / 2 * 2.0.squareRoot()          // shelf slope S = 1
+        let sq = 2 * A.squareRoot() * alpha
+        let a0 = (A + 1) + (A - 1) * cs + sq
+        let c = eqCoef + s * 5
+        c[0] = Float(A * ((A + 1) - (A - 1) * cs + sq) / a0)
+        c[1] = Float(2 * A * ((A - 1) - (A + 1) * cs) / a0)
+        c[2] = Float(A * ((A + 1) - (A - 1) * cs - sq) / a0)
+        c[3] = Float(-2 * ((A - 1) + (A + 1) * cs) / a0)
+        c[4] = Float(((A + 1) + (A - 1) * cs - sq) / a0)
+        eqOn[s] = true
+    }
 
     func setLayout(_ slots: [SlotLayout], settings: UpmixSettings) {
         let next = useB ? layoutA : layoutB
@@ -828,11 +854,16 @@ final class RenderState {
         }
 
         let g0 = curGain[s], g1 = targetGain[s]
+        let eq = eqOn[s]
+        let cf = eqCoef + s * 5
+        let b0 = cf[0], b1 = cf[1], b2 = cf[2], a1 = cf[3], a2 = cf[4]
         let d0 = Int(curDelay[s]), d1 = Int(targetDelay[s])
         let invN = 1 / Float(n)
         let lat = Int64(RenderState.processingLatency)
         for c in 0..<ch {
             let gc = min(chOff + c, 1)
+            let z = eqState + (s * 8 + min(chOff + c, 7)) * 2
+            var z1 = z[0], z2 = z[1]
             let v = Int(lay.slotVirtual[s * 2 + gc])
             if v >= lay.count { continue }
             let r = vring + v * RenderState.ringSize
@@ -847,11 +878,20 @@ final class RenderState {
                     let x0 = r[Int(start0 + Int64(i)) & mask]
                     x = x0 + (x - x0) * t
                 }
+                if eq {
+                    // Transposed direct form II biquad
+                    let y = b0 * x + z1
+                    z1 = b1 * x - a1 * y + z2
+                    z2 = b2 * x - a2 * y
+                    x = y
+                }
                 x *= g0 + (g1 - g0) * t
                 x = max(-1, min(1, x))
                 data[i * ch + c] = x
                 pk = max(pk, abs(x))
             }
+            z[0] = eq ? z1 : 0
+            z[1] = eq ? z2 : 0
         }
         slotPeak[s] = max(pk, slotPeak[s] * 0.8)
     }
