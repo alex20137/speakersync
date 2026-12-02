@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>SpeakerSync captures system audio so it can re-route it to all of your speakers in sync.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>SpeakerSync listens to calibration chirps to measure each speaker's delay.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>SpeakerSync talks to the SpeakerSync Remote app on your iPhone for calibration.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_speakersync._tcp</string>
+	</array>
+</dict>
+</plist>

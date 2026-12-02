@@ -1,0 +1,506 @@
+import SwiftUI
+import CoreAudio
+import AppKit
+import UniformTypeIdentifiers
+
+struct SpeakerConfig: Codable, Equatable {
+    var enabled = false
+    var role: SpeakerRole = .mono
+    var gainDB: Double = 0
+    var trimMs: Double = 0
+    var alignMs: Double = 0
+    var muted = false
+}
+
+enum SourceChoice: Hashable {
+    case system
+    case app(AudioObjectID, String)
+    case file
+    case noise
+
+    var label: String {
+        switch self {
+        case .system: "System audio"
+        case .app(_, let name): name
+        case .file: "Audio file"
+        case .noise: "Test noise"
+        }
+    }
+
+    var capture: SyncEngine.Capture {
+        switch self {
+        case .system: .system
+        case .app(let obj, _): .process(obj)
+        case .file, .noise: .none
+        }
+    }
+}
+
+enum CalibPhase: Equatable {
+    case idle
+    case waitingForPhone
+    case recording(start: Date, duration: Double, viaPhone: Bool)
+    case analyzing
+    case done
+    case failed(String)
+}
+
+final class Meters: ObservableObject {
+    @Published var slot: [String: Float] = [:]
+    @Published var input: Float = 0
+    @Published var fileProgress: Double = 0
+}
+
+final class AppModel: ObservableObject {
+    @Published var devices: [AudioDeviceInfo] = []
+    @Published var configs: [String: SpeakerConfig] = [:] {
+        didSet { configsChanged(oldValue) }
+    }
+    @Published var running = false
+    @Published var starting = false
+    @Published var status = "Stopped"
+    @Published var source: SourceChoice = .system {
+        didSet { sourceChanged(oldValue) }
+    }
+    @Published var processes: [AudioProcessInfo] = []
+    @Published var masterDB: Double = -3 { didSet { pushParams(); save(); scheduleBroadcast() } }
+    @Published var width: Double = 1 { didSet { pushParams(); save() } }
+    @Published var fileURL: URL?
+    @Published var filePlaying = true { didSet { pushParams() } }
+    @Published var clockUID: String? { didSet { if oldValue != clockUID { save(); if running { start() } } } }
+    @Published var calibPhase: CalibPhase = .idle
+    @Published var lastMeasurements: [SlotMeasurement] = []
+    @Published var matchLevels = true { didSet { save() } }
+    @Published var phones: [String] = []
+    @Published var calibratedSet: Set<String> = []
+
+    let meters = Meters()
+    let engine = SyncEngine()
+    private let server = RemoteServer()
+    private(set) var activeUIDs: [String] = []
+    private var currentPlan: CalibrationPlan?
+    private var micRecorder: MicRecorder?
+    private var pendingCalibration: (verify: Bool, phone: LineConnection<ClientMessage>?)?
+    private var fileData: (url: URL, rate: Double)?
+    private var meterTimer: Timer?
+    private var broadcastScheduled = false
+    private var loading = true
+    private let engineQueue = DispatchQueue(label: "speakersync.engine", qos: .userInitiated)
+
+    var activeDevices: [AudioDeviceInfo] { devices.filter { configs[$0.uid]?.enabled == true } }
+    var isCalibrated: Bool { !activeUIDs.isEmpty && Set(activeUIDs).isSubset(of: calibratedSet) }
+
+    init() {
+        load()
+        refreshDevices()
+        refreshProcesses()
+        var a = CA.addr(kAudioHardwarePropertyDevices)
+        AudioObjectAddPropertyListenerBlock(CA.system, &a, .main) { [weak self] _, _ in
+            self?.refreshDevices()
+        }
+        engine.onRateChange = { [weak self] in
+            guard let self else { return }
+            self.pushParams()
+            self.status = "Sample rate changed to \(Int(self.engine.sampleRate / 1000)) kHz — delays updated"
+            if self.source == .file { self.prepareFile() }
+        }
+        server.onMessage = { [weak self] m, c in self?.handle(m, from: c) }
+        server.onClientsChanged = { [weak self] in
+            self?.phones = self?.server.clients.map(\.peerName) ?? []
+        }
+        server.onReady = { [weak self] c in
+            guard let self else { return }
+            c.send(ServerMessage.state(self.sessionState()))
+        }
+        server.start()
+        meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 15, repeats: true) { [weak self] _ in self?.tickMeters() }
+        loading = false
+    }
+
+    // MARK: Devices
+
+    func refreshDevices() {
+        let list = CA.outputDevices()
+        var cfgs = configs
+        for d in list where cfgs[d.uid] == nil {
+            cfgs[d.uid] = Self.defaultConfig(for: d)
+        }
+        devices = list
+        if cfgs != configs { configs = cfgs }
+        if running {
+            let present = Set(list.map(\.uid))
+            if let lost = activeUIDs.first(where: { !present.contains($0) }) {
+                let name = engine.slots.first { $0.uid == lost }?.name ?? "A speaker"
+                stop()
+                status = "\(name) disconnected. Reconnect it and press Start."
+            }
+        }
+    }
+
+    /// Your setup by default: JBL on the left, MacBook in the middle (stereo), Spark on the right.
+    static func defaultConfig(for d: AudioDeviceInfo) -> SpeakerConfig {
+        var c = SpeakerConfig()
+        let n = d.name.lowercased()
+        if d.isBuiltIn {
+            c.enabled = true; c.role = .center
+        } else if n.contains("jbl") || n.contains("go 4") || n.contains("go4") {
+            c.enabled = true; c.role = .left
+        } else if n.contains("spark") {
+            c.enabled = true; c.role = .right
+        }
+        return c
+    }
+
+    func refreshProcesses() {
+        processes = CA.audioProcesses()
+    }
+
+    // MARK: Engine control
+
+    func start() {
+        let devs = activeDevices
+        guard !devs.isEmpty else {
+            status = "Turn on at least one speaker."
+            return
+        }
+        if devs.count > RenderState.maxSlots {
+            status = "Max \(RenderState.maxSlots) speakers."
+        }
+        let capture = source.capture
+        let clock = clockUID
+        starting = true
+        status = "Starting…"
+        engineQueue.async { [weak self, engine] in
+            do {
+                try engine.start(slots: devs, clockUID: clock, capture: capture)
+                DispatchQueue.main.async { self?.didStart() }
+            } catch {
+                DispatchQueue.main.async {
+                    self?.starting = false
+                    self?.running = false
+                    self?.status = error.localizedDescription
+                    self?.scheduleBroadcast()
+                }
+            }
+        }
+    }
+
+    private func didStart() {
+        starting = false
+        running = true
+        activeUIDs = engine.slots.map(\.uid)
+        if !isCalibrated { applyLatencyEstimate(markUncalibrated: false) }
+        if source == .file { prepareFile() }
+        pushParams()
+        let rate = Int(engine.sampleRate / 1000)
+        status = "Playing on \(activeUIDs.count) speaker\(activeUIDs.count == 1 ? "" : "s") · \(rate) kHz · clock: \(engine.clockName)"
+        scheduleBroadcast()
+        if let p = pendingCalibration {
+            pendingCalibration = nil
+            // Give Bluetooth speakers a second to wake up before chirping.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.beginCalibration(verify: p.verify, phone: p.phone) }
+        }
+    }
+
+    func stop() {
+        engineQueue.async { [engine] in engine.stop() }
+        running = false
+        starting = false
+        activeUIDs = []
+        status = "Stopped"
+        if calibPhase != .idle && calibPhase != .done { calibPhase = .idle }
+        scheduleBroadcast()
+    }
+
+    func toggle() { running || starting ? stop() : start() }
+
+    private func configsChanged(_ old: [String: SpeakerConfig]) {
+        guard !loading else { return }
+        save()
+        pushParams()
+        scheduleBroadcast()
+        if running && !starting {
+            let enabledNow = Set(activeDevices.map(\.uid))
+            if enabledNow != Set(activeUIDs) {
+                // New speaker set: restart with fresh latency estimates for anything uncalibrated.
+                start()
+            }
+        }
+    }
+
+    private func sourceChanged(_ old: SourceChoice) {
+        if source == .file && fileURL == nil {
+            DispatchQueue.main.async { self.pickFile() }
+        }
+        if running && source.capture != old.capture {
+            start()
+        } else {
+            if source == .file { prepareFile() }
+            pushParams()
+        }
+        scheduleBroadcast()
+    }
+
+    func pushParams() {
+        let rs = engine.rs
+        let rate = engine.sampleRate
+        for (i, uid) in activeUIDs.enumerated() where i < RenderState.maxSlots {
+            let c = configs[uid] ?? SpeakerConfig()
+            rs.roleCode[i] = c.role.renderCode
+            rs.targetGain[i] = c.muted ? 0 : Float(pow(10, c.gainDB / 20))
+            let frames = Int(max(0, c.alignMs + c.trimMs) / 1000 * rate)
+            rs.targetDelay[i] = Int32(min(frames, RenderState.maxDelayFrames))
+        }
+        rs.masterTarget = Float(pow(10, masterDB / 20))
+        rs.width = Float(width)
+        rs.filePlaying = filePlaying
+        switch source {
+        case .system, .app: rs.source = .tap
+        case .file: rs.source = fileData == nil ? .silence : .file
+        case .noise: rs.source = .noise
+        }
+    }
+
+    /// Before calibration: align using the latencies CoreAudio reports (often decent for Bluetooth, never exact).
+    func applyLatencyEstimate(markUncalibrated: Bool = true) {
+        let devs = activeDevices
+        let maxL = devs.map(\.latencyMs).max() ?? 0
+        var cfgs = configs
+        for d in devs {
+            cfgs[d.uid]?.alignMs = (maxL - d.latencyMs).rounded()
+            if markUncalibrated { cfgs[d.uid]?.trimMs = 0 }
+        }
+        if markUncalibrated { calibratedSet = []; lastMeasurements = [] }
+        configs = cfgs
+    }
+
+    func identify(_ uid: String) {
+        guard running, let i = activeUIDs.firstIndex(of: uid) else { return }
+        let rs = engine.rs
+        rs.identifyEnd = rs.frameCounter + Int64(1.5 * engine.sampleRate)
+        rs.identifySlot = Int32(i)
+    }
+
+    // MARK: File source
+
+    func pickFile() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.audio]
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            fileURL = url
+            fileData = nil
+            prepareFile()
+        } else if fileURL == nil {
+            source = .noise
+        }
+    }
+
+    private func prepareFile() {
+        guard let url = fileURL else { return }
+        let rate = running ? engine.sampleRate : 48000
+        if let f = fileData, f.url == url, f.rate == rate { return }
+        status = "Loading \(url.lastPathComponent)…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let (l, r) = try AudioFileLoader.load(url, sampleRate: rate)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.engine.rs.setFile(left: l, right: r)
+                    self.fileData = (url, rate)
+                    self.pushParams()
+                    self.status = self.running ? "Playing \(url.lastPathComponent)" : "Loaded \(url.lastPathComponent)"
+                }
+            } catch {
+                DispatchQueue.main.async { self?.status = "Couldn't open file: \(error.localizedDescription)" }
+            }
+        }
+    }
+
+    // MARK: Calibration
+
+    func beginCalibration(verify: Bool, phone: LineConnection<ClientMessage>?) {
+        if !running {
+            pendingCalibration = (verify, phone)
+            if !starting { start() }
+            return
+        }
+        guard !starting else { return }
+        let names = activeUIDs.map { uid in engine.slots.first { $0.uid == uid }?.name ?? uid }
+        let plan = CalibrationPlan(id: UUID(), slotIDs: activeUIDs, slotNames: names, useCurrentDelays: verify)
+        currentPlan = plan
+        if let phone {
+            calibPhase = .waitingForPhone
+            phone.send(ServerMessage.calibrationPlan(plan))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+                if self?.calibPhase == .waitingForPhone, self?.currentPlan?.id == plan.id {
+                    self?.calibPhase = .failed("The iPhone didn't start recording. Check microphone permission.")
+                }
+            }
+        } else {
+            MicRecorder.requestPermission { [weak self] ok in
+                guard let self else { return }
+                guard ok else { self.calibPhase = .failed(MicRecorder.RecorderError.denied.localizedDescription); return }
+                let rec = MicRecorder()
+                do {
+                    try rec.start()
+                } catch {
+                    self.calibPhase = .failed(error.localizedDescription)
+                    return
+                }
+                self.micRecorder = rec
+                self.engine.startCalibration(plan)
+                self.calibPhase = .recording(start: Date(), duration: plan.recordDuration, viaPhone: false)
+                DispatchQueue.main.asyncAfter(deadline: .now() + plan.recordDuration) {
+                    let samples = rec.stop()
+                    self.micRecorder = nil
+                    self.analyze(samples, sampleRate: rec.sampleRate, plan: plan)
+                }
+            }
+        }
+    }
+
+    private func analyze(_ samples: [Float], sampleRate: Double, plan: CalibrationPlan) {
+        calibPhase = .analyzing
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let result = try CalibrationAnalyzer.analyze(recording: samples, sampleRate: sampleRate, plan: plan)
+                DispatchQueue.main.async { self?.applyCalibration(result) }
+            } catch {
+                DispatchQueue.main.async { self?.calibPhase = .failed(error.localizedDescription) }
+            }
+        }
+    }
+
+    /// Delay every speaker so its sound arrives at the mic at the same moment as the slowest one.
+    func applyCalibration(_ result: CalibrationResult) {
+        guard let plan = currentPlan, plan.id == result.planID else { return }
+        lastMeasurements = result.measurements
+        let bad = result.measurements.filter { !$0.ok }
+        if !bad.isEmpty {
+            calibPhase = .failed(CalibrationError.speakersNotHeard(bad.map(\.name)).localizedDescription)
+            server.broadcast(.error(CalibrationError.speakersNotHeard(bad.map(\.name)).localizedDescription))
+            return
+        }
+        let maxO = result.measurements.map(\.offsetMs).max() ?? 0
+        let minLevel = result.measurements.map(\.levelDB).min() ?? 0
+        var newDelay: [String: Double] = [:]
+        for m in result.measurements {
+            let c = configs[m.id] ?? SpeakerConfig()
+            let applied = plan.useCurrentDelays ? max(0, c.alignMs + c.trimMs) : 0
+            newDelay[m.id] = applied + maxO - m.offsetMs
+        }
+        let minD = newDelay.values.min() ?? 0
+        var cfgs = configs
+        for m in result.measurements {
+            cfgs[m.id]?.alignMs = (((newDelay[m.id] ?? 0) - minD) * 10).rounded() / 10
+            cfgs[m.id]?.trimMs = 0
+            if matchLevels {
+                cfgs[m.id]?.gainDB = max(-24, min(0, ((minLevel - m.levelDB) * 10).rounded() / 10))
+            }
+        }
+        configs = cfgs
+        calibratedSet = Set(result.measurements.map(\.id))
+        save()
+        calibPhase = .done
+        server.broadcast(.calibrationApplied(result.measurements))
+        scheduleBroadcast()
+    }
+
+    // MARK: iPhone remote
+
+    private func handle(_ msg: ClientMessage, from conn: LineConnection<ClientMessage>) {
+        switch msg {
+        case .hello(let name):
+            conn.peerName = name
+            phones = server.clients.map(\.peerName)
+            conn.send(ServerMessage.state(sessionState()))
+        case .startCalibration(let verify):
+            beginCalibration(verify: verify, phone: conn)
+        case .recordingStarted(let id):
+            guard let plan = currentPlan, plan.id == id else { return }
+            engine.startCalibration(plan)
+            calibPhase = .recording(start: Date(), duration: plan.recordDuration, viaPhone: true)
+        case .calibrationResult(let r):
+            applyCalibration(r)
+        case .calibrationFailed(_, let reason):
+            calibPhase = .failed(reason)
+        case .setTrim(let id, let ms):
+            configs[id]?.trimMs = ms
+        case .setGain(let id, let db):
+            configs[id]?.gainDB = db
+        case .setMuted(let id, let muted):
+            configs[id]?.muted = muted
+        case .identify(let id):
+            identify(id)
+        case .setMaster(let db):
+            masterDB = db
+        case .setRunning(let on):
+            if on && !running { start() } else if !on && running { stop() }
+        }
+    }
+
+    func sessionState() -> SessionState {
+        let slots = activeDevices.map { d -> SlotInfo in
+            let c = configs[d.uid] ?? SpeakerConfig()
+            return SlotInfo(id: d.uid, name: d.name, role: c.role, isBluetooth: d.isBluetooth,
+                            alignMs: c.alignMs, trimMs: c.trimMs, gainDB: c.gainDB, muted: c.muted,
+                            reportedLatencyMs: d.latencyMs)
+        }
+        return SessionState(macName: Host.current().localizedName ?? "Mac", running: running,
+                            sampleRate: engine.sampleRate, masterDB: masterDB, sourceName: source.label,
+                            calibrated: isCalibrated, slots: slots)
+    }
+
+    private func scheduleBroadcast() {
+        guard !broadcastScheduled else { return }
+        broadcastScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self else { return }
+            self.broadcastScheduled = false
+            self.server.broadcast(.state(self.sessionState()))
+        }
+    }
+
+    // MARK: Meters
+
+    private func tickMeters() {
+        guard running else {
+            if meters.input != 0 { meters.input = 0; meters.slot = [:] }
+            return
+        }
+        let rs = engine.rs
+        var m: [String: Float] = [:]
+        for (i, uid) in activeUIDs.enumerated() where i < RenderState.maxSlots { m[uid] = rs.slotPeak[i] }
+        meters.slot = m
+        meters.input = rs.inputPeak
+        meters.fileProgress = rs.fileProgress
+    }
+
+    // MARK: Persistence
+
+    private func save() {
+        guard !loading else { return }
+        let d = UserDefaults.standard
+        if let data = try? JSONEncoder().encode(configs) { d.set(data, forKey: "configs") }
+        d.set(masterDB, forKey: "masterDB")
+        d.set(width, forKey: "width")
+        d.set(clockUID, forKey: "clockUID")
+        d.set(matchLevels, forKey: "matchLevels")
+        d.set(Array(calibratedSet), forKey: "calibratedSet")
+    }
+
+    private func load() {
+        let d = UserDefaults.standard
+        if let data = d.data(forKey: "configs"), let c = try? JSONDecoder().decode([String: SpeakerConfig].self, from: data) {
+            configs = c
+        }
+        if d.object(forKey: "masterDB") != nil { masterDB = d.double(forKey: "masterDB") }
+        if d.object(forKey: "width") != nil { width = d.double(forKey: "width") }
+        if d.object(forKey: "matchLevels") != nil { matchLevels = d.bool(forKey: "matchLevels") }
+        clockUID = d.string(forKey: "clockUID")
+        calibratedSet = Set(d.stringArray(forKey: "calibratedSet") ?? [])
+    }
+}

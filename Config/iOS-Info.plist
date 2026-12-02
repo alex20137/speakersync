@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>SpeakerSync Remote records calibration chirps at your listening spot to line up your speakers.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>SpeakerSync Remote finds and controls SpeakerSync on your Mac over Wi-Fi.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_speakersync._tcp</string>
+	</array>
+</dict>
+</plist>

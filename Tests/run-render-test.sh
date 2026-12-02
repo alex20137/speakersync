@@ -1,0 +1,7 @@
+#!/bin/sh
+# Builds and runs the offline mixer test.
+set -e
+cd "$(dirname "$0")/.."
+OUT="${TMPDIR:-/tmp}/speakersync-render-test"
+swiftc -O -parse-as-library Shared/Protocol.swift Shared/Calibration.swift Mac/RenderState.swift Tests/RenderTest.swift -o "$OUT"
+"$OUT"

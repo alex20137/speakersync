@@ -1,0 +1,246 @@
+import SwiftUI
+
+struct ContentView: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    StageView()
+                        .frame(height: 300)
+                    Text("Speakers")
+                        .font(.title3.weight(.semibold))
+                    ForEach(model.devices) { d in
+                        SpeakerRow(device: d)
+                    }
+                    if model.devices.isEmpty {
+                        Text("No output devices found. Connect your Bluetooth speakers in System Settings › Bluetooth.")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(20)
+            }
+            Divider()
+            ScrollView {
+                CalibrationPanel()
+                    .padding(20)
+            }
+            .frame(width: 340)
+            .background(.background.secondary)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { StatusBar() }
+        .toolbar { TransportBar() }
+    }
+}
+
+struct StatusBar: View {
+    @EnvironmentObject var model: AppModel
+    @EnvironmentObject var meters: Meters
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(model.running ? Color.green : (model.starting ? Color.yellow : Color.secondary))
+                .frame(width: 8, height: 8)
+            Text(model.status)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer()
+            Text("Input").foregroundStyle(.secondary)
+            LevelBar(level: meters.input)
+                .frame(width: 120, height: 6)
+        }
+        .font(.caption)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider() }
+    }
+}
+
+// MARK: - Transport / source
+
+struct TransportBar: ToolbarContent {
+    @EnvironmentObject var model: AppModel
+
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            HStack(spacing: 8) {
+                Image(systemName: "hifispeaker.2.fill")
+                    .foregroundStyle(.tint)
+                Text("SpeakerSync").font(.headline)
+            }
+        }
+        ToolbarItemGroup(placement: .principal) {
+            Button {
+                model.toggle()
+            } label: {
+                Label(model.running ? "Stop" : (model.starting ? "Starting…" : "Start"),
+                      systemImage: model.running ? "stop.fill" : "play.fill")
+                    .frame(minWidth: 80)
+            }
+            .labelStyle(.titleAndIcon)
+            .buttonStyle(.borderedProminent)
+            .tint(model.running ? .red : .accentColor)
+            .keyboardShortcut(.space, modifiers: [])
+
+            Menu {
+                Button("System audio (all apps)") { model.source = .system }
+                Menu("Single app") {
+                    ForEach(model.processes) { p in
+                        Button(p.isPlaying ? "\(p.name)  ♪" : p.name) { model.source = .app(p.objectID, p.name) }
+                    }
+                    Divider()
+                    Button("Refresh list") { model.refreshProcesses() }
+                }
+                Button("Audio file…") {
+                    model.source = .file
+                    model.pickFile()
+                }
+                Button("Pink noise (test)") { model.source = .noise }
+            } label: {
+                Label(sourceLabel, systemImage: sourceIcon)
+                    .labelStyle(.titleAndIcon)
+            }
+            .fixedSize()
+
+            if model.source == .file {
+                Button {
+                    model.filePlaying.toggle()
+                } label: {
+                    Image(systemName: model.filePlaying ? "pause.fill" : "play.fill")
+                }
+            }
+
+        }
+        ToolbarItem(placement: .primaryAction) {
+            HStack(spacing: 6) {
+                Image(systemName: "speaker.fill").foregroundStyle(.secondary)
+                Slider(value: $model.masterDB, in: -40...6)
+                    .frame(width: 140)
+                Text(String(format: "%+.0f dB", model.masterDB))
+                    .monospacedDigit()
+                    .frame(width: 48, alignment: .trailing)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var sourceLabel: String {
+        if model.source == .file, let url = model.fileURL { return url.lastPathComponent }
+        return model.source.label
+    }
+
+    private var sourceIcon: String {
+        switch model.source {
+        case .system: "macwindow.on.rectangle"
+        case .app: "app.badge"
+        case .file: "music.note"
+        case .noise: "waveform"
+        }
+    }
+}
+
+struct LevelBar: View {
+    var level: Float
+    var body: some View {
+        GeometryReader { g in
+            let db = 20 * log10(max(Double(level), 1e-5))
+            let frac = max(0, min(1, (db + 60) / 60))
+            ZStack(alignment: .leading) {
+                Capsule().fill(.quaternary)
+                Capsule()
+                    .fill(db > -3 ? Color.red : (db > -12 ? Color.yellow : Color.green))
+                    .frame(width: g.size.width * frac)
+            }
+        }
+    }
+}
+
+// MARK: - Speaker row
+
+struct SpeakerRow: View {
+    @EnvironmentObject var model: AppModel
+    @EnvironmentObject var meters: Meters
+    let device: AudioDeviceInfo
+
+    private var config: Binding<SpeakerConfig> {
+        Binding(get: { model.configs[device.uid] ?? SpeakerConfig() },
+                set: { model.configs[device.uid] = $0 })
+    }
+
+    var body: some View {
+        let c = config.wrappedValue
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Toggle("", isOn: config.enabled)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                Image(systemName: device.symbol)
+                    .font(.title2)
+                    .frame(width: 32)
+                    .foregroundStyle(c.enabled ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(device.name).font(.headline)
+                    Text("\(device.transportName) · \(device.outputChannels) ch · reports \(Int(device.latencyMs)) ms")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Picker("Role", selection: config.role) {
+                    ForEach(SpeakerRole.allCases) { r in Text(r.label).tag(r) }
+                }
+                .labelsHidden()
+                .frame(width: 180)
+                .disabled(!c.enabled)
+                Button {
+                    model.identify(device.uid)
+                } label: {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                }
+                .help("Play a short noise burst on this speaker only")
+                .accessibilityLabel("Identify speaker")
+                .disabled(!model.running || !c.enabled)
+            }
+            if c.enabled {
+                HStack(spacing: 18) {
+                    labeled("Level") {
+                        Slider(value: config.gainDB, in: -24...6)
+                        Text(String(format: "%+.1f dB", c.gainDB)).monospacedDigit().frame(width: 60, alignment: .trailing)
+                    }
+                    labeled("Nudge") {
+                        Slider(value: config.trimMs, in: -60...60, step: 0.5)
+                        Text(String(format: "%+.1f ms", c.trimMs)).monospacedDigit().frame(width: 64, alignment: .trailing)
+                    }
+                    Toggle(isOn: config.muted) { Image(systemName: "speaker.slash") }
+                        .toggleStyle(.button)
+                        .help("Mute")
+                }
+                HStack(spacing: 10) {
+                    Text("Delay applied: ")
+                        .foregroundStyle(.secondary)
+                    + Text(String(format: "%.1f ms", max(0, c.alignMs + c.trimMs))).bold()
+                    + Text(model.calibratedSet.contains(device.uid) ? "  (measured)" : "  (estimated from reported latency)")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    LevelBar(level: meters.slot[device.uid] ?? 0)
+                        .frame(width: 160, height: 6)
+                }
+                .font(.caption)
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12).fill(.background.secondary))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(c.enabled ? Color.accentColor.opacity(0.35) : Color.clear))
+        .opacity(c.enabled ? 1 : 0.75)
+    }
+
+    @ViewBuilder
+    private func labeled<V: View>(_ title: String, @ViewBuilder _ content: () -> V) -> some View {
+        HStack(spacing: 8) {
+            Text(title).font(.caption).foregroundStyle(.secondary).frame(width: 40, alignment: .leading)
+            content()
+        }
+    }
+}
