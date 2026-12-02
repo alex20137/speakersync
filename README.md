@@ -9,7 +9,7 @@ Turn a pile of mismatched speakers into one synced "surround" setup on macOS —
 ```
 
 A Mac app captures your system audio (or one app, a file, or test noise), upmixes the stereo
-signal per speaker role, and **delays the faster speakers so everything arrives in time with the
+signal into a receiver-style 3D sound field around you, and **delays the faster speakers so everything arrives in time with the
 slowest Bluetooth speaker**. An iPhone companion app measures each speaker's real delay from your seat.
 
 ## How the sync works
@@ -28,17 +28,35 @@ slowest Bluetooth speaker**. An iPhone companion app measures each speaker's rea
 Expect roughly **150–300 ms of total latency** (that's Bluetooth). Fine for music and YouTube.
 Video players usually don't know about the extra delay, so lip-sync can drift. Not for gaming.
 
-## Roles
+## 3D surround (receiver-style upmixing)
 
-| Role | Plays |
-|---|---|
-| Left / Right | L / R. The **width** slider (>100%) pushes them wider |
-| Center (L/R stereo) | Full stereo image on a 2-channel device (e.g. MacBook speakers) |
-| Center (mono) | (L+R)/2 |
-| Surround L / R | Low-passed L−R "ambience", Haas-delayed 15 ms |
-| Mono | Full mix on every channel |
+Place each speaker around you (drag it on the circle, or pick a preset like *Front Left* or *Behind*).
+In **3D Surround** mode the engine works like a modern AV receiver's upmixer:
 
-Defaults: built-in speakers → Center, anything named JBL/Go 4 → Left, Spark → Right.
+1. **Short-time FFT** (1024-point, 75% overlap, ~21 ms) of the stereo input.
+2. **Per frequency band**, a principal-component split of the L/R covariance separates the
+   **direct** sound (something panned to one spot) from **ambience** (uncorrelated reverb / room).
+3. The direct part goes to its direction: the stereo position maps onto the front arc (**Stage width**,
+   past 90° it wraps around you like "Panorama"), and **out-of-phase** content (surround-encoded
+   movies, very wide effects) swings **behind you** (**Rear steering**).
+4. It's rendered with constant-power pairwise panning between whichever real speakers bracket that
+   direction, so any layout works: 2 speakers, 5, or one stuck behind the couch.
+5. **Ambience** goes to the sides/rear (**Surround level**), with a little extra **Rear delay** so
+   voices stay anchored in front (precedence effect).
+6. **Bass to all speakers** (below ~100–180 Hz) works like bass management: small speakers sum their bass.
+
+Offline tests confirm the steering. With JBL −45°, MacBook L/R pair, Spark +45° and one speaker behind:
+mono → MacBook 100%, hard-left → JBL 98%, hard-right → Spark 98%, out-of-phase → rear 100%,
+uncorrelated ambience → ~20% to each speaker. Cost: ~1% of one CPU core.
+
+**Stereo** mode simply spreads L and R across the speakers. **Circling test sound** sends noise once
+around you every 5 s, so you can check by ear that the placement matches reality.
+
+It's simulated 3D: your audio arrives as stereo, so there's no height or object data. The upmixer
+infers direction from the stereo image, the way receivers do with "Dolby Surround" / "Neural:X" upmixing.
+
+Defaults: built-in speakers → Center (used as an L/R pair), anything named JBL/Go 4 → Front Left,
+Spark → Front Right.
 
 ## Build & run
 
@@ -65,7 +83,7 @@ open build/Release/SpeakerSync.app
 ## Using it
 
 1. Pair the JBL Go 4 and Spark Mini with the Mac (System Settings › Bluetooth).
-2. Turn them on in SpeakerSync, check their roles, and press **Start**.
+2. Turn them on in SpeakerSync, drag each one on the map to where it really sits, and press **Start**.
 3. Sit in your listening spot with the iPhone app open → **Calibrate** (≈12 s, keep quiet).
    No iPhone? Use **Calibrate** under "Or use this Mac's microphone".
 4. Fine-tune by ear with **Nudge** (ms), or run **Verify & fine-tune**.
@@ -75,7 +93,7 @@ open build/Release/SpeakerSync.app
 
 ```bash
 ./Tests/run-analyzer-test.sh   # calibration math: recovers offsets within 0.1 ms, even with strong reflections
-./Tests/run-render-test.sh     # mixer: role routing + sample-exact delays
+./Tests/run-render-test.sh     # renderer: sample-exact reconstruction/delays + 3D steering checks
 ```
 
 ## Layout

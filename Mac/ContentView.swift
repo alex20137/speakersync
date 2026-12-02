@@ -8,7 +8,7 @@ struct ContentView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     StageView()
-                        .frame(height: 300)
+                        .frame(height: 400)
                     Text("Speakers")
                         .font(.title3.weight(.semibold))
                     ForEach(model.devices) { d in
@@ -99,6 +99,7 @@ struct TransportBar: ToolbarContent {
                     model.pickFile()
                 }
                 Button("Pink noise (test)") { model.source = .noise }
+                Button("Circling test sound") { model.setOrbit(true) }
             } label: {
                 Label(sourceLabel, systemImage: sourceIcon)
                     .labelStyle(.titleAndIcon)
@@ -138,6 +139,7 @@ struct TransportBar: ToolbarContent {
         case .app: "app.badge"
         case .file: "music.note"
         case .noise: "waveform"
+        case .orbit: "arrow.triangle.2.circlepath"
         }
     }
 }
@@ -188,12 +190,16 @@ struct SpeakerRow: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Picker("Role", selection: config.role) {
-                    ForEach(SpeakerRole.allCases) { r in Text(r.label).tag(r) }
+                Menu {
+                    ForEach(Placement.presets, id: \.name) { p in
+                        Button(p.name) { config.wrappedValue.azimuth = p.azimuth }
+                    }
+                } label: {
+                    Label(Placement.name(for: c.azimuth), systemImage: "location.north.circle")
                 }
-                .labelsHidden()
-                .frame(width: 180)
+                .frame(width: 170)
                 .disabled(!c.enabled)
+                .help("Where this speaker sits around you — or drag it on the map")
                 Button {
                     model.identify(device.uid)
                 } label: {
@@ -212,6 +218,11 @@ struct SpeakerRow: View {
                     labeled("Nudge") {
                         Slider(value: config.trimMs, in: -60...60, step: 0.5)
                         Text(String(format: "%+.1f ms", c.trimMs)).monospacedDigit().frame(width: 64, alignment: .trailing)
+                    }
+                    if device.outputChannels >= 2 {
+                        Toggle("L/R pair", isOn: config.stereoPair)
+                            .toggleStyle(.checkbox)
+                            .help("Use this device's two channels as two separate speakers (good for the MacBook's left/right drivers). Leave off for single-box speakers.")
                     }
                     Toggle(isOn: config.muted) { Image(systemName: "speaker.slash") }
                         .toggleStyle(.button)

@@ -75,19 +75,7 @@ struct CalibrationPanel: View {
 
             Divider()
 
-            Text("Mix").font(.headline)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("Left/Right width")
-                    Spacer()
-                    Text(String(format: "%.0f%%", model.width * 100)).monospacedDigit().foregroundStyle(.secondary)
-                }
-                Slider(value: $model.width, in: 0...2)
-                Text("Above 100% pushes the side speakers wider while the center keeps the full stereo image.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            SurroundControls()
 
             Picker("Clock", selection: Binding(get: { model.clockUID ?? "" }, set: { model.clockUID = $0.isEmpty ? nil : $0 })) {
                 Text("Automatic (built-in)").tag("")
@@ -160,5 +148,65 @@ struct CalibrationPanel: View {
                 }
             }
         }
+    }
+}
+
+/// Receiver-style sound field controls.
+struct SurroundControls: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Sound field").font(.headline)
+            Picker("Mode", selection: $model.upmix.mode) {
+                ForEach(UpmixMode.allCases) { m in Text(m.label).tag(m) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            Text(model.upmix.mode == .surround
+                 ? "Each sound is placed where it sits in the mix, and room ambience wraps around you — like a receiver's upmixer."
+                 : "Plain left/right, spread across your speakers.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            slider("Stage width", value: $model.upmix.stageWidth, range: 20...150,
+                   text: "\(Int(model.upmix.stageWidth))°",
+                   help: "Where hard-left/right sounds land. Past 90° the stage wraps around you (\"panorama\").")
+
+            if model.upmix.mode == .surround {
+                slider("Surround level", value: $model.upmix.surroundLevel, range: 0...1.5,
+                       text: "\(Int(model.upmix.surroundLevel * 100))%",
+                       help: "How much ambience the side/rear speakers get.")
+                slider("Rear steering", value: $model.upmix.rearSteering, range: 0...1,
+                       text: "\(Int(model.upmix.rearSteering * 100))%",
+                       help: "Sends out-of-phase sounds (surround-encoded movies, very wide effects) behind you.")
+                slider("Rear delay", value: $model.upmix.rearDelayMs, range: 0...30,
+                       text: "\(Int(model.upmix.rearDelayMs)) ms",
+                       help: "A little extra delay on speakers behind you keeps voices anchored in front.")
+            }
+            Toggle("Bass to all speakers", isOn: $model.upmix.bassToAll)
+                .help("Like a receiver's bass management: low bass plays from every speaker, so the small ones add up.")
+
+            Button {
+                model.setOrbit(model.source != .orbit)
+            } label: {
+                Label(model.source == .orbit ? "Stop circling sound" : "Play circling test sound",
+                      systemImage: "arrow.triangle.2.circlepath")
+            }
+            .help("Noise that travels around you once every 5 seconds — check your speaker placement by ear.")
+        }
+    }
+
+    private func slider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, text: String, help: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(text).monospacedDigit().foregroundStyle(.secondary)
+            }
+            Slider(value: value, in: range)
+        }
+        .help(help)
     }
 }

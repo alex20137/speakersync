@@ -47,6 +47,17 @@ struct SessionView: View {
                         Text("Nudge a speaker later (+) if it sounds early, earlier (−) if it sounds late. Tap the waves to hear which speaker is which.")
                     }
 
+                    Section {
+                        SoundFieldControls(upmix: s.upmix)
+                        Toggle(isOn: Binding(get: { s.orbitTest }, set: { model.send(.orbitTest($0)) })) {
+                            Label("Circling test sound", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                    } header: {
+                        Text("Sound field")
+                    } footer: {
+                        Text("The circling sound should travel smoothly around you. If it jumps or skips a spot, move that speaker on the Mac's map.")
+                    }
+
                     Section("Playback") {
                         Toggle(isOn: Binding(get: { s.running }, set: { model.send(.setRunning($0)) })) {
                             Label(s.running ? "Playing · \(s.sourceName)" : "Stopped", systemImage: s.running ? "play.circle.fill" : "stop.circle")
@@ -174,7 +185,7 @@ struct SlotRow: View {
                     .frame(width: 26)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(slot.name).font(.body.weight(.medium)).lineLimit(1)
-                    Text("\(slot.role.label) · delay \(String(format: "%.1f", slot.totalDelayMs)) ms")
+                    Text("\(slot.positionName) · delay \(String(format: "%.1f", slot.totalDelayMs)) ms")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -232,5 +243,44 @@ struct MasterSlider: View {
         .onAppear { value = db }
         .onChange(of: db) { _, v in if !editing { value = v } }
         .onChange(of: value) { _, v in if editing { model.send(.setMaster(db: v)) } }
+    }
+}
+
+struct SoundFieldControls: View {
+    @EnvironmentObject var model: RemoteModel
+    let upmix: UpmixSettings
+    @State private var local = UpmixSettings()
+    @State private var editing = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Picker("Mode", selection: Binding(get: { local.mode }, set: { local.mode = $0; push() })) {
+                ForEach(UpmixMode.allCases) { m in Text(m.label).tag(m) }
+            }
+            .pickerStyle(.segmented)
+            row("Stage width", "\(Int(local.stageWidth))°", value: \.stageWidth, range: 20...150)
+            if local.mode == .surround {
+                row("Surround", "\(Int(local.surroundLevel * 100))%", value: \.surroundLevel, range: 0...1.5)
+                row("Rear steering", "\(Int(local.rearSteering * 100))%", value: \.rearSteering, range: 0...1)
+            }
+            Toggle("Bass to all speakers", isOn: Binding(get: { local.bassToAll }, set: { local.bassToAll = $0; push() }))
+        }
+        .padding(.vertical, 4)
+        .onAppear { local = upmix }
+        .onChange(of: upmix) { _, v in if !editing { local = v } }
+    }
+
+    private func push() { model.send(.setUpmix(local)) }
+
+    private func row(_ title: String, _ text: String, value: WritableKeyPath<UpmixSettings, Double>, range: ClosedRange<Double>) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(text).monospacedDigit().foregroundStyle(.secondary)
+            }
+            Slider(value: Binding(get: { local[keyPath: value] }, set: { local[keyPath: value] = $0; push() }),
+                   in: range) { editing = $0 }
+        }
     }
 }

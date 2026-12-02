@@ -1,31 +1,164 @@
 import Foundation
 import AudioToolbox
+import Accelerate
 import os
+
+/// Speaker placement passed from the UI to the renderer.
+struct SlotLayout: Equatable {
+    var azimuth: Double
+    var stereoPair: Bool   // use both device channels as two speakers (e.g. MacBook L/R)
+    var spread: Double     // ± degrees around `azimuth` for a stereo pair
+    var channels: Int
+}
+
+/// Precomputed routing for the current speaker layout. Two copies are kept and swapped,
+/// so the UI can rebuild one while the audio thread reads the other.
+final class UpmixLayout {
+    static let maxVirtual = 16
+    /// Number of virtual speakers (a stereo-pair device contributes two).
+    var count = 0
+    /// Constant-power panning gains: pan[degree * maxVirtual + v], degree 0..<360 (0 = front, 90 = right).
+    let pan = UnsafeMutablePointer<Float>.allocate(capacity: 360 * UpmixLayout.maxVirtual)
+    let ambL = UnsafeMutablePointer<Float>.allocate(capacity: UpmixLayout.maxVirtual)
+    let ambR = UnsafeMutablePointer<Float>.allocate(capacity: UpmixLayout.maxVirtual)
+    let extraDelay = UnsafeMutablePointer<Int32>.allocate(capacity: UpmixLayout.maxVirtual)
+    let azimuth = UnsafeMutablePointer<Float>.allocate(capacity: UpmixLayout.maxVirtual)
+    /// Virtual speaker for (slot, channel 0/1): slotVirtual[slot * 2 + ch].
+    let slotVirtual = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxSlots * 2)
+    var bassGain: Float = 0
+    var bassOn = false
+
+    init() {
+        pan.initialize(repeating: 0, count: 360 * UpmixLayout.maxVirtual)
+        for p in [ambL, ambR, azimuth] { p.initialize(repeating: 0, count: UpmixLayout.maxVirtual) }
+        extraDelay.initialize(repeating: 0, count: UpmixLayout.maxVirtual)
+        slotVirtual.initialize(repeating: 0, count: RenderState.maxSlots * 2)
+    }
+
+    /// Builds the routing tables (UI thread).
+    func build(slots: [SlotLayout], settings: UpmixSettings, sampleRate: Double) {
+        var az: [Double] = []
+        for (s, sl) in slots.enumerated() where s < RenderState.maxSlots {
+            if sl.stereoPair && sl.channels >= 2 && az.count + 2 <= UpmixLayout.maxVirtual {
+                slotVirtual[s * 2] = Int32(az.count); az.append(Placement.normalize(sl.azimuth - sl.spread))
+                slotVirtual[s * 2 + 1] = Int32(az.count); az.append(Placement.normalize(sl.azimuth + sl.spread))
+            } else if az.count < UpmixLayout.maxVirtual {
+                slotVirtual[s * 2] = Int32(az.count)
+                slotVirtual[s * 2 + 1] = Int32(az.count)
+                az.append(Placement.normalize(sl.azimuth))
+            }
+        }
+        let n = az.count
+        let mv = UpmixLayout.maxVirtual
+        pan.update(repeating: 0, count: 360 * mv)
+        for v in 0..<n { azimuth[v] = Float(az[v]) }
+
+        // Group speakers that share a position, then pan pairwise around the circle.
+        var groups: [(az: Double, members: [Int])] = []
+        for v in 0..<n {
+            if let gi = groups.firstIndex(where: { abs(Placement.normalize($0.az - az[v])) < 1 }) {
+                groups[gi].members.append(v)
+            } else {
+                groups.append((az[v], [v]))
+            }
+        }
+        groups.sort { $0.az < $1.az }
+        for d in 0..<360 {
+            let target = Placement.normalize(Double(d))
+            var gains = [Double](repeating: 0, count: groups.count)
+            if groups.count == 1 {
+                gains[0] = 1
+            } else if groups.count > 1 {
+                // Find the adjacent pair (i, i+1 wrapping) that brackets the target direction.
+                for i in 0..<groups.count {
+                    let a = groups[i].az
+                    var b = groups[(i + 1) % groups.count].az
+                    if b <= a { b += 360 }
+                    var t = target
+                    if t < a { t += 360 }
+                    if t >= a && t < b {
+                        let x = (t - a) / (b - a)
+                        gains[i] = cos(x * .pi / 2)
+                        gains[(i + 1) % groups.count] = sin(x * .pi / 2)
+                        break
+                    }
+                }
+            }
+            for (gi, g) in groups.enumerated() {
+                let share = Float(g.members.count).squareRoot()
+                for v in g.members { pan[d * mv + v] = Float(gains[gi]) / share }
+            }
+        }
+
+        // Ambience: left residual to speakers on the left, right residual to the right.
+        // Front and rear groups are normalized separately so adding speakers doesn't make it louder.
+        let hasRear = az.contains { abs($0) >= 95 }
+        let frontW = hasRear ? 0.7 : 1.0
+        let rearW = settings.surroundLevel
+        func sideWeights(_ left: Bool) -> [Double] {
+            var w = [Double](repeating: 0, count: n)
+            for v in 0..<n {
+                let a = az[v]
+                let onSide: Double
+                if abs(a) < 5 || abs(a) > 175 { onSide = 1 }      // dead center front/back: serves both sides
+                else { onSide = (a < 0) == left ? 1 : 0 }
+                w[v] = onSide
+            }
+            for rear in [false, true] {
+                let idx = (0..<n).filter { (abs(az[$0]) >= 95) == rear && w[$0] > 0 }
+                let e = idx.reduce(0.0) { $0 + w[$1] * w[$1] }.squareRoot()
+                for v in idx { w[v] = e > 0 ? w[v] / e * (rear ? rearW : frontW) : 0 }
+            }
+            // A center speaker takes half of each side's ambience (equal power overall).
+            for v in 0..<n where abs(az[v]) < 5 || abs(az[v]) > 175 { w[v] *= 0.7071 }
+            return w
+        }
+        let wl = sideWeights(true), wr = sideWeights(false)
+        // A side with no speakers at all (e.g. everything on the right): send its ambience to the other side.
+        for v in 0..<n {
+            ambL[v] = Float(wl.allSatisfy({ $0 == 0 }) ? wr[v] : wl[v])
+            ambR[v] = Float(wr.allSatisfy({ $0 == 0 }) ? wl[v] : wr[v])
+            extraDelay[v] = abs(az[v]) >= 95 ? Int32(settings.rearDelayMs / 1000 * sampleRate) : 0
+        }
+        bassOn = settings.bassToAll && n > 1
+        bassGain = n > 0 ? Float(0.7071 / Double(n).squareRoot()) : 0
+        count = n
+    }
+}
 
 /// Everything the real-time IOProc touches. All storage is preallocated; the audio thread
 /// never allocates or locks (except a try-lock around the file buffer).
 ///
-/// Signal flow per IO cycle:
-///   source (tap / file / noise) -> master gain -> ring buffer (L, R, filtered Side)
-///   -> for each speaker: read the ring `delay` frames in the past, apply its role mix + gain.
-/// Because every speaker sits on ONE aggregate device clock, delaying the fast speakers
-/// by (slowest latency - their latency) lines everything up with the slowest Bluetooth speaker.
+/// Signal flow:
+///   source (tap / file / noise) -> master gain -> STFT upmixer -> one ring buffer per virtual speaker
+///   -> each speaker reads its ring `delay` frames in the past -> gain -> device.
+///
+/// The upmixer works like a modern AV receiver: for every frequency band it estimates
+/// where the sound sits in the stereo image (and whether it's out of phase = "behind you"),
+/// splits it into a direct part and an ambient part, pans the direct part to that direction
+/// across the real speakers, and spreads the ambience to the sides/rear.
+/// Because all speakers run on ONE aggregate clock, delaying the fast ones by
+/// (slowest latency − their latency) lines everything up with the slowest Bluetooth speaker.
 final class RenderState {
     static let maxSlots = 8
     static let maxBuffers = 32
     static let ringSize = 1 << 17            // ~2.7 s at 48 kHz
     static let maxFrames = 8192
-    static var maxDelayFrames: Int { ringSize - 2 * maxFrames }
+    static let fftN = 1024                   // ~21 ms window at 48 kHz
+    static let hop = 256
+    /// Extra frames of latency added by the upmixer.
+    static let processingLatency = fftN
+    static var maxDelayFrames: Int { ringSize - 2 * maxFrames - fftN }
 
-    enum Source: Int32 { case tap = 0, file = 1, noise = 2, silence = 3 }
+    enum Source: Int32 { case tap = 0, file = 1, noise = 2, silence = 3, orbit = 4 }
 
     private let mask = RenderState.ringSize - 1
+    private let mv = UpmixLayout.maxVirtual
+    private let N = RenderState.fftN
+    private let half = RenderState.fftN / 2
 
-    // Ring buffer
-    private let ringL = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.ringSize)
-    private let ringR = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.ringSize)
-    private let ringS = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.ringSize)
-    private var writePos = 0
+    // Virtual speaker rings: vring[v * ringSize + i]
+    private let vring = UnsafeMutablePointer<Float>.allocate(capacity: UpmixLayout.maxVirtual * RenderState.ringSize)
     private let scratchL = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxFrames)
     private let scratchR = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxFrames)
 
@@ -40,7 +173,6 @@ final class RenderState {
     var tapInputBuffer = 0
 
     // Per-slot parameters (UI thread writes)
-    let roleCode = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxSlots)
     let targetGain = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxSlots)
     let targetDelay = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxSlots)
     let slotChannels = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxSlots)
@@ -52,13 +184,38 @@ final class RenderState {
     // Global parameters
     var masterTarget: Float = 1
     private var masterCur: Float = 1
-    var width: Float = 1
     var source: Source = .silence
+    var stereoMode = false
+    var stageWidth: Float = 55
+    var rearSteering: Float = 0.8
     private(set) var sampleRate: Double = 48000
-    private var surroundDelay = 720
-    private var lpCoef: Float = 0.5
-    private var lpState: Float = 0
     var inputPeak: Float = 0
+    /// Direction of the orbit test sound (degrees), readable by the UI.
+    private(set) var orbitAzimuth: Float = 0
+
+    // Layout double buffer
+    private let layoutA = UpmixLayout()
+    private let layoutB = UpmixLayout()
+    private var useB = false
+    private var lastCount = 0
+
+    // STFT state
+    private let inHistL = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.fftN)
+    private let inHistR = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.fftN)
+    private var inCount: Int64 = 0
+    private var hopCounter = 0
+    private let window = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.fftN)
+    private let frame = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.fftN)
+    private let ola = UnsafeMutablePointer<Float>.allocate(capacity: UpmixLayout.maxVirtual * RenderState.fftN)
+    private let fftSetup: FFTSetup
+    private let log2n = vDSP_Length(log2(Double(RenderState.fftN)))
+    private var sL: DSPSplitComplex
+    private var sR: DSPSplitComplex
+    private var sY: DSPSplitComplex
+    // Per-bin smoothed statistics and per-frame products
+    private let pLL, pRR, cR, cI: UnsafeMutablePointer<Float>
+    private let dRe, dIm, aLRe, aLIm, aRRe, aRIm, bassW: UnsafeMutablePointer<Float>
+    private let azIdx: UnsafeMutablePointer<Int32>
 
     // Identify (pink noise on one speaker, others muted)
     var identifySlot: Int32 = -1
@@ -91,32 +248,61 @@ final class RenderState {
     var filePlaying = true
 
     init() {
-        ringL.initialize(repeating: 0, count: RenderState.ringSize)
-        ringR.initialize(repeating: 0, count: RenderState.ringSize)
-        ringS.initialize(repeating: 0, count: RenderState.ringSize)
-        scratchL.initialize(repeating: 0, count: RenderState.maxFrames)
-        scratchR.initialize(repeating: 0, count: RenderState.maxFrames)
+        func alloc(_ n: Int) -> UnsafeMutablePointer<Float> {
+            let p = UnsafeMutablePointer<Float>.allocate(capacity: n)
+            p.initialize(repeating: 0, count: n)
+            return p
+        }
+        let h = RenderState.fftN / 2
+        pLL = alloc(h); pRR = alloc(h); cR = alloc(h); cI = alloc(h)
+        dRe = alloc(h); dIm = alloc(h); aLRe = alloc(h); aLIm = alloc(h); aRRe = alloc(h); aRIm = alloc(h)
+        bassW = alloc(h)
+        azIdx = UnsafeMutablePointer<Int32>.allocate(capacity: h)
+        azIdx.initialize(repeating: 0, count: h)
+        sL = DSPSplitComplex(realp: alloc(h), imagp: alloc(h))
+        sR = DSPSplitComplex(realp: alloc(h), imagp: alloc(h))
+        sY = DSPSplitComplex(realp: alloc(h), imagp: alloc(h))
+        fftSetup = vDSP_create_fftsetup(vDSP_Length(log2(Double(RenderState.fftN))), FFTRadix(kFFTRadix2))!
+
+        vring.initialize(repeating: 0, count: UpmixLayout.maxVirtual * RenderState.ringSize)
+        ola.initialize(repeating: 0, count: UpmixLayout.maxVirtual * RenderState.fftN)
+        for p in [scratchL, scratchR] { p.initialize(repeating: 0, count: RenderState.maxFrames) }
+        for p in [inHistL, inHistR, frame] { p.initialize(repeating: 0, count: RenderState.fftN) }
+        // sqrt of a periodic Hann window for analysis and synthesis (Hann at 75% overlap sums to 2).
+        for i in 0..<RenderState.fftN {
+            window[i] = Float((0.5 - 0.5 * cos(2 * Double.pi * Double(i) / Double(RenderState.fftN))).squareRoot())
+        }
         bufferSlot.initialize(repeating: -1, count: RenderState.maxBuffers)
         bufferChanOffset.initialize(repeating: 0, count: RenderState.maxBuffers)
         for p in [targetGain, curGain, slotPeak] { p.initialize(repeating: 0, count: RenderState.maxSlots) }
-        for p in [roleCode, targetDelay, curDelay, calibOrder] { p.initialize(repeating: 0, count: RenderState.maxSlots) }
+        for p in [targetDelay, curDelay, calibOrder] { p.initialize(repeating: 0, count: RenderState.maxSlots) }
         slotChannels.initialize(repeating: 2, count: RenderState.maxSlots)
         chirp.initialize(to: 0)
+        configureBass()
+    }
+
+    private func configureBass() {
+        // Full bass management below 100 Hz, crossfading back to directional by 180 Hz.
+        for k in 0..<half {
+            let f = Double(k) * sampleRate / Double(N)
+            bassW[k] = Float(max(0, min(1, (180 - f) / 80)))
+        }
     }
 
     /// Called (engine stopped) before each start.
     func configure(sampleRate: Double) {
         self.sampleRate = sampleRate
-        surroundDelay = Int(0.015 * sampleRate)         // 15 ms Haas delay for surround channels
-        lpCoef = Float(1 - exp(-2 * Double.pi * 7000 / sampleRate))
-        lpState = 0
-        writePos = 0
+        configureBass()
         frameCounter = 0
+        inCount = 0
+        hopCounter = 0
         calibActive = false
         identifySlot = -1
-        ringL.update(repeating: 0, count: RenderState.ringSize)
-        ringR.update(repeating: 0, count: RenderState.ringSize)
-        ringS.update(repeating: 0, count: RenderState.ringSize)
+        vring.update(repeating: 0, count: mv * RenderState.ringSize)
+        ola.update(repeating: 0, count: mv * N)
+        inHistL.update(repeating: 0, count: N)
+        inHistR.update(repeating: 0, count: N)
+        for p in [pLL, pRR, cR, cI] { p.update(repeating: 0, count: half) }
         for s in 0..<RenderState.maxSlots {
             curGain[s] = 0  // fade in
             curDelay[s] = targetDelay[s]
@@ -128,6 +314,17 @@ final class RenderState {
     }
 
     // MARK: Control (UI thread)
+
+    func setLayout(_ slots: [SlotLayout], settings: UpmixSettings) {
+        let next = useB ? layoutA : layoutB
+        next.build(slots: slots, settings: settings, sampleRate: sampleRate)
+        useB.toggle()
+        stereoMode = settings.mode == .stereo
+        stageWidth = Float(settings.stageWidth)
+        rearSteering = Float(settings.rearSteering)
+    }
+
+    var currentLayout: UpmixLayout { useB ? layoutB : layoutA }
 
     func setFile(left: [Float], right: [Float]) {
         let n = min(left.count, right.count)
@@ -179,27 +376,29 @@ final class RenderState {
             for b in out { if let d = b.mData { memset(d, 0, Int(b.mDataByteSize)) } }
             return
         }
+        let lay = useB ? layoutB : layoutA
 
         fillSource(inData, n)
 
-        // Master gain + write into ring buffer
+        // Master gain, then feed the STFT upmixer one hop at a time.
         let mt = masterTarget, m0 = masterCur
-        let a = lpCoef
-        var lp = lpState
         var ip: Float = 0
         let invN = 1 / Float(n)
+        let hop = RenderState.hop
         for i in 0..<n {
             let g = m0 + (mt - m0) * Float(i) * invN
             let sl = scratchL[i], sr = scratchR[i]
             ip = max(ip, abs(sl), abs(sr))
-            let l = sl * g, r = sr * g
-            let idx = (writePos + i) & mask
-            ringL[idx] = l
-            ringR[idx] = r
-            lp += a * (0.5 * (l - r) - lp)
-            ringS[idx] = lp
+            let w = Int(inCount & Int64(N - 1))
+            inHistL[w] = sl * g
+            inHistR[w] = sr * g
+            inCount += 1
+            hopCounter += 1
+            if hopCounter == hop {
+                hopCounter = 0
+                processFrame(lay)
+            }
         }
-        lpState = lp
         masterCur = mt
         inputPeak = max(ip, inputPeak * 0.8)
 
@@ -214,17 +413,159 @@ final class RenderState {
                 memset(raw, 0, Int(buf.mDataByteSize))
                 continue
             }
-            renderSlot(slot, raw.assumingMemoryBound(to: Float.self), ch, Int(bufferChanOffset[b]), n, now)
+            renderSlot(slot, raw.assumingMemoryBound(to: Float.self), ch, Int(bufferChanOffset[b]), n, now, lay)
         }
-        // Commit ramps
         for s in 0..<RenderState.maxSlots {
             curGain[s] = targetGain[s]
             curDelay[s] = targetDelay[s]
         }
-        writePos = (writePos + n) & mask
         frameCounter = now + Int64(n)
         if calibActive && frameCounter > calibEnd { calibActive = false }
     }
+
+    // MARK: Upmixer
+
+    private func forwardFFT(_ hist: UnsafeMutablePointer<Float>, into split: inout DSPSplitComplex) {
+        let start = Int(inCount & Int64(N - 1))   // oldest sample in the history
+        for i in 0..<N { frame[i] = hist[(start + i) & (N - 1)] * window[i] }
+        frame.withMemoryRebound(to: DSPComplex.self, capacity: half) { c in
+            vDSP_ctoz(c, 2, &split, 1, vDSP_Length(half))
+        }
+        vDSP_fft_zrip(fftSetup, &split, 1, log2n, FFTDirection(FFT_FORWARD))
+    }
+
+    @inline(__always)
+    private func azIndex(_ az: Float) -> Int32 {
+        var d = Int32(az.rounded()) % 360
+        if d < 0 { d += 360 }
+        return d
+    }
+
+    private func processFrame(_ lay: UpmixLayout) {
+        let V = lay.count
+        // Clear overlap buffers of speakers that were just added.
+        if V > lastCount { for v in lastCount..<min(V, mv) { (ola + v * N).update(repeating: 0, count: N) } }
+        lastCount = V
+        guard V > 0 else { return }
+
+        forwardFFT(inHistL, into: &sL)
+        forwardFFT(inHistR, into: &sR)
+
+        let orbit = source == .orbit
+        if orbit {
+            orbitAzimuth += Float(360.0 * Double(RenderState.hop) / (sampleRate * 5))   // one lap per 5 s
+            if orbitAzimuth >= 360 { orbitAzimuth -= 360 }
+        }
+        let W = stageWidth
+        let steer = rearSteering
+        let alpha: Float = 0.8, beta: Float = 0.2
+        let analyze = !stereoMode || orbit
+
+        if analyze {
+            let orbitIdx = azIndex(orbitAzimuth)
+            for k in 1..<half {
+                let lr = sL.realp[k], li = sL.imagp[k], rr = sR.realp[k], ri = sR.imagp[k]
+                if orbit {
+                    dRe[k] = lr; dIm[k] = li
+                    aLRe[k] = 0; aLIm[k] = 0; aRRe[k] = 0; aRIm[k] = 0
+                    azIdx[k] = orbitIdx
+                    continue
+                }
+                // Smoothed auto/cross spectra
+                pLL[k] = alpha * pLL[k] + beta * (lr * lr + li * li)
+                pRR[k] = alpha * pRR[k] + beta * (rr * rr + ri * ri)
+                cR[k] = alpha * cR[k] + beta * (lr * rr + li * ri)
+                cI[k] = alpha * cI[k] + beta * (li * rr - lr * ri)
+                // Primary/ambient split via PCA of the 2x2 covariance [[p, c], [c*, q]].
+                // Principal direction = where the dominant (panned) sound sits; the smaller
+                // eigenvalue = energy of the uncorrelated ambience in each channel.
+                let p = pLL[k], q = pRR[k], cr = cR[k], ci = cI[k]
+                let h = 0.5 * (p - q)
+                let disc = (h * h + cr * cr + ci * ci).squareRoot()
+                let l1 = 0.5 * (p + q) + disc
+                let l2 = max(0, 0.5 * (p + q) - disc)
+                var e0r: Float, e0i: Float, e1r: Float, e1i: Float
+                if p >= q { e0r = l1 - q; e0i = 0; e1r = cr; e1i = -ci }
+                else { e0r = cr; e0i = ci; e1r = l1 - p; e1i = 0 }
+                let en = (e0r * e0r + e0i * e0i + e1r * e1r + e1i * e1i).squareRoot()
+                if en < 1e-20 {
+                    dRe[k] = 0; dIm[k] = 0
+                    aLRe[k] = lr; aLIm[k] = li; aRRe[k] = rr; aRIm[k] = ri
+                    azIdx[k] = 0
+                    continue
+                }
+                e0r /= en; e0i /= en; e1r /= en; e1i /= en
+                let gD = l1 > 1e-20 ? (l1 - l2) / l1 : 0
+                // Direct signal = projection onto the principal direction.
+                let sr = gD * (e0r * lr + e0i * li + e1r * rr + e1i * ri)
+                let si = gD * (e0r * li - e0i * lr + e1r * ri - e1i * rr)
+                dRe[k] = sr; dIm[k] = si
+                // Ambience = whatever the direct part doesn't explain.
+                aLRe[k] = lr - (e0r * sr - e0i * si); aLIm[k] = li - (e0r * si + e0i * sr)
+                aRRe[k] = rr - (e1r * sr - e1i * si); aRIm[k] = ri - (e1r * si + e1i * sr)
+                // Direction: stereo position -> front arc; out-of-phase -> swing toward the back.
+                let a = (e0r * e0r + e0i * e0i).squareRoot()
+                let b = (e1r * e1r + e1i * e1i).squareRoot()
+                let panPos = atan2f(b, a) / (Float.pi / 4) - 1          // -1 left ... +1 right
+                let cosPhase = (e0r * e1r + e0i * e1i) / (a * b + 1e-20)
+                // Phase only means something when both channels carry the sound (2ab = 1 at center).
+                let back = max(0, -cosPhase) * steer * min(1, 2 * a * b)
+                let frontAz = panPos * W * (Float.pi / 180)
+                let rearAz = (panPos >= 0 ? 1 : -1) * (180 - 70 * abs(panPos)) * (Float.pi / 180)
+                // Interpolate as vectors so a centered sound goes straight back instead of via a side.
+                let vx = (1 - back) * sinf(frontAz) + back * sinf(rearAz)
+                let vy = (1 - back) * cosf(frontAz) + back * cosf(rearAz)
+                azIdx[k] = azIndex(atan2f(vx, vy) * 180 / Float.pi)
+            }
+        }
+
+        let bassOn = lay.bassOn && !orbit
+        let bg = lay.bassGain
+        let tLi = Int(azIndex(-W)), tRi = Int(azIndex(W))
+        let scale = 1 / Float(4 * N)   // zrip round trip = 2N, Hann OLA at 75% overlap = 2
+        let ring = RenderState.ringSize
+        let base = inCount - Int64(N)  // absolute index of ola[0]
+
+        for v in 0..<V {
+            let aL = orbit ? 0 : lay.ambL[v], aR = orbit ? 0 : lay.ambR[v]
+            let gl = lay.pan[tLi * mv + v], gr = lay.pan[tRi * mv + v]
+            for k in 1..<half {
+                var yr: Float, yi: Float
+                if analyze {
+                    let g = lay.pan[Int(azIdx[k]) * mv + v]
+                    yr = g * dRe[k] + aL * aLRe[k] + aR * aRRe[k]
+                    yi = g * dIm[k] + aL * aLIm[k] + aR * aRIm[k]
+                } else {
+                    yr = gl * sL.realp[k] + gr * sR.realp[k]
+                    yi = gl * sL.imagp[k] + gr * sR.imagp[k]
+                }
+                if bassOn {
+                    let w = bassW[k]
+                    if w > 0 {
+                        yr += w * (bg * (sL.realp[k] + sR.realp[k]) - yr)
+                        yi += w * (bg * (sL.imagp[k] + sR.imagp[k]) - yi)
+                    }
+                }
+                sY.realp[k] = yr
+                sY.imagp[k] = yi
+            }
+            sY.realp[0] = 0   // drop DC
+            sY.imagp[0] = 0   // and Nyquist
+            vDSP_fft_zrip(fftSetup, &sY, 1, log2n, FFTDirection(FFT_INVERSE))
+            frame.withMemoryRebound(to: DSPComplex.self, capacity: half) { c in
+                vDSP_ztoc(&sY, 1, c, 2, vDSP_Length(half))
+            }
+            let o = ola + v * N
+            for i in 0..<N { o[i] += frame[i] * window[i] * scale }
+            // First `hop` samples are now final: publish them to this speaker's ring.
+            let r = vring + v * ring
+            for j in 0..<RenderState.hop { r[Int(base + Int64(j)) & mask] = o[j] }
+            (o).update(from: o + RenderState.hop, count: N - RenderState.hop)
+            (o + N - RenderState.hop).update(repeating: 0, count: RenderState.hop)
+        }
+    }
+
+    // MARK: Sources
 
     @inline(__always)
     private func nextPink() -> Float {
@@ -272,7 +613,7 @@ final class RenderState {
                 }
             }
             os_unfair_lock_unlock(fileLock)
-        case .noise:
+        case .noise, .orbit:
             for i in 0..<n {
                 let v = nextPink() * 0.5
                 scratchL[i] = v
@@ -284,24 +625,10 @@ final class RenderState {
         }
     }
 
-    @inline(__always)
-    private func sample(_ role: Int32, _ gc: Int, _ devCh: Int, _ w: Float, _ off: Int) -> Float {
-        let idx = (writePos + off) & mask
-        let l = ringL[idx], r = ringR[idx]
-        switch role {
-        case 0: return 0.5 * (l + r) + 0.5 * (l - r) * w              // Left (width-adjustable)
-        case 1:                                                         // Center, full stereo
-            if devCh >= 2 { return gc == 0 ? l : (gc == 1 ? r : 0.5 * (l + r)) }
-            return 0.5 * (l + r)
-        case 2: return 0.5 * (l + r)                                    // Center mono
-        case 3: return 0.5 * (l + r) - 0.5 * (l - r) * w              // Right
-        case 4: return ringS[(writePos + off - surroundDelay) & mask]   // Surround L
-        case 5: return -ringS[(writePos + off - surroundDelay) & mask]  // Surround R
-        default: return 0.5 * (l + r)                                   // Mono
-        }
-    }
+    // MARK: Per-speaker output
 
-    private func renderSlot(_ s: Int, _ data: UnsafeMutablePointer<Float>, _ ch: Int, _ chOff: Int, _ n: Int, _ now: Int64) {
+    private func renderSlot(_ s: Int, _ data: UnsafeMutablePointer<Float>, _ ch: Int, _ chOff: Int,
+                            _ n: Int, _ now: Int64, _ lay: UpmixLayout) {
         data.update(repeating: 0, count: n * ch)
         var pk: Float = 0
 
@@ -337,26 +664,30 @@ final class RenderState {
             return
         }
 
-        let role = roleCode[s]
-        let devCh = Int(slotChannels[s])
         let g0 = curGain[s], g1 = targetGain[s]
         let d0 = Int(curDelay[s]), d1 = Int(targetDelay[s])
-        let w = width
         let invN = 1 / Float(n)
+        let lat = Int64(RenderState.processingLatency)
         for c in 0..<ch {
-            let gc = chOff + c
+            let gc = min(chOff + c, 1)
+            let v = Int(lay.slotVirtual[s * 2 + gc])
+            if v >= lay.count { continue }
+            let r = vring + v * RenderState.ringSize
+            let extra = Int(lay.extraDelay[v])
+            let start1 = now - lat - Int64(d1 + extra)
+            let start0 = now - lat - Int64(d0 + extra)
             for i in 0..<n {
                 let t = Float(i) * invN
-                var v = sample(role, gc, devCh, w, i - d1)
+                var x = r[Int(start1 + Int64(i)) & mask]
                 if d0 != d1 {
                     // Crossfade when the delay changes so nudging doesn't click.
-                    let v0 = sample(role, gc, devCh, w, i - d0)
-                    v = v0 + (v - v0) * t
+                    let x0 = r[Int(start0 + Int64(i)) & mask]
+                    x = x0 + (x - x0) * t
                 }
-                v *= g0 + (g1 - g0) * t
-                v = max(-1, min(1, v))
-                data[i * ch + c] = v
-                pk = max(pk, abs(v))
+                x *= g0 + (g1 - g0) * t
+                x = max(-1, min(1, x))
+                data[i * ch + c] = x
+                pk = max(pk, abs(x))
             }
         }
         slotPeak[s] = max(pk, slotPeak[s] * 0.8)

@@ -1,58 +1,142 @@
-// Offline test for the real-time mixer: roles route L/R correctly and delays are sample-exact.
+// Offline tests for the real-time renderer / 3D upmixer.
 // Run with: ./Tests/run-render-test.sh
 import Foundation
 import AudioToolbox
 
-@main
-struct RenderTest {
-    static func main() {
-        let rs = RenderState()
-        rs.configure(sampleRate: 48000)
-        let n = 512, ch = 2, slots = 3
-        for s in 0..<slots { rs.bufferSlot[s] = Int32(s); rs.bufferChanOffset[s] = 0; rs.slotChannels[s] = 2; rs.targetGain[s] = 1 }
-        rs.bufferCount = slots
-        rs.roleCode[0] = SpeakerRole.left.renderCode;   rs.targetDelay[0] = 0
-        rs.roleCode[1] = SpeakerRole.center.renderCode; rs.targetDelay[1] = 50
-        rs.roleCode[2] = SpeakerRole.right.renderCode;  rs.targetDelay[2] = 1000
-        rs.masterTarget = 1
-        rs.width = 1
-        var l = [Float](repeating: 0, count: 48000), r = l
-        l[100] = 1; r[300] = 0.5
-        rs.setFile(left: l, right: r)
-        rs.source = .file
-        rs.filePlaying = false   // one silent cycle so gain ramps finish
+struct Rig {
+    let rs = RenderState()
+    let n = 512
+    let slots: [SlotLayout]
+    let outABL: UnsafeMutableAudioBufferListPointer
+    let bufs: [UnsafeMutablePointer<Float>]
+    let inABL: UnsafeMutableAudioBufferListPointer
+    var file: (l: [Float], r: [Float]) = ([], [])
 
-        let outABL = AudioBufferList.allocate(maximumBuffers: slots)
-        let bufs = (0..<slots).map { _ in UnsafeMutablePointer<Float>.allocate(capacity: n * ch) }
-        for s in 0..<slots {
-            outABL[s] = AudioBuffer(mNumberChannels: UInt32(ch), mDataByteSize: UInt32(n * ch * 4), mData: bufs[s])
+    init(slots: [SlotLayout], settings: UpmixSettings, delays: [Int32]? = nil) {
+        self.slots = slots
+        rs.configure(sampleRate: 48000)
+        for s in slots.indices {
+            rs.bufferSlot[s] = Int32(s); rs.bufferChanOffset[s] = 0
+            rs.slotChannels[s] = Int32(slots[s].channels); rs.targetGain[s] = 1
+            rs.targetDelay[s] = delays?[s] ?? 0
         }
-        let inABL = AudioBufferList.allocate(maximumBuffers: 1)
+        rs.bufferCount = slots.count
+        rs.masterTarget = 1
+        rs.setLayout(slots, settings: settings)
+        outABL = AudioBufferList.allocate(maximumBuffers: slots.count)
+        bufs = slots.map { UnsafeMutablePointer<Float>.allocate(capacity: 512 * max($0.channels, 1)) }
+        for s in slots.indices {
+            outABL[s] = AudioBuffer(mNumberChannels: UInt32(slots[s].channels),
+                                    mDataByteSize: UInt32(n * slots[s].channels * 4), mData: bufs[s])
+        }
+        inABL = AudioBufferList.allocate(maximumBuffers: 1)
         inABL.count = 0
-        var captured = Array(repeating: [[Float]](repeating: [], count: ch), count: slots)
-        for cycle in 0..<6 {
-            if cycle == 1 { rs.filePlaying = true }
+    }
+
+    /// Plays stereo input through the renderer; returns output per slot/channel.
+    mutating func run(left: [Float], right: [Float], cycles: Int) -> [[[Float]]] {
+        rs.setFile(left: left, right: right)
+        rs.source = .file
+        var out = slots.map { s in [[Float]](repeating: [], count: s.channels) }
+        for _ in 0..<cycles {
             rs.render(UnsafePointer(inABL.unsafePointer), outABL.unsafeMutablePointer)
-            for s in 0..<slots { for c in 0..<ch { for i in 0..<n { captured[s][c].append(bufs[s][i * ch + c]) } } }
-        }
-        func spikes(_ a: [Float]) -> [(Int, Float)] { a.enumerated().filter { abs($0.element) > 1e-6 }.map { ($0.offset, $0.element) } }
-        let base = n
-        let expect: [[[(Int, Float)]]] = [
-            [[(base + 100, 1)], [(base + 100, 1)]],                 // Left: L on both channels
-            [[(base + 150, 1)], [(base + 350, 0.5)]],               // Center: ch0 = L, ch1 = R, +50
-            [[(base + 1300, 0.5)], [(base + 1300, 0.5)]],           // Right: R on both channels, +1000
-        ]
-        var ok = true
-        for s in 0..<slots {
-            for c in 0..<ch {
-                let got = spikes(captured[s][c])
-                let exp = expect[s][c]
-                let pass = got.count == exp.count && zip(got, exp).allSatisfy { $0.0 == $1.0 && abs($0.1 - $1.1) < 1e-5 }
-                ok = ok && pass
-                print("slot \(s) ch \(c): got \(got) expected \(exp) \(pass ? "OK" : "FAIL")")
+            for s in slots.indices {
+                for c in 0..<slots[s].channels {
+                    for i in 0..<n { out[s][c].append(bufs[s][i * slots[s].channels + c]) }
+                }
             }
         }
-        print(ok ? "ALL PASSED" : "FAILURES")
-        exit(ok ? 0 : 1)
+        return out
+    }
+}
+
+func noise(_ count: Int, seed: UInt32) -> [Float] {
+    var s = seed
+    return (0..<count).map { _ in
+        s = s &* 1664525 &+ 1013904223
+        return (Float(s >> 8) / Float(1 << 24) - 0.5) * 0.5
+    }
+}
+
+func energy(_ a: [Float], from: Int) -> Double { a[from...].reduce(0) { $0 + Double($1 * $1) } }
+
+@main
+struct RenderTest {
+    static var failures = 0
+    static func check(_ ok: Bool, _ msg: String) {
+        print((ok ? "OK    " : "FAIL  ") + msg)
+        if !ok { failures += 1 }
+    }
+
+    static func main() {
+        let N = RenderState.fftN
+
+        // 1. Reconstruction + latency: one speaker, stereo mode, no bass management.
+        do {
+            var s = UpmixSettings(); s.mode = .stereo; s.bassToAll = false
+            var rig = Rig(slots: [SlotLayout(azimuth: 0, stereoPair: false, spread: 0, channels: 2),
+                                  SlotLayout(azimuth: 0, stereoPair: false, spread: 0, channels: 2)],
+                          settings: s, delays: [0, 1000])
+            var l = [Float](repeating: 0, count: 48000); let r = l
+            l[3000] = 1
+            let out = rig.run(left: l, right: r, cycles: 12)
+            for (slot, d) in [(0, 0), (1, 1000)] {
+                let y = out[slot][0]
+                let peak = y.indices.max { abs(y[$0]) < abs(y[$1]) }!
+                let expected = 3000 + N + d
+                // Two slots share one position, so each gets 1/sqrt(2).
+                let resid = y.indices.filter { $0 != peak }.map { abs(y[$0]) }.max()!
+                check(peak == expected && abs(y[peak] - 0.7071) < 0.01 && resid < 0.01,
+                      "impulse slot \(slot): at \(peak) (expected \(expected)), amp \(String(format: "%.4f", y[peak])), max residual \(String(format: "%.4f", resid))")
+            }
+        }
+
+        // 2. Steering with a JBL-left / MacBook-center pair / Spark-right / rear speaker layout.
+        let layout = [
+            SlotLayout(azimuth: -45, stereoPair: false, spread: 0, channels: 2),   // JBL
+            SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2),     // MacBook (L/R)
+            SlotLayout(azimuth: 45, stereoPair: false, spread: 0, channels: 2),    // Spark
+            SlotLayout(azimuth: 180, stereoPair: false, spread: 0, channels: 2),   // behind you
+        ]
+        let names = ["JBL(-45)", "Mac L(-15)", "Mac R(+15)", "Spark(+45)", "Rear(180)"]
+        func shares(_ l: [Float], _ r: [Float], settings: UpmixSettings = UpmixSettings()) -> [Double] {
+            var rig = Rig(slots: layout, settings: settings)
+            let out = rig.run(left: l, right: r, cycles: 90)
+            let skip = 20 * 512
+            let e = [energy(out[0][0], from: skip), energy(out[1][0], from: skip), energy(out[1][1], from: skip),
+                     energy(out[2][0], from: skip), energy(out[3][0], from: skip)]
+            let tot = e.reduce(0, +)
+            return e.map { $0 / tot }
+        }
+        func show(_ label: String, _ sh: [Double]) {
+            print("  \(label): " + zip(names, sh).map { "\($0) \(Int(($1 * 100).rounded()))%" }.joined(separator: "  "))
+        }
+        let a = noise(48000, seed: 1), b = noise(48000, seed: 2)
+        let zero = [Float](repeating: 0, count: 48000)
+
+        let center = shares(a, a); show("mono (L=R)     ", center)
+        check(center[1] + center[2] > 0.85, "centered sound comes from the MacBook")
+
+        let left = shares(a, zero); show("hard left      ", left)
+        check(left[0] > 0.85, "hard-left sound comes from the JBL")
+
+        let right = shares(zero, a); show("hard right     ", right)
+        check(right[3] > 0.85, "hard-right sound comes from the Spark")
+
+        let halfLeft = shares(a, a.map { $0 * 0.4 }); show("half left      ", halfLeft)
+        check(halfLeft[0] > 0.2 && halfLeft[1] > 0.2 && halfLeft[3] < 0.1, "half-left sound sits between JBL and MacBook")
+
+        let anti = shares(a, a.map { -$0 }); show("anti-phase L=-R", anti)
+        check(anti[4] > 0.7, "out-of-phase (matrix surround) sound goes behind you")
+
+        let amb = shares(a, b); show("uncorrelated   ", amb)
+        check(amb[4] > 0.15 && amb[0] > 0.1 && amb[3] > 0.1, "ambience wraps around (sides + rear)")
+
+        var wide = UpmixSettings(); wide.stageWidth = 120
+        let pano = shares(a, zero, settings: wide); show("hard left, 120°", pano)
+        check(pano[4] > 0.25, "wide stage (panorama) wraps hard-left sounds toward the back")
+
+        print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
+        exit(failures == 0 ? 0 : 1)
     }
 }

@@ -5,7 +5,11 @@ import UniformTypeIdentifiers
 
 struct SpeakerConfig: Codable, Equatable {
     var enabled = false
-    var role: SpeakerRole = .mono
+    /// Where the speaker sits around you: 0 = ahead, -90 = left, 90 = right, 180 = behind.
+    var azimuth: Double = 180
+    /// Treat a 2-channel device as two speakers (e.g. MacBook left/right drivers).
+    var stereoPair = false
+    var spread: Double = 15
     var gainDB: Double = 0
     var trimMs: Double = 0
     var alignMs: Double = 0
@@ -17,6 +21,7 @@ enum SourceChoice: Hashable {
     case app(AudioObjectID, String)
     case file
     case noise
+    case orbit
 
     var label: String {
         switch self {
@@ -24,6 +29,7 @@ enum SourceChoice: Hashable {
         case .app(_, let name): name
         case .file: "Audio file"
         case .noise: "Test noise"
+        case .orbit: "Circling test sound"
         }
     }
 
@@ -31,7 +37,7 @@ enum SourceChoice: Hashable {
         switch self {
         case .system: .system
         case .app(let obj, _): .process(obj)
-        case .file, .noise: .none
+        case .file, .noise, .orbit: .none
         }
     }
 }
@@ -49,6 +55,7 @@ final class Meters: ObservableObject {
     @Published var slot: [String: Float] = [:]
     @Published var input: Float = 0
     @Published var fileProgress: Double = 0
+    @Published var orbitAzimuth: Double?
 }
 
 final class AppModel: ObservableObject {
@@ -64,7 +71,7 @@ final class AppModel: ObservableObject {
     }
     @Published var processes: [AudioProcessInfo] = []
     @Published var masterDB: Double = -3 { didSet { pushParams(); save(); scheduleBroadcast() } }
-    @Published var width: Double = 1 { didSet { pushParams(); save() } }
+    @Published var upmix = UpmixSettings() { didSet { pushParams(); save(); scheduleBroadcast() } }
     @Published var fileURL: URL?
     @Published var filePlaying = true { didSet { pushParams() } }
     @Published var clockUID: String? { didSet { if oldValue != clockUID { save(); if running { start() } } } }
@@ -82,6 +89,8 @@ final class AppModel: ObservableObject {
     private var micRecorder: MicRecorder?
     private var pendingCalibration: (verify: Bool, phone: LineConnection<ClientMessage>?)?
     private var fileData: (url: URL, rate: Double)?
+    private var lastLayout: ([SlotLayout], UpmixSettings)?
+    private var sourceBeforeOrbit: SourceChoice = .system
     private var meterTimer: Timer?
     private var broadcastScheduled = false
     private var loading = true
@@ -142,11 +151,11 @@ final class AppModel: ObservableObject {
         var c = SpeakerConfig()
         let n = d.name.lowercased()
         if d.isBuiltIn {
-            c.enabled = true; c.role = .center
+            c.enabled = true; c.azimuth = 0; c.stereoPair = true; c.spread = 15
         } else if n.contains("jbl") || n.contains("go 4") || n.contains("go4") {
-            c.enabled = true; c.role = .left
+            c.enabled = true; c.azimuth = -45
         } else if n.contains("spark") {
-            c.enabled = true; c.role = .right
+            c.enabled = true; c.azimuth = 45
         }
         return c
     }
@@ -186,6 +195,7 @@ final class AppModel: ObservableObject {
     }
 
     private func didStart() {
+        lastLayout = nil
         starting = false
         running = true
         activeUIDs = engine.slots.map(\.uid)
@@ -244,20 +254,26 @@ final class AppModel: ObservableObject {
     func pushParams() {
         let rs = engine.rs
         let rate = engine.sampleRate
+        var layout: [SlotLayout] = []
         for (i, uid) in activeUIDs.enumerated() where i < RenderState.maxSlots {
             let c = configs[uid] ?? SpeakerConfig()
-            rs.roleCode[i] = c.role.renderCode
+            let chs = engine.slots.first { $0.uid == uid }?.outputChannels ?? 2
+            layout.append(SlotLayout(azimuth: c.azimuth, stereoPair: c.stereoPair, spread: c.spread, channels: chs))
             rs.targetGain[i] = c.muted ? 0 : Float(pow(10, c.gainDB / 20))
             let frames = Int(max(0, c.alignMs + c.trimMs) / 1000 * rate)
             rs.targetDelay[i] = Int32(min(frames, RenderState.maxDelayFrames))
         }
+        if lastLayout == nil || lastLayout!.0 != layout || lastLayout!.1 != upmix {
+            rs.setLayout(layout, settings: upmix)
+            lastLayout = (layout, upmix)
+        }
         rs.masterTarget = Float(pow(10, masterDB / 20))
-        rs.width = Float(width)
         rs.filePlaying = filePlaying
         switch source {
         case .system, .app: rs.source = .tap
         case .file: rs.source = fileData == nil ? .silence : .file
         case .noise: rs.source = .noise
+        case .orbit: rs.source = .orbit
         }
     }
 
@@ -439,19 +455,33 @@ final class AppModel: ObservableObject {
             masterDB = db
         case .setRunning(let on):
             if on && !running { start() } else if !on && running { stop() }
+        case .setUpmix(let u):
+            upmix = u
+        case .orbitTest(let on):
+            setOrbit(on)
+        }
+    }
+
+    func setOrbit(_ on: Bool) {
+        if on {
+            if source != .orbit { sourceBeforeOrbit = source }
+            source = .orbit
+            if !running && !starting { start() }
+        } else if source == .orbit {
+            source = sourceBeforeOrbit == .orbit ? .system : sourceBeforeOrbit
         }
     }
 
     func sessionState() -> SessionState {
         let slots = activeDevices.map { d -> SlotInfo in
             let c = configs[d.uid] ?? SpeakerConfig()
-            return SlotInfo(id: d.uid, name: d.name, role: c.role, isBluetooth: d.isBluetooth,
+            return SlotInfo(id: d.uid, name: d.name, azimuth: c.azimuth, stereoPair: c.stereoPair, isBluetooth: d.isBluetooth,
                             alignMs: c.alignMs, trimMs: c.trimMs, gainDB: c.gainDB, muted: c.muted,
                             reportedLatencyMs: d.latencyMs)
         }
         return SessionState(macName: Host.current().localizedName ?? "Mac", running: running,
                             sampleRate: engine.sampleRate, masterDB: masterDB, sourceName: source.label,
-                            calibrated: isCalibrated, slots: slots)
+                            calibrated: isCalibrated, upmix: upmix, orbitTest: source == .orbit, slots: slots)
     }
 
     private func scheduleBroadcast() {
@@ -477,6 +507,7 @@ final class AppModel: ObservableObject {
         meters.slot = m
         meters.input = rs.inputPeak
         meters.fileProgress = rs.fileProgress
+        meters.orbitAzimuth = source == .orbit ? Double(rs.orbitAzimuth) : nil
     }
 
     // MARK: Persistence
@@ -484,9 +515,9 @@ final class AppModel: ObservableObject {
     private func save() {
         guard !loading else { return }
         let d = UserDefaults.standard
-        if let data = try? JSONEncoder().encode(configs) { d.set(data, forKey: "configs") }
+        if let data = try? JSONEncoder().encode(configs) { d.set(data, forKey: "configs.v2") }
+        if let data = try? JSONEncoder().encode(upmix) { d.set(data, forKey: "upmix") }
         d.set(masterDB, forKey: "masterDB")
-        d.set(width, forKey: "width")
         d.set(clockUID, forKey: "clockUID")
         d.set(matchLevels, forKey: "matchLevels")
         d.set(Array(calibratedSet), forKey: "calibratedSet")
@@ -494,11 +525,13 @@ final class AppModel: ObservableObject {
 
     private func load() {
         let d = UserDefaults.standard
-        if let data = d.data(forKey: "configs"), let c = try? JSONDecoder().decode([String: SpeakerConfig].self, from: data) {
+        if let data = d.data(forKey: "configs.v2"), let c = try? JSONDecoder().decode([String: SpeakerConfig].self, from: data) {
             configs = c
         }
+        if let data = d.data(forKey: "upmix"), let u = try? JSONDecoder().decode(UpmixSettings.self, from: data) {
+            upmix = u
+        }
         if d.object(forKey: "masterDB") != nil { masterDB = d.double(forKey: "masterDB") }
-        if d.object(forKey: "width") != nil { width = d.double(forKey: "width") }
         if d.object(forKey: "matchLevels") != nil { matchLevels = d.bool(forKey: "matchLevels") }
         clockUID = d.string(forKey: "clockUID")
         calibratedSet = Set(d.stringArray(forKey: "calibratedSet") ?? [])

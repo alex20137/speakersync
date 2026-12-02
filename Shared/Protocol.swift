@@ -1,59 +1,71 @@
 import Foundation
 
-/// Where a speaker sits in the virtual layout, and therefore what part of the stereo signal it plays.
-enum SpeakerRole: String, Codable, CaseIterable, Identifiable {
-    case left
-    case center        // plays the full L/R stereo image (e.g. MacBook speakers)
-    case centerMono    // plays (L+R)/2
-    case right
-    case surroundLeft
-    case surroundRight
-    case mono          // full mix on every channel
+/// Speaker placement around the listener. Azimuth in degrees: 0 = straight ahead,
+/// negative = left, positive = right, ±180 = directly behind.
+enum Placement {
+    static let presets: [(name: String, azimuth: Double)] = [
+        ("Front Left", -45), ("Center", 0), ("Front Right", 45),
+        ("Side Left", -90), ("Side Right", 90),
+        ("Rear Left", -135), ("Rear Right", 135), ("Behind", 180),
+    ]
 
+    static func normalize(_ az: Double) -> Double {
+        var a = az.truncatingRemainder(dividingBy: 360)
+        if a > 180 { a -= 360 }
+        if a <= -180 { a += 360 }
+        return a
+    }
+
+    static func name(for az: Double) -> String {
+        let a = normalize(az)
+        if let p = presets.first(where: { abs(normalize($0.azimuth - a)) < 8 }) { return p.name }
+        let side = a < 0 ? "left" : "right"
+        return "\(Int(abs(a).rounded()))° \(side)"
+    }
+
+    static func shortName(for az: Double) -> String {
+        let a = normalize(az)
+        switch abs(a) {
+        case ..<8: return "C"
+        case ..<70: return a < 0 ? "FL" : "FR"
+        case ..<110: return a < 0 ? "SL" : "SR"
+        case ..<172: return a < 0 ? "RL" : "RR"
+        default: return "RC"
+        }
+    }
+}
+
+enum UpmixMode: String, Codable, CaseIterable, Identifiable {
+    case surround   // receiver-style: steer every sound to its direction, ambience around you
+    case stereo     // plain L/R spread across the speakers
     var id: String { rawValue }
-
     var label: String {
         switch self {
-        case .left: "Left"
-        case .center: "Center (L/R stereo)"
-        case .centerMono: "Center (mono)"
-        case .right: "Right"
-        case .surroundLeft: "Surround Left"
-        case .surroundRight: "Surround Right"
-        case .mono: "Mono (full mix)"
+        case .surround: "3D Surround"
+        case .stereo: "Stereo"
         }
     }
+}
 
-    var short: String {
-        switch self {
-        case .left: "L"
-        case .center: "C · L/R"
-        case .centerMono: "C"
-        case .right: "R"
-        case .surroundLeft: "SL"
-        case .surroundRight: "SR"
-        case .mono: "Mono"
-        }
-    }
-
-    /// Code used by the real-time renderer (keep in sync with RenderState.sample).
-    var renderCode: Int32 {
-        switch self {
-        case .left: 0
-        case .center: 1
-        case .centerMono: 2
-        case .right: 3
-        case .surroundLeft: 4
-        case .surroundRight: 5
-        case .mono: 6
-        }
-    }
+struct UpmixSettings: Codable, Equatable {
+    var mode: UpmixMode = .surround
+    /// Where hard-left/right sounds land, in degrees. > 90 wraps the stage around you (like "Panorama").
+    var stageWidth: Double = 55
+    /// Ambience level for speakers at the sides / behind you (0...1.5).
+    var surroundLevel: Double = 1.0
+    /// How strongly out-of-phase (matrix-encoded / very wide) sounds are steered behind you (0...1).
+    var rearSteering: Double = 0.8
+    /// Send low bass (<~120 Hz) to every speaker, like a receiver's bass management.
+    var bassToAll: Bool = true
+    /// Extra delay for speakers behind you so the front stays the anchor (ms).
+    var rearDelayMs: Double = 12
 }
 
 struct SlotInfo: Codable, Identifiable, Equatable {
     var id: String          // CoreAudio device UID
     var name: String
-    var role: SpeakerRole
+    var azimuth: Double
+    var stereoPair: Bool
     var isBluetooth: Bool
     var alignMs: Double     // delay from calibration / latency estimate
     var trimMs: Double      // manual nudge
@@ -61,6 +73,7 @@ struct SlotInfo: Codable, Identifiable, Equatable {
     var muted: Bool
     var reportedLatencyMs: Double
     var totalDelayMs: Double { max(0, alignMs + trimMs) }
+    var positionName: String { Placement.name(for: azimuth) }
 }
 
 struct SessionState: Codable, Equatable {
@@ -70,6 +83,8 @@ struct SessionState: Codable, Equatable {
     var masterDB: Double
     var sourceName: String
     var calibrated: Bool
+    var upmix: UpmixSettings
+    var orbitTest: Bool
     var slots: [SlotInfo]
 }
 
@@ -122,6 +137,8 @@ enum ClientMessage: Codable {
     case identify(slotID: String)
     case setMaster(db: Double)
     case setRunning(Bool)
+    case setUpmix(UpmixSettings)
+    case orbitTest(Bool)
 }
 
 /// Mac -> iPhone
