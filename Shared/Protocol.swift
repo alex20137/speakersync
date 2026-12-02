@@ -95,8 +95,8 @@ struct CalibrationPlan: Codable, Equatable {
     var slotIDs: [String]
     var slotNames: [String]
     var spacing: Double = 1.2         // seconds between chirps
-    var reps: Int = 3
-    var chirpDuration: Double = 0.06
+    var reps: Int = 4
+    var chirpDuration: Double = 0.12   // longer chirp = more energy = quiet/far speakers still detected
     var f0: Double = 700
     var f1: Double = 7000
     var preroll: Double = 0.5

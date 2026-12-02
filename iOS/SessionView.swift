@@ -211,9 +211,9 @@ struct SlotRow: View {
                     Text(String(format: "%+.0f ms", slot.trimMs)).monospacedDigit().foregroundStyle(.secondary)
                 }
             } onIncrement: {
-                model.send(.setTrim(slotID: slot.id, trimMs: slot.trimMs + 1))
+                model.send(.setTrim(slotID: slot.id, trimMs: min(400, slot.trimMs + 5)))
             } onDecrement: {
-                model.send(.setTrim(slotID: slot.id, trimMs: slot.trimMs - 1))
+                model.send(.setTrim(slotID: slot.id, trimMs: max(-400, slot.trimMs - 5)))
             }
             HStack {
                 Text("Level").frame(width: 50, alignment: .leading)

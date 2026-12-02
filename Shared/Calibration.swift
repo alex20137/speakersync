@@ -123,7 +123,9 @@ enum CalibrationAnalyzer {
             let inliers = o.filter { abs($0 - med) <= 3 }
             let jitter = (inliers.max() ?? 0) - (inliers.min() ?? 0)
             let snr = median(s)
-            let ok = snr > 10 && inliers.count * 2 > o.count
+            // Timing that repeats to within 3 ms across reps can't be random noise, so even a quiet
+            // speaker counts once most repetitions agree (and it's clearly above the noise floor).
+            let ok = snr > 6 && inliers.count * 2 > o.count
             ms.append(SlotMeasurement(id: plan.slotIDs[k], name: plan.slotNames[k],
                                       offsetMs: median(inliers.isEmpty ? o : inliers), levelDB: 20 * log10(max(median(l), 1e-9)),
                                       snrDB: snr, jitterMs: jitter, ok: ok))

@@ -2,6 +2,8 @@ import SwiftUI
 import CoreAudio
 import AppKit
 import UniformTypeIdentifiers
+import AVFoundation
+import os
 
 struct SpeakerConfig: Codable, Equatable {
     var enabled = false
@@ -113,6 +115,23 @@ final class AppModel: ObservableObject {
     @Published var matchLevels = true { didSet { save() } }
     @Published var phones: [String] = []
     @Published var calibratedSet: Set<String> = []
+    /// Make video players hold the picture back to match the speakers.
+    @Published var lipSyncOn = true { didSet { save(); updateLipSync() } }
+    /// Manual correction on top of the automatic video delay (ms; + = hold video back more).
+    @Published var videoAdjustMs: Double = 0 { didSet { save(); scheduleLipSync() } }
+    /// Total delay video players are told about (0 when lip-sync is off).
+    @Published private(set) var videoDelayMs: Double = 0
+    let lipSync = LipSyncDevice()
+    private var lipSyncScheduled = false
+    private static let log = Logger(subsystem: "com.speakersync.mac", category: "model")
+    // Watchdog: CoreAudio can silently stop calling us (a Bluetooth speaker reconnecting, a rate change).
+    private var lastFrame: Int64 = -1
+    private var lastFrameChange = Date()
+    private var stallRestarts: [Date] = []
+    /// macOS is blocking the system-audio tap (it stops the whole engine). Speakers then run without
+    /// it, so calibration and test sounds still work. Cleared when you press Start.
+    @Published private(set) var tapBlocked = false
+    private static let tapBlockedMessage = "macOS is blocking system-audio capture. Turn SpeakerSync on under Privacy & Security › Screen & System Audio Recording (if it's on, switch it off and on), then press Start. Calibration and test sounds work meanwhile."
 
     let meters = Meters()
     let engine = SyncEngine()
@@ -133,6 +152,7 @@ final class AppModel: ObservableObject {
     var isCalibrated: Bool { !activeUIDs.isEmpty && Set(activeUIDs).isSubset(of: calibratedSet) }
 
     init() {
+        LipSyncDevice.cleanUpStale()
         load()
         refreshDevices()
         refreshProcesses()
@@ -209,7 +229,7 @@ final class AppModel: ObservableObject {
         if devs.count > RenderState.maxSlots {
             status = "Max \(RenderState.maxSlots) speakers."
         }
-        let capture = source.capture
+        let capture = tapBlocked ? SyncEngine.Capture.none : source.capture
         let clock = clockUID
         if source.isSurround { configureSurroundDevice() } else { restoreDefaultOutput() }
         starting = true
@@ -236,10 +256,16 @@ final class AppModel: ObservableObject {
         activeUIDs = engine.slots.map(\.uid)
         if !isCalibrated { applyLatencyEstimate(markUncalibrated: false) }
         silentTapSince = nil
+        lastFrame = -1
+        lastFrameChange = Date()
         if source == .file { prepareFile() }
         pushParams()
         let rate = Int(engine.sampleRate / 1000)
         status = "Playing on \(activeUIDs.count) speaker\(activeUIDs.count == 1 ? "" : "s") · \(rate) kHz · clock: \(engine.clockName)"
+        if tapBlocked {
+            status = Self.tapBlockedMessage
+            privacyHint = .systemAudio
+        }
         scheduleBroadcast()
         if let p = pendingCalibration {
             pendingCalibration = nil
@@ -250,6 +276,8 @@ final class AppModel: ObservableObject {
 
     func stop() {
         restoreDefaultOutput()
+        lipSync.deactivate()
+        videoDelayMs = 0
         engineQueue.async { [engine] in engine.stop() }
         running = false
         starting = false
@@ -262,12 +290,16 @@ final class AppModel: ObservableObject {
     /// Called at quit: put the Mac's output back and tear everything down synchronously.
     func shutdown() {
         restoreDefaultOutput()
+        lipSync.deactivate()
         engine.stop()
     }
 
     /// Makes the virtual device a 5.1/7.1/7.1.4 "speaker system" and routes the Mac's audio into it.
     private func configureSurroundDevice() {
         guard case .surround(let uid, _) = source, let dev = CA.device(forUID: uid) else { return }
+        // Take the lip-sync device out first so it isn't remembered as the output to go back to.
+        lipSync.deactivate()
+        videoDelayMs = 0
         let chans = CA.channelCount(dev, scope: kAudioObjectPropertyScopeOutput)
         let err = CA.setPreferredLayout(dev, format: surroundFormat, totalChannels: chans)
         if err != noErr { print("SpeakerSync: couldn't set speaker layout (\(err))") }
@@ -286,7 +318,15 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func toggle() { running || starting ? stop() : start() }
+    func toggle() {
+        if running || starting {
+            stop()
+        } else {
+            tapBlocked = false
+            stallRestarts.removeAll()
+            start()
+        }
+    }
 
     private func configsChanged(_ old: [String: SpeakerConfig]) {
         guard !loading else { return }
@@ -320,13 +360,14 @@ final class AppModel: ObservableObject {
         let rs = engine.rs
         let rate = engine.sampleRate
         var layout: [SlotLayout] = []
+        let eff = effectiveDelays()
         for (i, uid) in activeUIDs.enumerated() where i < RenderState.maxSlots {
             let c = configs[uid] ?? SpeakerConfig()
             let chs = engine.slots.first { $0.uid == uid }?.outputChannels ?? 2
             layout.append(SlotLayout(azimuth: c.azimuth, stereoPair: c.stereoPair, spread: c.spread, channels: chs))
             rs.targetGain[i] = c.muted ? 0 : Float(pow(10, c.gainDB / 20))
             rs.setBass(slot: i, db: c.bassDB)
-            let frames = Int(max(0, c.alignMs + c.trimMs) / 1000 * rate)
+            let frames = Int((eff[uid] ?? 0) / 1000 * rate)
             rs.targetDelay[i] = Int32(min(frames, RenderState.maxDelayFrames))
         }
         if lastLayout == nil || lastLayout!.0 != layout || lastLayout!.1 != upmix {
@@ -343,6 +384,104 @@ final class AppModel: ObservableObject {
         case .surround: rs.source = .multichannel
         }
         rs.setDiscreteChannels(surroundFormat.channels.map { ($0.azimuth, $0.kind, $0.gain) })
+        scheduleLipSync()
+    }
+
+    /// Measured alignment + manual nudge per speaker, shifted so the earliest is 0 ms.
+    /// A negative nudge on the slowest speaker therefore delays all the others instead.
+    func effectiveDelays() -> [String: Double] {
+        let uids = running ? activeUIDs : activeDevices.map(\.uid)
+        var raw: [String: Double] = [:]
+        for u in uids {
+            let c = configs[u] ?? SpeakerConfig()
+            raw[u] = c.alignMs + c.trimMs
+        }
+        let shift = min(0, raw.values.min() ?? 0)
+        return raw.mapValues { min($0 - shift, Double(RenderState.maxDelayFrames) / max(engine.sampleRate, 1) * 1000) }
+    }
+
+    // MARK: Video lip-sync
+
+    private func scheduleLipSync() {
+        guard !lipSyncScheduled else { return }
+        lipSyncScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.lipSyncScheduled = false
+            self?.updateLipSync()
+        }
+    }
+
+    /// How long after a player hands audio to the Mac it is actually heard, minus what the
+    /// built-in speakers already report. All speakers are aligned, so the built-in speakers'
+    /// arrival time (their own latency + the delay we add) is everyone's arrival time.
+    func autoVideoDelayMs(builtIn: AudioDeviceInfo) -> Double {
+        let eff = effectiveDelays()
+        let arrival: Double
+        if activeUIDs.contains(builtIn.uid), let d = eff[builtIn.uid] {
+            arrival = builtIn.latencyMs + d
+        } else {
+            arrival = activeUIDs.compactMap { uid in
+                devices.first { $0.uid == uid }.map { $0.latencyMs + (eff[uid] ?? 0) }
+            }.max() ?? builtIn.latencyMs
+        }
+        let rate = max(engine.sampleRate, 1)
+        // Tap -> engine -> speaker costs about two IO cycles; 3D mode adds the STFT window.
+        var pipeline = 2 * Double(engine.ioBufferFrames) / rate * 1000 + 5
+        if upmix.mode == .surround { pipeline += Double(RenderState.processingLatency) / rate * 1000 }
+        return arrival + pipeline - builtIn.latencyMs
+    }
+
+    func updateLipSync() {
+        guard running, !starting, lipSyncOn, source == .system, !tapBlocked,
+              let builtIn = devices.first(where: \.isBuiltIn) else {
+            lipSync.deactivate()
+            videoDelayMs = 0
+            return
+        }
+        let extra = max(0, autoVideoDelayMs(builtIn: builtIn) + videoAdjustMs)
+        let rate = CA.nominalRate(builtIn.objectID)
+        lipSync.activate(subUID: builtIn.uid, extraMs: extra, sampleRate: rate > 0 ? rate : engine.sampleRate)
+        videoDelayMs = lipSync.isActive ? builtIn.latencyMs + lipSync.appliedMs : 0
+    }
+
+    // MARK: Watchdog
+
+    private var engineStalled: Bool { running && !starting && lastFrame >= 0 && Date().timeIntervalSince(lastFrameChange) > 0.5 }
+
+    private func checkEngineAlive() {
+        guard running, !starting else { return }
+        let f = engine.rs.frameCounter
+        if f != lastFrame {
+            lastFrame = f
+            lastFrameChange = Date()
+            return
+        }
+        guard Date().timeIntervalSince(lastFrameChange) > 2 else { return }
+        stallRestarts.removeAll { Date().timeIntervalSince($0) > 60 }
+        Self.log.error("engine stalled at frame \(f); restarts in the last minute: \(self.stallRestarts.count)")
+        if stallRestarts.count >= 3 {
+            stop()
+            status = "Audio stopped flowing and restarting didn't help. Check the speakers are on and connected, then press Start."
+            return
+        }
+        // A tap macOS won't allow keeps the aggregate from ever running (frame 0). Run without it.
+        if f == 0, !tapBlocked, source.capture != .none {
+            Self.log.error("no IO with the system-audio tap; restarting without it (permission?)")
+            tapBlocked = true
+            stallRestarts.removeAll()
+        }
+        stallRestarts.append(Date())
+        if case .recording(_, _, let viaPhone) = calibPhase {
+            if viaPhone {
+                calibPhase = .failed("Audio hiccup during calibration — calibrate again.")
+            } else if let plan = currentPlan {
+                _ = micRecorder?.stop()
+                micRecorder = nil
+                pendingCalibration = (plan.useCurrentDelays, nil)
+            }
+        }
+        status = "Audio stopped flowing — restarting…"
+        start()
     }
 
     /// Before calibration: align using the latencies CoreAudio reports (often decent for Bluetooth, never exact).
@@ -412,6 +551,12 @@ final class AppModel: ObservableObject {
             return
         }
         guard !starting else { return }
+        if engineStalled {
+            Self.log.error("engine not running at calibration start; restarting")
+            pendingCalibration = (verify, phone)
+            start()
+            return
+        }
         let names = activeUIDs.map { uid in engine.slots.first { $0.uid == uid }?.name ?? uid }
         let plan = CalibrationPlan(id: UUID(), slotIDs: activeUIDs, slotNames: names, useCurrentDelays: verify)
         currentPlan = plan
@@ -439,6 +584,7 @@ final class AppModel: ObservableObject {
                 self.engine.startCalibration(plan)
                 self.calibPhase = .recording(start: Date(), duration: plan.recordDuration, viaPhone: false)
                 DispatchQueue.main.asyncAfter(deadline: .now() + plan.recordDuration) {
+                    guard self.micRecorder === rec else { return }
                     let samples = rec.stop()
                     self.micRecorder = nil
                     self.analyze(samples, sampleRate: rec.sampleRate, plan: plan)
@@ -461,6 +607,9 @@ final class AppModel: ObservableObject {
     }
 
     private func analyze(_ samples: [Float], sampleRate: Double, plan: CalibrationPlan) {
+        let peak = samples.lazy.map { abs($0) }.max() ?? 0
+        Self.log.notice("calibration recording: \(samples.count) samples @ \(sampleRate), peak \(peak), engine frame \(self.engine.rs.frameCounter)")
+        DispatchQueue.global(qos: .utility).async { Self.saveDebugRecording(samples, sampleRate: sampleRate) }
         // A permission problem shows up as perfect digital silence, not as quiet sound.
         if (samples.lazy.map { abs($0) }.max() ?? 0) < 1e-5 {
             privacyHint = .microphone
@@ -471,11 +620,29 @@ final class AppModel: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
                 let result = try CalibrationAnalyzer.analyze(recording: samples, sampleRate: sampleRate, plan: plan)
+                for m in result.measurements {
+                    Self.log.notice("measured \(m.name, privacy: .public): \(m.offsetMs) ms, \(m.levelDB) dB, snr \(m.snrDB), jitter \(m.jitterMs), ok \(m.ok)")
+                }
                 DispatchQueue.main.async { self?.applyCalibration(result) }
             } catch {
                 DispatchQueue.main.async { self?.calibPhase = .failed(error.localizedDescription) }
             }
         }
+    }
+
+    /// Last Mac-mic calibration recording, for debugging: ~/Library/Caches/SpeakerSync/last-calibration.wav
+    private static func saveDebugRecording(_ samples: [Float], sampleRate: Double) {
+        guard !samples.isEmpty,
+              let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+                .appendingPathComponent("SpeakerSync", isDirectory: true),
+              let fmt = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
+              let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(samples.count)) else { return }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("last-calibration.wav")
+        buf.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { buf.floatChannelData![0].update(from: $0.baseAddress!, count: samples.count) }
+        try? FileManager.default.removeItem(at: url)
+        if let f = try? AVAudioFile(forWriting: url, settings: fmt.settings) { try? f.write(from: buf) }
     }
 
     /// Delay every speaker so its sound arrives at the mic at the same moment as the slowest one.
@@ -496,9 +663,9 @@ final class AppModel: ObservableObject {
         let maxO = good.map(\.offsetMs).max() ?? 0
         let minLevel = good.map(\.levelDB).min() ?? 0
         var newDelay: [String: Double] = [:]
+        let eff = effectiveDelays()
         for m in good {
-            let c = configs[m.id] ?? SpeakerConfig()
-            let applied = plan.useCurrentDelays ? max(0, c.alignMs + c.trimMs) : 0
+            let applied = plan.useCurrentDelays ? (eff[m.id] ?? 0) : 0
             newDelay[m.id] = applied + maxO - m.offsetMs
         }
         let minD = newDelay.values.min() ?? 0
@@ -540,7 +707,7 @@ final class AppModel: ObservableObject {
         case .calibrationFailed(_, let reason):
             calibPhase = .failed(reason)
         case .setTrim(let id, let ms):
-            configs[id]?.trimMs = ms
+            configs[id]?.trimMs = max(-400, min(400, ms))
         case .setGain(let id, let db):
             configs[id]?.gainDB = db
         case .setMuted(let id, let muted):
@@ -597,6 +764,7 @@ final class AppModel: ObservableObject {
             if meters.input != 0 { meters.input = 0; meters.slot = [:] }
             return
         }
+        checkEngineAlive()
         let rs = engine.rs
         var m: [String: Float] = [:]
         for (i, uid) in activeUIDs.enumerated() where i < RenderState.maxSlots { m[uid] = rs.slotPeak[i] }
@@ -633,6 +801,8 @@ final class AppModel: ObservableObject {
         d.set(clockUID, forKey: "clockUID")
         d.set(matchLevels, forKey: "matchLevels")
         d.set(Array(calibratedSet), forKey: "calibratedSet")
+        d.set(lipSyncOn, forKey: "lipSyncOn")
+        d.set(videoAdjustMs, forKey: "videoAdjustMs")
     }
 
     private func load() {
@@ -650,5 +820,7 @@ final class AppModel: ObservableObject {
         if d.object(forKey: "matchLevels") != nil { matchLevels = d.bool(forKey: "matchLevels") }
         clockUID = d.string(forKey: "clockUID")
         calibratedSet = Set(d.stringArray(forKey: "calibratedSet") ?? [])
+        if d.object(forKey: "lipSyncOn") != nil { lipSyncOn = d.bool(forKey: "lipSyncOn") }
+        videoAdjustMs = d.double(forKey: "videoAdjustMs")
     }
 }

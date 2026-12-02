@@ -75,6 +75,10 @@ struct CalibrationPanel: View {
 
             Divider()
 
+            VideoSyncControls()
+
+            Divider()
+
             SurroundControls()
 
             Picker("Clock", selection: Binding(get: { model.clockUID ?? "" }, set: { model.clockUID = $0.isEmpty ? nil : $0 })) {
@@ -254,5 +258,49 @@ struct SurroundInputPanel: View {
                 }
             }
         }
+    }
+}
+
+/// Lip-sync: tells video players how late the speakers really are, so they hold the picture back.
+struct VideoSyncControls: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle(isOn: $model.lipSyncOn) {
+                Text("Video lip-sync").font(.headline)
+            }
+            .toggleStyle(.switch)
+            Text(caption)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if model.lipSyncOn {
+                HStack {
+                    Text("Video delay")
+                    Spacer()
+                    Text(model.videoDelayMs > 0 ? String(format: "%.0f ms", model.videoDelayMs) : "—")
+                        .monospacedDigit().bold()
+                }
+                HStack(spacing: 8) {
+                    Text("Adjust").frame(width: 50, alignment: .leading)
+                    Slider(value: $model.videoAdjustMs, in: -200...300, step: 5)
+                    Text(String(format: "%+.0f ms", model.videoAdjustMs))
+                        .monospacedDigit().frame(width: 60, alignment: .trailing)
+                }
+                .help("If lips move before you hear the voice, drag right (+). If you hear the voice first, drag left (−).")
+                if model.videoAdjustMs != 0 {
+                    Button("Reset adjustment") { model.videoAdjustMs = 0 }
+                        .controlSize(.small)
+                }
+            }
+        }
+    }
+
+    private var caption: String {
+        if !model.lipSyncOn { return "Off: videos may run ahead of the sound." }
+        if model.source != .system { return "Works with the System audio source." }
+        if !model.running { return "When playing, the Mac's output becomes \"SpeakerSync\" so video players (Safari, Chrome, TV, QuickTime, IINA) hold the picture back to match. It switches back when you stop." }
+        return "Mac output is set to \"SpeakerSync\" so videos wait for the speakers. Use SpeakerSync's volume; the keyboard volume keys don't control it."
     }
 }

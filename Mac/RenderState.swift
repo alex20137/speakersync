@@ -254,7 +254,7 @@ final class RenderState {
     private let calibOrder = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxSlots)
     private var chirp = UnsafeMutablePointer<Float>.allocate(capacity: 1)
     private var chirpLen = 0
-    private let calibGain: Float = 0.6
+    private let calibGain: Float = 0.9
 
     // File source
     private let fileLock: UnsafeMutablePointer<os_unfair_lock> = {

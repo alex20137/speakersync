@@ -2,6 +2,7 @@ import Foundation
 import CoreAudio
 import AudioToolbox
 import AVFoundation
+import os
 
 /// Builds one private aggregate device containing every selected speaker (plus, optionally,
 /// a process tap that captures system audio), and drives it with a single IOProc.
@@ -12,6 +13,7 @@ import AVFoundation
 ///   silenced and only our re-routed, delay-aligned copy is heard.
 final class SyncEngine {
     static let aggregateUIDPrefix = "com.speakersync.aggregate"
+    static let log = Logger(subsystem: "com.speakersync.mac", category: "engine")
 
     enum Capture: Equatable {
         case none
@@ -33,6 +35,8 @@ final class SyncEngine {
     private(set) var sampleRate: Double = 48000
     private(set) var slots: [AudioDeviceInfo] = []
     private(set) var clockName = ""
+    /// Frames per IO cycle of the running aggregate (for the lip-sync latency estimate).
+    private(set) var ioBufferFrames = 512
     /// Called on the main queue if the clock device's sample rate changes while running.
     var onRateChange: (() -> Void)?
     private var rateListener: (AudioObjectID, AudioObjectPropertyListenerBlock)?
@@ -201,6 +205,11 @@ final class SyncEngine {
         }
 
         let startErr = AudioDeviceStart(agg, pid)
+        ioBufferFrames = Int(CA.value(agg, CA.addr(kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeOutput), UInt32(512)))
+        Self.log.notice("""
+            start: clock \(clock.name, privacy: .public), rate \(self.sampleRate), subs \(active.count)/\(expectedSubs), \
+            buffers \(b), tap \(tapUUID != nil), io \(self.ioBufferFrames), err \(startErr)
+            """)
         guard startErr == noErr else {
             stop()
             throw EngineError(message: "Couldn't start audio (error \(startErr)).")
@@ -210,7 +219,7 @@ final class SyncEngine {
         Thread.sleep(forTimeInterval: 0.15)
         let clockRate = CA.nominalRate(clock.objectID)
         if clockRate > 0 && abs(clockRate - sampleRate) > 1 {
-            print("SpeakerSync: rate changed under us (\(sampleRate) -> \(clockRate))")
+            Self.log.notice("rate changed under us (\(self.sampleRate) -> \(clockRate))")
             sampleRate = clockRate
         }
         var rateAddr = CA.addr(kAudioDevicePropertyNominalSampleRate)
@@ -227,7 +236,7 @@ final class SyncEngine {
             rateListener = (clockID, listener)
         }
         if !missing.isEmpty {
-            print("SpeakerSync: not mapped: \(missing)")
+            Self.log.error("not mapped: \(missing, privacy: .public)")
         }
     }
 

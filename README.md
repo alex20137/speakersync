@@ -25,8 +25,29 @@ slowest Bluetooth speaker**. An iPhone companion app measures each speaker's rea
   each arrival time. Only *differences* matter, so the phone and the Mac never need synced clocks.
   It repeats 3× and takes the median. It also measures loudness, so it can match levels.
 
-Expect roughly **150–300 ms of total latency** (that's Bluetooth). Fine for music and YouTube.
-Video players usually don't know about the extra delay, so lip-sync can drift. Not for gaming.
+Expect roughly **150–300 ms of total latency** (that's Bluetooth). Fine for music and video
+(see lip-sync below). Not for gaming.
+
+- **Nudge** goes ±400 ms per speaker. A negative nudge on the slowest speaker delays all the
+  others instead, so "earlier" always works.
+- **Watchdog.** If CoreAudio stops calling the engine (a speaker reconnecting, macOS holding up the
+  system-audio tap), it restarts within ~2 s. If the tap is what blocks it, the speakers run without
+  it, so calibration and test sounds still work, and the app tells you which permission to fix.
+  The last Mac-mic calibration recording is saved to `~/Library/Caches/SpeakerSync/last-calibration.wav`.
+  Logs: `/usr/bin/log show --last 5m --predicate 'subsystem == "com.speakersync.mac"'`.
+
+## Video lip-sync
+
+A single Bluetooth speaker stays in sync with video because it reports its latency to macOS, and
+players (Safari, Chrome, TV, QuickTime, IINA…) hold the picture back by that much. Behind
+SpeakerSync, players only see the MacBook speakers' ~25 ms, so the picture would run ahead.
+
+With **Video lip-sync** on, SpeakerSync creates an output device called **SpeakerSync**. It wraps the
+built-in speakers, with `kAudioSubDeviceExtraOutputLatencyKey` set to the real delay (built-in delay +
+pipeline, updated live as you calibrate or nudge). It becomes the Mac's output while playing, so
+players compensate. The tap mutes what's sent to it and the engine replays it in sync. **Adjust**
+fine-tunes by ear (−200…+300 ms). Stop or quit switches the output back. While it's active, use
+SpeakerSync's volume slider: the keyboard volume keys don't control an aggregate device.
 
 ## 3D surround (receiver-style upmixing)
 

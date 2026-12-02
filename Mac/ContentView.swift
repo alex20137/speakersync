@@ -237,8 +237,10 @@ struct SpeakerRow: View {
                 }
                 HStack(spacing: 18) {
                     labeled("Nudge") {
-                        Slider(value: config.trimMs, in: -60...60, step: 0.5)
-                        Text(String(format: "%+.1f ms", c.trimMs)).monospacedDigit().frame(width: 64, alignment: .trailing)
+                        Slider(value: config.trimMs, in: -400...400, step: 1)
+                        Stepper("", value: config.trimMs, in: -400...400, step: 1).labelsHidden()
+                            .help("Fine-tune 1 ms at a time")
+                        Text(String(format: "%+.0f ms", c.trimMs)).monospacedDigit().frame(width: 56, alignment: .trailing)
                     }
                     if device.outputChannels >= 2 {
                         Toggle("L/R pair", isOn: config.stereoPair)
@@ -252,7 +254,7 @@ struct SpeakerRow: View {
                 HStack(spacing: 10) {
                     Text("Delay applied: ")
                         .foregroundStyle(.secondary)
-                    + Text(String(format: "%.1f ms", max(0, c.alignMs + c.trimMs))).bold()
+                    + Text(String(format: "%.1f ms", model.effectiveDelays()[device.uid] ?? max(0, c.alignMs + c.trimMs))).bold()
                     + Text(model.calibratedSet.contains(device.uid) ? "  (measured)" : "  (estimated from reported latency)")
                         .foregroundStyle(.secondary)
                     Spacer()

@@ -10,6 +10,8 @@ struct AnalyzerTest {
             [(180, 0.5), (25, 0.8), (240, 0.3)],
             [(20, 0.9), (210, 0.15), (330, 0.4)],
             [(300, 0.05), (10, 0.6)],
+            // Your setup: MacBook right next to the mic, JBL ~38 dB quieter, Spark in between.
+            [(28, 0.8), (144, 0.01), (190, 0.03)],
         ]
         for (ci, speakers) in cases.enumerated() {
             for sr in [44100.0, 48000.0] {
