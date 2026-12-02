@@ -117,11 +117,15 @@ enum CalibrationAnalyzer {
                 ms.append(SlotMeasurement(id: plan.slotIDs[k], name: plan.slotNames[k], offsetMs: 0, levelDB: -120, snrDB: 0, jitterMs: 0, ok: false))
                 continue
             }
-            let jitter = (o.max() ?? 0) - (o.min() ?? 0)
+            // Robust to one bad repetition (a speaker waking up, an echo): a speaker counts as
+            // measured if most repetitions agree with the median within 3 ms.
+            let med = median(o)
+            let inliers = o.filter { abs($0 - med) <= 3 }
+            let jitter = (inliers.max() ?? 0) - (inliers.min() ?? 0)
             let snr = median(s)
-            let ok = snr > 12 && jitter < 15
+            let ok = snr > 10 && inliers.count * 2 > o.count
             ms.append(SlotMeasurement(id: plan.slotIDs[k], name: plan.slotNames[k],
-                                      offsetMs: median(o), levelDB: 20 * log10(max(median(l), 1e-9)),
+                                      offsetMs: median(inliers.isEmpty ? o : inliers), levelDB: 20 * log10(max(median(l), 1e-9)),
                                       snrDB: snr, jitterMs: jitter, ok: ok))
         }
         // Normalize so the earliest (good) speaker is 0 ms and the loudest is 0 dB.

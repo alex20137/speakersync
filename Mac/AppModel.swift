@@ -216,6 +216,7 @@ final class AppModel: ObservableObject {
         running = true
         activeUIDs = engine.slots.map(\.uid)
         if !isCalibrated { applyLatencyEstimate(markUncalibrated: false) }
+        silentTapSince = nil
         if source == .file { prepareFile() }
         pushParams()
         let rate = Int(engine.sampleRate / 1000)
@@ -426,7 +427,26 @@ final class AppModel: ObservableObject {
         }
     }
 
+    enum PrivacyPane: String {
+        case microphone = "Privacy_Microphone"
+        case systemAudio = "Privacy_ScreenCapture"
+    }
+    @Published var privacyHint: PrivacyPane?
+    private var silentTapSince: Date?
+
+    func openPrivacySettings(_ pane: PrivacyPane) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane.rawValue)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     private func analyze(_ samples: [Float], sampleRate: Double, plan: CalibrationPlan) {
+        // A permission problem shows up as perfect digital silence, not as quiet sound.
+        if (samples.lazy.map { abs($0) }.max() ?? 0) < 1e-5 {
+            privacyHint = .microphone
+            calibPhase = .failed("The microphone recorded pure silence — macOS is blocking it. Allow SpeakerSync under Privacy & Security › Microphone, then calibrate again.")
+            return
+        }
         calibPhase = .analyzing
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
@@ -446,22 +466,24 @@ final class AppModel: ObservableObject {
         guard let plan = currentPlan, plan.id == result.planID else { return }
         lastMeasurements = result.measurements
         let bad = result.measurements.filter { !$0.ok }
-        if !bad.isEmpty {
+        let good = result.measurements.filter(\.ok)
+        // Apply whatever was measured well; only give up if fewer than two speakers were heard.
+        guard good.count >= 2 || (good.count == 1 && result.measurements.count == 1) else {
             calibPhase = .failed(CalibrationError.speakersNotHeard(bad.map(\.name)).localizedDescription)
             server.broadcast(.error(CalibrationError.speakersNotHeard(bad.map(\.name)).localizedDescription))
             return
         }
-        let maxO = result.measurements.map(\.offsetMs).max() ?? 0
-        let minLevel = result.measurements.map(\.levelDB).min() ?? 0
+        let maxO = good.map(\.offsetMs).max() ?? 0
+        let minLevel = good.map(\.levelDB).min() ?? 0
         var newDelay: [String: Double] = [:]
-        for m in result.measurements {
+        for m in good {
             let c = configs[m.id] ?? SpeakerConfig()
             let applied = plan.useCurrentDelays ? max(0, c.alignMs + c.trimMs) : 0
             newDelay[m.id] = applied + maxO - m.offsetMs
         }
         let minD = newDelay.values.min() ?? 0
         var cfgs = configs
-        for m in result.measurements {
+        for m in good {
             cfgs[m.id]?.alignMs = (((newDelay[m.id] ?? 0) - minD) * 10).rounded() / 10
             cfgs[m.id]?.trimMs = 0
             // Only trust levels measured at the listening spot (iPhone). The Mac's mic sits next to
@@ -471,9 +493,10 @@ final class AppModel: ObservableObject {
             }
         }
         configs = cfgs
-        calibratedSet = Set(result.measurements.map(\.id))
+        calibratedSet = Set(good.map(\.id))
         save()
-        calibPhase = .done
+        calibPhase = bad.isEmpty ? .done
+            : .failed("Synced \(good.count) speakers. Couldn't reliably hear \(bad.map(\.name).joined(separator: ", ")) — turn it up and calibrate again.")
         server.broadcast(.calibrationApplied(result.measurements))
         scheduleBroadcast()
     }
@@ -559,6 +582,17 @@ final class AppModel: ObservableObject {
         for (i, uid) in activeUIDs.enumerated() where i < RenderState.maxSlots { m[uid] = rs.slotPeak[i] }
         meters.slot = m
         meters.input = rs.inputPeak
+        // System audio capture that stays at exact zero usually means the permission is missing.
+        if case .system = source, rs.inputPeak == 0 {
+            if silentTapSince == nil { silentTapSince = Date() }
+            if let t = silentTapSince, Date().timeIntervalSince(t) > 6, privacyHint == nil {
+                privacyHint = .systemAudio
+                status = "No system audio arriving. Play something — or allow SpeakerSync under Privacy & Security › Screen & System Audio Recording."
+            }
+        } else {
+            silentTapSince = nil
+            if privacyHint == .systemAudio { privacyHint = nil }
+        }
         meters.fileProgress = rs.fileProgress
         meters.orbitAzimuth = source == .orbit ? Double(rs.orbitAzimuth) : nil
         if source.isSurround {

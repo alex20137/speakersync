@@ -120,9 +120,14 @@ struct CalibrationPanel: View {
             Label("Calibrated — speakers aligned", systemImage: "checkmark.circle.fill")
                 .foregroundStyle(.green)
         case .failed(let msg):
-            Label(msg, systemImage: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 6) {
+                Label(msg, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                if model.privacyHint == .microphone {
+                    Button("Open Microphone settings") { model.openPrivacySettings(.microphone) }
+                }
+            }
         }
     }
 

@@ -27,6 +27,8 @@ struct AnalyzerTest {
                 let netDelay = 0.037 // unknown phone->Mac message delay
                 for r in 0..<plan.reps {
                     for (k, sp) in speakers.enumerated() {
+                        // Case 0: the last speaker misses its first chirp (Bluetooth speaker waking up).
+                        if ci == 0 && r == 0 && k == speakers.count - 1 { continue }
                         let t = plan.preroll + netDelay + Double(r * speakers.count + k) * plan.spacing + sp.0 / 1000
                         let start = Int(t * sr)
                         for (i, v) in chirp.enumerated() where start + i < total {

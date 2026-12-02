@@ -91,12 +91,17 @@ open SpeakerSync.xcodeproj
   Team (a free Apple ID works). Change the bundle ID if Xcode says it's taken. Allow Local Network
   + Microphone when it asks.
 
-From the command line (Mac app only):
+From the command line (Mac app only). This builds, signs with your Apple Development certificate,
+installs to `~/Applications` and launches:
 
 ```bash
-xcodebuild -project SpeakerSync.xcodeproj -target SpeakerSync -configuration Release SYMROOT="$PWD/build" build
-open build/Release/SpeakerSync.app
+./Scripts/run-mac.sh
 ```
+
+Signing with a real certificate matters: macOS ties Microphone and System Audio Recording permission
+to the app's signature. Ad-hoc builds get a new signature every rebuild, and the app then silently
+receives no audio. The script installs outside `~/Documents` because iCloud Drive adds Finder
+metadata that `codesign` rejects.
 
 ## Using it
 

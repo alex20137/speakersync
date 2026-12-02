@@ -47,6 +47,10 @@ struct StatusBar: View {
             Text(model.status)
                 .lineLimit(1)
                 .truncationMode(.tail)
+            if model.privacyHint == .systemAudio {
+                Button("Open settings") { model.openPrivacySettings(.systemAudio) }
+                    .controlSize(.small)
+            }
             Spacer()
             Text("Input").foregroundStyle(.secondary)
             LevelBar(level: meters.input)
