@@ -134,13 +134,18 @@ enum CA {
         return Int(devLatency + safety + buffer + streamLatency)
     }
 
+    /// Devices macOS or SpeakerSync create behind the scenes (tap helpers, the lip-sync output).
+    static func isInternalDevice(_ uid: String) -> Bool {
+        uid.hasPrefix("CADefaultDeviceAggregate") || uid == "com.speakersync.lipsync"
+    }
+
     static func outputDevices() -> [AudioDeviceInfo] {
         let all = ids(system, addr(kAudioHardwarePropertyDevices))
         var result: [AudioDeviceInfo] = []
         for dev in all {
             let channels = channelCount(dev, scope: kAudioObjectPropertyScopeOutput)
             guard channels > 0, let uid = uid(dev) else { continue }
-            if uid.hasPrefix(SyncEngine.aggregateUIDPrefix) { continue }
+            if uid.hasPrefix(SyncEngine.aggregateUIDPrefix) || isInternalDevice(uid) { continue }
             let transport = value(dev, addr(kAudioDevicePropertyTransportType), UInt32(0))
             // Skip virtual/aggregate devices (Multi-Output etc.) and AirPlay (seconds of latency, can't be aggregated).
             let skip: Set<UInt32> = [kAudioDeviceTransportTypeAggregate, kAudioDeviceTransportTypeAutoAggregate,

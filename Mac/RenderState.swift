@@ -963,7 +963,8 @@ final class RenderState {
             let v = Int(lay.slotVirtual[s * 2 + gc])
             if v >= lay.count { continue }
             let r = vring + v * RenderState.ringSize
-            let extra = Int(lay.extraDelay[v])
+            // The circling test checks placement, so it skips the rear "precedence" delay.
+            let extra = source == .orbit ? 0 : Int(lay.extraDelay[v])
             let start1 = now - lat - Int64(d1 + extra)
             let start0 = now - lat - Int64(d0 + extra)
             for i in 0..<n {

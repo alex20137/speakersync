@@ -818,6 +818,8 @@ final class AppModel: ObservableObject {
         if let data = d.data(forKey: "configs.v2"), var c = try? JSONDecoder().decode([String: SpeakerConfig].self, from: data) {
             // Undo the bad Mac-mic level matching from earlier versions.
             for k in c.keys where c[k]!.gainDB <= -20 { c[k]!.gainDB = 0 }
+            // Drop settings saved for macOS-internal helper devices by older versions.
+            for k in c.keys where CA.isInternalDevice(k) { c[k] = nil }
             configs = c
         }
         if let data = d.data(forKey: "upmix.v2"), let u = try? JSONDecoder().decode(UpmixSettings.self, from: data) {

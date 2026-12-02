@@ -55,6 +55,21 @@ struct Rig {
         return out
     }
 
+    /// Runs the circling test sound; returns output per slot/channel.
+    mutating func runOrbit(cycles: Int) -> [[[Float]]] {
+        rs.source = .orbit
+        var out = slots.map { s in [[Float]](repeating: [], count: s.channels) }
+        for _ in 0..<cycles {
+            rs.render(UnsafePointer(inABL.unsafePointer), outABL.unsafeMutablePointer)
+            for s in slots.indices {
+                for c in 0..<slots[s].channels {
+                    for i in 0..<n { out[s][c].append(bufs[s][i * slots[s].channels + c]) }
+                }
+            }
+        }
+        return out
+    }
+
     /// Plays stereo input through the renderer; returns output per slot/channel.
     mutating func run(left: [Float], right: [Float], cycles: Int) -> [[[Float]]] {
         rs.setFile(left: left, right: right)
@@ -246,6 +261,38 @@ struct RenderTest {
                 let change = level(f, e) - level(f, nil)
                 check(abs(change - expected) < 0.6, String(format: "EQ %@: %+.1f dB (expected %+.0f)", name, change, expected))
             }
+        }
+
+        // 6. Circling test, MacBook pair in front + two speakers behind (±135°), 30 ms rear delay set.
+        do {
+            var st = UpmixSettings(); st.mode = .surround; st.rearDelayMs = 30
+            var rig = Rig(slots: [SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2),
+                                  SlotLayout(azimuth: -135, stereoPair: false, spread: 0, channels: 1),
+                                  SlotLayout(azimuth: 135, stereoPair: false, spread: 0, channels: 1)], settings: st)
+            let lap = 48000 * 5
+            let cycles = (2 * lap) / 512 + 1
+            let out = rig.runOrbit(cycles: cycles)
+            // Even loudness: total power in 1/24-lap windows over the second lap stays within 1.5 dB.
+            let win = lap / 24
+            var levels: [Double] = []
+            for w in 0..<24 {
+                let a = lap + w * win
+                var e = 0.0
+                for s in out { for ch in s { for i in a..<(a + win) { e += Double(ch[i] * ch[i]) } } }
+                levels.append(10 * log10(e / Double(win)))
+            }
+            let spread = (levels.max() ?? 0) - (levels.min() ?? 0)
+            check(spread < 1.5, String(format: "circling test loudness varies by %.2f dB around the lap (want < 1.5)", spread))
+            // In step: at the left side (between MacBook-left and the left-rear speaker) both play the
+            // same noise, so with no rear delay they correlate strongly at lag 0.
+            let sideStart = lap + lap * 3 / 4 - lap / 48     // around -90°
+            let mac = out[0][0], rear = out[1][0]
+            var xy = 0.0, xx = 0.0, yy = 0.0
+            for i in sideStart..<(sideStart + lap / 24) {
+                xy += Double(mac[i] * rear[i]); xx += Double(mac[i] * mac[i]); yy += Double(rear[i] * rear[i])
+            }
+            let corr = xy / max((xx * yy).squareRoot(), 1e-12)
+            check(corr > 0.9, String(format: "circling test front/rear in step at the side: correlation %.2f (want > 0.9)", corr))
         }
 
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
