@@ -44,7 +44,11 @@ final class SyncEngine {
         stop()
         guard !requested.isEmpty else { throw EngineError(message: "Turn on at least one speaker.") }
         let slots = Array(requested.prefix(RenderState.maxSlots))
-        let clock = slots.first { $0.uid == clockUID } ?? slots.first { $0.isBuiltIn } ?? slots[0]
+        // Never let a Bluetooth speaker be the clock if anything wired/built-in is available:
+        // Bluetooth clocks are derived from radio packet timing and wobble.
+        let requested = slots.first { $0.uid == clockUID }
+        let clock = (requested.map { !$0.isBluetooth } == true ? requested : nil)
+            ?? slots.first { $0.isBuiltIn } ?? slots.first { !$0.isBluetooth } ?? requested ?? slots[0]
         clockName = clock.name
 
         // 1. Common sample rate (aggregates are happiest when every sub-device runs at the same rate).
@@ -92,7 +96,8 @@ final class SyncEngine {
         let ordered = [clock] + slots.filter { $0.uid != clock.uid }
         var subs: [[String: Any]] = ordered.map { d in
             [kAudioSubDeviceUIDKey: d.uid,
-             kAudioSubDeviceDriftCompensationKey: d.uid == clock.uid ? 0 : 1]
+             kAudioSubDeviceDriftCompensationKey: d.uid == clock.uid ? 0 : 1,
+             kAudioSubDeviceDriftCompensationQualityKey: kAudioAggregateDriftCompensationMaxQuality]
         }
         if let surroundUID, !ordered.contains(where: { $0.uid == surroundUID }) {
             subs.append([kAudioSubDeviceUIDKey: surroundUID, kAudioSubDeviceDriftCompensationKey: 1])

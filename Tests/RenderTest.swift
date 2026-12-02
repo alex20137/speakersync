@@ -91,7 +91,6 @@ struct RenderTest {
     }
 
     static func main() {
-        let N = RenderState.fftN
 
         // 1. Reconstruction + latency: one speaker, stereo mode, no bass management.
         do {
@@ -105,7 +104,7 @@ struct RenderTest {
             for (slot, d) in [(0, 0), (1, 1000)] {
                 let y = out[slot][0]
                 let peak = y.indices.max { abs(y[$0]) < abs(y[$1]) }!
-                let expected = 3000 + N + d
+                let expected = 3000 + d          // clean stereo adds no processing latency
                 // Two slots share one position, so each gets 1/sqrt(2).
                 let resid = y.indices.filter { $0 != peak }.map { abs(y[$0]) }.max()!
                 check(peak == expected && abs(y[peak] - 0.7071) < 0.01 && resid < 0.01,
@@ -121,7 +120,8 @@ struct RenderTest {
             SlotLayout(azimuth: 180, stereoPair: false, spread: 0, channels: 2),   // behind you
         ]
         let names = ["JBL(-45)", "Mac L(-15)", "Mac R(+15)", "Spark(+45)", "Rear(180)"]
-        func shares(_ l: [Float], _ r: [Float], settings: UpmixSettings = UpmixSettings()) -> [Double] {
+        var surround = UpmixSettings(); surround.mode = .surround
+        func shares(_ l: [Float], _ r: [Float], settings: UpmixSettings = surround) -> [Double] {
             var rig = Rig(slots: layout, settings: settings)
             let out = rig.run(left: l, right: r, cycles: 90)
             let skip = 20 * 512
@@ -154,15 +154,29 @@ struct RenderTest {
         let amb = shares(a, b); show("uncorrelated   ", amb)
         check(amb[4] > 0.15 && amb[0] > 0.1 && amb[3] > 0.1, "ambience wraps around (sides + rear)")
 
-        var wide = UpmixSettings(); wide.stageWidth = 120
+        var wide = surround; wide.stageWidth = 120
         let pano = shares(a, zero, settings: wide); show("hard left, 120°", pano)
         check(pano[4] > 0.25, "wide stage (panorama) wraps hard-left sounds toward the back")
+
+        // 2b. Clean stereo (default): every speaker plays its side at full level, MacBook plays L/R.
+        do {
+            var rig = Rig(slots: layout, settings: UpmixSettings())
+            let out = rig.run(left: a, right: zero, cycles: 60)
+            let skip = 20 * 512
+            let e = [energy(out[0][0], from: skip), energy(out[1][0], from: skip), energy(out[1][1], from: skip),
+                     energy(out[2][0], from: skip), energy(out[3][0], from: skip)]
+            let input = energy(Array(a[0..<(60 * 512)]), from: skip)
+            let rel = e.map { $0 / input }
+            print("  clean stereo, L only (energy vs input): " + zip(names, rel).map { "\($0) \(String(format: "%.2f", $1))" }.joined(separator: "  "))
+            check(abs(rel[0] - 1) < 0.02 && abs(rel[1] - 1) < 0.02 && rel[2] < 0.01 && rel[3] < 0.01,
+                  "clean stereo: JBL and MacBook-left play L at full level, right side silent")
+        }
 
         // 3. Discrete 7.1 input (e.g. a movie via a virtual surround device).
         do {
             let fmt = SurroundFormat.s71
             func multiShares(_ active: [Int: [Float]], format: SurroundFormat = fmt) -> (shares: [Double], discrete: Bool) {
-                var rig = Rig(slots: layout, settings: UpmixSettings())
+                var rig = Rig(slots: layout, settings: surround)
                 rig.rs.setDiscreteChannels(format.channels.map { ($0.azimuth, $0.kind, $0.gain) })
                 let out = rig.runMulti(active, cycles: 90)
                 let skip = 20 * 512

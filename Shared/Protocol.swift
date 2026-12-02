@@ -36,19 +36,19 @@ enum Placement {
 }
 
 enum UpmixMode: String, Codable, CaseIterable, Identifiable {
+    case stereo     // clean: left-side speakers play L, right-side play R, center pair plays L/R
     case surround   // receiver-style: steer every sound to its direction, ambience around you
-    case stereo     // plain L/R spread across the speakers
     var id: String { rawValue }
     var label: String {
         switch self {
         case .surround: "3D Surround"
-        case .stereo: "Stereo"
+        case .stereo: "Stereo (clean)"
         }
     }
 }
 
 struct UpmixSettings: Codable, Equatable {
-    var mode: UpmixMode = .surround
+    var mode: UpmixMode = .stereo
     /// Where hard-left/right sounds land, in degrees. > 90 wraps the stage around you (like "Panorama").
     var stageWidth: Double = 55
     /// Ambience level for speakers at the sides / behind you (0...1.5).

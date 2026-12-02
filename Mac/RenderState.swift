@@ -27,10 +27,13 @@ final class UpmixLayout {
     let slotVirtual = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxSlots * 2)
     var bassGain: Float = 0
     var bassOn = false
+    /// Clean stereo mode: how much L and R each virtual speaker plays (full level, no FFT).
+    let stereoL = UnsafeMutablePointer<Float>.allocate(capacity: UpmixLayout.maxVirtual)
+    let stereoR = UnsafeMutablePointer<Float>.allocate(capacity: UpmixLayout.maxVirtual)
 
     init() {
         pan.initialize(repeating: 0, count: 360 * UpmixLayout.maxVirtual)
-        for p in [ambL, ambR, azimuth] { p.initialize(repeating: 0, count: UpmixLayout.maxVirtual) }
+        for p in [ambL, ambR, azimuth, stereoL, stereoR] { p.initialize(repeating: 0, count: UpmixLayout.maxVirtual) }
         extraDelay.initialize(repeating: 0, count: UpmixLayout.maxVirtual)
         slotVirtual.initialize(repeating: 0, count: RenderState.maxSlots * 2)
     }
@@ -122,6 +125,16 @@ final class UpmixLayout {
         }
         bassOn = settings.bassToAll && n > 1
         bassGain = n > 0 ? Float(0.7071 / Double(n).squareRoot()) : 0
+        // Clean stereo: anything more than 15° off-center plays its side's channel at full level,
+        // a centered speaker plays both (-3 dB each). Speakers behind you mirror the front.
+        for v in 0..<n {
+            var a = az[v]
+            if abs(a) > 90 { a = (a < 0 ? -1 : 1) * (180 - abs(a)) }
+            let p = max(-1, min(1, a / 15))
+            let th = (p + 1) * .pi / 4
+            stereoL[v] = Float(cos(th))
+            stereoR[v] = Float(sin(th))
+        }
         count = n
     }
 }
@@ -423,14 +436,17 @@ final class RenderState {
         let invN = 1 / Float(n)
         let hop = RenderState.hop
         let discrete = source == .multichannel && discreteActive
+        let direct = !discrete && stereoMode && source != .orbit
         if discrete {
             renderDiscrete(lay, n, m0, mt)
+        } else if direct {
+            renderDirectStereo(lay, n, m0, mt, &ip)
         } else if wasDiscrete {
             // Back to upmixing: drop stale overlap-add state.
             ola.update(repeating: 0, count: mv * N)
         }
-        wasDiscrete = discrete
-        for i in 0..<n where !discrete {
+        wasDiscrete = discrete || direct
+        for i in 0..<n where !discrete && !direct {
             let g = m0 + (mt - m0) * Float(i) * invN
             let sl = scratchL[i], sr = scratchR[i]
             ip = max(ip, abs(sl), abs(sr))
@@ -504,7 +520,7 @@ final class RenderState {
         }
         let W = stageWidth
         let steer = rearSteering
-        let alpha: Float = 0.8, beta: Float = 0.2
+        let alpha: Float = 0.92, beta: Float = 0.08
         let analyze = !stereoMode || orbit
 
         if analyze {
@@ -611,6 +627,30 @@ final class RenderState {
         }
     }
 
+    // MARK: Clean stereo
+
+    /// Each speaker plays plain L, R or both at full level: no frequency-domain processing at all.
+    private func renderDirectStereo(_ lay: UpmixLayout, _ n: Int, _ m0: Float, _ mt: Float, _ ip: inout Float) {
+        let V = lay.count
+        let invN = 1 / Float(n)
+        for i in 0..<n {
+            let g = m0 + (mt - m0) * Float(i) * invN
+            let l = scratchL[i], r = scratchR[i]
+            ip = max(ip, abs(l), abs(r))
+            // Readers look `fftN` frames back (the upmixer's latency). Direct paths don't need it,
+            // so write that far back and the sample is heard with zero added delay.
+            let idx = Int(inCount - Int64(N)) & mask
+            for v in 0..<V {
+                vring[v * RenderState.ringSize + idx] = (lay.stereoL[v] * l + lay.stereoR[v] * r) * g
+            }
+            let w = Int(inCount & Int64(N - 1))
+            inHistL[w] = l * g
+            inHistR[w] = r * g
+            inCount += 1
+        }
+        hopCounter = 0
+    }
+
     // MARK: Discrete surround
 
     /// Real 5.1 / 7.1 / 7.1.4 input: every channel already has a direction, so just pan each one
@@ -637,7 +677,7 @@ final class RenderState {
         let maxF = RenderState.maxFrames
         for i in 0..<n {
             let g = m0 + (mt - m0) * Float(i) * invN
-            let idx = Int(inCount) & mask
+            let idx = Int(inCount - Int64(N)) & mask   // zero added latency (see renderDirectStereo)
             for v in 0..<V {
                 var acc: Float = 0
                 for j in 0..<chCount { acc += mix[j * mv + v] * mcIn[j * maxF + i] }

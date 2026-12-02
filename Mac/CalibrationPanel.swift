@@ -66,8 +66,8 @@ struct CalibrationPanel: View {
                 .padding(4)
             }
 
-            Toggle("Match loudness when calibrating", isOn: $model.matchLevels)
-                .help("Turns louder speakers down so all of them reach you at the same level")
+            Toggle("Match loudness (iPhone calibration only)", isOn: $model.matchLevels)
+                .help("Turns louder speakers down (max 10 dB) so all of them reach you at the same level. Only used when calibrating from your seat with the iPhone.")
 
             if !model.lastMeasurements.isEmpty {
                 results
@@ -79,7 +79,7 @@ struct CalibrationPanel: View {
 
             Picker("Clock", selection: Binding(get: { model.clockUID ?? "" }, set: { model.clockUID = $0.isEmpty ? nil : $0 })) {
                 Text("Automatic (built-in)").tag("")
-                ForEach(model.activeDevices) { d in Text(d.name).tag(d.uid) }
+                ForEach(model.activeDevices.filter { !$0.isBluetooth }) { d in Text(d.name).tag(d.uid) }
             }
             .help("The device whose clock the others follow (with drift correction)")
 
@@ -169,7 +169,7 @@ struct SurroundControls: View {
             .labelsHidden()
             Text(model.upmix.mode == .surround
                  ? "Each sound is placed where it sits in the mix, and room ambience wraps around you — like a receiver's upmixer."
-                 : "Plain left/right, spread across your speakers.")
+                 : "Left-side speakers play L, right-side play R, a centered pair (MacBook) plays L/R. No processing — cleanest sound.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

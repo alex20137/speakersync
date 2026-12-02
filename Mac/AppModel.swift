@@ -394,6 +394,7 @@ final class AppModel: ObservableObject {
         let names = activeUIDs.map { uid in engine.slots.first { $0.uid == uid }?.name ?? uid }
         let plan = CalibrationPlan(id: UUID(), slotIDs: activeUIDs, slotNames: names, useCurrentDelays: verify)
         currentPlan = plan
+        planFromPhone = phone != nil
         if let phone {
             calibPhase = .waitingForPhone
             phone.send(ServerMessage.calibrationPlan(plan))
@@ -438,6 +439,9 @@ final class AppModel: ObservableObject {
     }
 
     /// Delay every speaker so its sound arrives at the mic at the same moment as the slowest one.
+    /// Whether the plan being measured is recorded on the iPhone (at the listening spot).
+    private var planFromPhone = false
+
     func applyCalibration(_ result: CalibrationResult) {
         guard let plan = currentPlan, plan.id == result.planID else { return }
         lastMeasurements = result.measurements
@@ -460,8 +464,10 @@ final class AppModel: ObservableObject {
         for m in result.measurements {
             cfgs[m.id]?.alignMs = (((newDelay[m.id] ?? 0) - minD) * 10).rounded() / 10
             cfgs[m.id]?.trimMs = 0
-            if matchLevels {
-                cfgs[m.id]?.gainDB = max(-24, min(0, ((minLevel - m.levelDB) * 10).rounded() / 10))
+            // Only trust levels measured at the listening spot (iPhone). The Mac's mic sits next to
+            // the MacBook speakers and would wildly overestimate them. Cap the correction too.
+            if matchLevels && planFromPhone {
+                cfgs[m.id]?.gainDB = max(-10, min(0, ((minLevel - m.levelDB) * 10).rounded() / 10))
             }
         }
         configs = cfgs
@@ -567,7 +573,7 @@ final class AppModel: ObservableObject {
         guard !loading else { return }
         let d = UserDefaults.standard
         if let data = try? JSONEncoder().encode(configs) { d.set(data, forKey: "configs.v2") }
-        if let data = try? JSONEncoder().encode(upmix) { d.set(data, forKey: "upmix") }
+        if let data = try? JSONEncoder().encode(upmix) { d.set(data, forKey: "upmix.v2") }
         d.set(masterDB, forKey: "masterDB")
         d.set(surroundFormat.rawValue, forKey: "surroundFormat")
         d.set(clockUID, forKey: "clockUID")
@@ -577,10 +583,12 @@ final class AppModel: ObservableObject {
 
     private func load() {
         let d = UserDefaults.standard
-        if let data = d.data(forKey: "configs.v2"), let c = try? JSONDecoder().decode([String: SpeakerConfig].self, from: data) {
+        if let data = d.data(forKey: "configs.v2"), var c = try? JSONDecoder().decode([String: SpeakerConfig].self, from: data) {
+            // Undo the bad Mac-mic level matching from earlier versions.
+            for k in c.keys where c[k]!.gainDB <= -20 { c[k]!.gainDB = 0 }
             configs = c
         }
-        if let data = d.data(forKey: "upmix"), let u = try? JSONDecoder().decode(UpmixSettings.self, from: data) {
+        if let data = d.data(forKey: "upmix.v2"), let u = try? JSONDecoder().decode(UpmixSettings.self, from: data) {
             upmix = u
         }
         if d.object(forKey: "masterDB") != nil { masterDB = d.double(forKey: "masterDB") }
