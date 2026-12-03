@@ -108,10 +108,22 @@ struct CalibrationPlan: Codable, Equatable {
     var f1: Double = 7000
     var preroll: Double = 0.5
     var useCurrentDelays: Bool = false // "verify" mode: chirps are delayed by each speaker's alignment
+    /// Tone matching: after the timing chirps, each speaker plays one log sweep (40 Hz–16 kHz)
+    /// this long, in the same order. nil = timing only (and what older versions send).
+    var sweepDuration: Double? = nil
+
+    /// Silence after each sweep, for the speaker's delay and the room's decay.
+    static let sweepGap = 0.7
+
+    /// When slot `k`'s sweep starts, in seconds after the first chirp.
+    func sweepStart(_ k: Int) -> Double {
+        Double(slotIDs.count * reps) * spacing + Double(k) * ((sweepDuration ?? 0) + Self.sweepGap)
+    }
 
     /// How long the recorder should run, starting when it reports it is recording.
     var recordDuration: Double {
-        preroll + Double(slotIDs.count * reps) * spacing + 1.2
+        let sweeps = sweepDuration.map { Double(slotIDs.count) * ($0 + Self.sweepGap) } ?? 0
+        return preroll + Double(slotIDs.count * reps) * spacing + sweeps + 1.2
     }
 }
 
@@ -126,6 +138,9 @@ struct SlotMeasurement: Codable, Identifiable, Equatable {
     /// Set when the speaker's delay slid steadily during calibration (its own clock runs off).
     /// `offsetMs` is then its average delay. Optional so older remotes still decode.
     var driftMsPerSec: Double? = nil
+    /// Frequency response at the microphone, dB per `ToneMatch.analysisBands` band (nil = below the
+    /// noise). Relative: only its shape matters. nil when no sweep was played.
+    var responseDB: [Double?]? = nil
 
     var statusSymbol: String { !ok ? "xmark.octagon.fill" : driftMsPerSec != nil ? "exclamationmark.triangle.fill" : "checkmark.circle.fill" }
     var driftNote: String? {

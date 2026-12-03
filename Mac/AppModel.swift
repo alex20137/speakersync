@@ -18,6 +18,8 @@ struct SpeakerConfig: Codable, Equatable {
     var muted = false
     /// Low-shelf bass EQ (below ~150 Hz), dB.
     var bassDB: Double = 0
+    /// Tone-matching EQ from the last calibration: dB per `ToneMatch.eqBands`. nil = none.
+    var toneDB: [Double]?
 }
 
 extension SpeakerConfig {
@@ -34,6 +36,7 @@ extension SpeakerConfig {
         alignMs = try c.decodeIfPresent(Double.self, forKey: .alignMs) ?? alignMs
         muted = try c.decodeIfPresent(Bool.self, forKey: .muted) ?? muted
         bassDB = try c.decodeIfPresent(Double.self, forKey: .bassDB) ?? bassDB
+        toneDB = try c.decodeIfPresent([Double].self, forKey: .toneDB)
     }
 }
 
@@ -103,8 +106,16 @@ final class AppModel: ObservableObject {
     @Published var upmix = UpmixSettings() { didSet { pushParams(); save(); scheduleBroadcast() } }
     @Published var eq = EQSettings() { didSet { pushParams(); save() } }
     @Published var bass = BassSettings() { didSet { pushParams(); save() } }
+    @Published var tone = ToneSettings() { didSet { pushParams(); save() } }
+    /// What the last calibration set besides timing, e.g. "Tone matched 3 speakers · Bass 130 Hz, +2 dB".
+    @Published var lastSetupSummary: String?
+    /// Surround check: the speaker playing test noise right now, and whether it stays on it.
+    @Published private(set) var checkUID: String?
+    @Published var checkHold = false
+    private var checkTimer: Timer?
     private var lastBass: (BassSettings, Int, Double)?
     private var lastEQ: (EQSettings, Double)?
+    private var lastTone: ([[Double]?], Double)?
     @Published var surroundInputs: [InputDeviceInfo] = []
     @Published var surroundFormat: SurroundFormat = .s714 {
         didSet { save(); if source.isSurround { configureSurroundDevice(); pushParams() } }
@@ -257,6 +268,7 @@ final class AppModel: ObservableObject {
         lastLayout = nil
         lastEQ = nil
         lastBass = nil
+        lastTone = nil
         starting = false
         running = true
         activeUIDs = engine.slots.map(\.uid)
@@ -281,6 +293,7 @@ final class AppModel: ObservableObject {
     }
 
     func stop() {
+        stopSurroundCheck()
         restoreDefaultOutput()
         lipSync.deactivate()
         videoDelayMs = 0
@@ -390,6 +403,11 @@ final class AppModel: ObservableObject {
             lastBass = (bass, bi, engine.sampleRate)
         }
         rs.masterTarget = Float(pow(10, masterDB / 20))
+        let toneGains = activeUIDs.prefix(RenderState.maxSlots).map { tone.on ? configs[$0]?.toneDB : nil }
+        if lastTone == nil || lastTone!.0 != toneGains || lastTone!.1 != engine.sampleRate {
+            for (i, g) in toneGains.enumerated() { rs.setTone(slot: i, gainsDB: g, sampleRate: engine.sampleRate) }
+            lastTone = (toneGains, engine.sampleRate)
+        }
         if lastEQ == nil || lastEQ!.0 != eq || lastEQ!.1 != engine.sampleRate {
             rs.setMasterEQ(eq, sampleRate: engine.sampleRate)
             lastEQ = (eq, engine.sampleRate)
@@ -543,11 +561,71 @@ final class AppModel: ObservableObject {
         configs = cfgs
     }
 
-    func identify(_ uid: String) {
+    func identify(_ uid: String, seconds: Double = 1.5) {
         guard running, let i = activeUIDs.firstIndex(of: uid) else { return }
         let rs = engine.rs
-        rs.identifyEnd = rs.frameCounter + Int64(1.5 * engine.sampleRate)
+        rs.identifyEnd = rs.frameCounter + Int64(seconds * engine.sampleRate)
         rs.identifySlot = Int32(i)
+    }
+
+    // MARK: Surround check
+
+    /// Receiver-style test: noise plays on each speaker in turn (through its level and EQ), so you
+    /// can hear that they're equally loud and come from where the map says, and trim by ear.
+    func startSurroundCheck() {
+        guard running, let first = activeUIDs.first else { return }
+        checkHold = false
+        playCheck(first)
+        checkTimer?.invalidate()
+        checkTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard let self, let cur = self.checkUID else { return }
+            self.playCheck(self.checkHold ? cur : self.neighbour(of: cur, step: 1))
+        }
+    }
+
+    func stopSurroundCheck() {
+        checkTimer?.invalidate()
+        checkTimer = nil
+        checkUID = nil
+        engine.rs.identifySlot = -1
+    }
+
+    /// Jump to the previous/next speaker (and restart the 2 s rhythm from there).
+    func stepSurroundCheck(_ step: Int) {
+        guard let cur = checkUID else { return }
+        playCheck(neighbour(of: cur, step: step))
+        checkTimer?.fireDate = Date().addingTimeInterval(2.0)
+    }
+
+    func selectCheck(_ uid: String) {
+        guard checkUID != nil else { return }
+        playCheck(uid)
+        checkTimer?.fireDate = Date().addingTimeInterval(2.0)
+    }
+
+    private func playCheck(_ uid: String) {
+        guard running else { stopSurroundCheck(); return }
+        checkUID = uid
+        identify(uid, seconds: 1.6)
+    }
+
+    private func neighbour(of uid: String, step: Int) -> String {
+        let ids = activeUIDs
+        guard let i = ids.firstIndex(of: uid), !ids.isEmpty else { return ids.first ?? uid }
+        return ids[((i + step) % ids.count + ids.count) % ids.count]
+    }
+
+    func nudgeGain(_ uid: String, by db: Double) {
+        guard var c = configs[uid] else { return }
+        c.gainDB = max(-30, min(6, ((c.gainDB + db) * 10).rounded() / 10))
+        configs[uid] = c
+    }
+
+    func resetTone() {
+        var cfgs = configs
+        for k in cfgs.keys { cfgs[k]?.toneDB = nil }
+        configs = cfgs
+        lastSetupSummary = nil
     }
 
     // MARK: File source
@@ -604,7 +682,10 @@ final class AppModel: ObservableObject {
             return
         }
         let names = activeUIDs.map { uid in engine.slots.first { $0.uid == uid }?.name ?? uid }
-        let plan = CalibrationPlan(id: UUID(), slotIDs: activeUIDs, slotNames: names, useCurrentDelays: verify)
+        var plan = CalibrationPlan(id: UUID(), slotIDs: activeUIDs, slotNames: names, useCurrentDelays: verify)
+        // Full setup: a sweep per speaker for tone matching and the bass crossover/level.
+        if !verify && (tone.on || tone.autoBass) { plan.sweepDuration = 1.5 }
+        stopSurroundCheck()
         currentPlan = plan
         planFromPhone = phone != nil
         if let phone {
@@ -725,13 +806,44 @@ final class AppModel: ObservableObject {
                 cfgs[m.id]?.gainDB = max(-10, min(0, ((minLevel - m.levelDB) * 10).rounded() / 10))
             }
         }
+        let summary = applyToneAndBass(result, into: &cfgs)
         configs = cfgs
         calibratedSet = Set(good.map(\.id))
+        if plan.sweepDuration != nil { lastSetupSummary = summary }
         save()
         calibPhase = bad.isEmpty ? .done
             : .failed("Synced \(good.count) speakers. Couldn't reliably hear \(bad.map(\.name).joined(separator: ", ")) — turn it up and calibrate again.")
         server.broadcast(.calibrationApplied(result.measurements))
         scheduleBroadcast()
+    }
+
+    /// Tone matching and automatic bass setup from the sweeps. Returns a one-line summary.
+    private func applyToneAndBass(_ result: CalibrationResult, into cfgs: inout [String: SpeakerConfig]) -> String? {
+        let ms = result.measurements
+        let responses = ms.map { $0.ok ? $0.responseDB : nil }
+        guard responses.contains(where: { $0 != nil }) else { return nil }
+        var parts: [String] = []
+        let bi = bassSpeakerUID.flatMap { uid in ms.firstIndex { $0.id == uid } }
+        if tone.autoBass, bass.on, let bi, let setup = ToneMatch.bassSetup(responses, bassIndex: bi) {
+            var b = bass
+            b.crossoverHz = setup.crossoverHz
+            b.levelDB = setup.levelDB
+            bass = b
+            parts.append(String(format: "Bass: %@ below %.0f Hz, %+.1f dB", ms[bi].name, setup.crossoverHz, setup.levelDB))
+        }
+        if tone.on {
+            let corr = ToneMatch.corrections(responses, bassIndex: bass.on ? bi : nil,
+                                             crossoverHz: bass.on && bi != nil ? bass.crossoverHz : nil)
+            var n = 0
+            for (k, m) in ms.enumerated() {
+                guard let c = corr[k] else { continue }
+                cfgs[m.id]?.toneDB = c
+                n += 1
+                Self.log.notice("tone \(m.name, privacy: .public): \(c.map { String(format: "%+.1f", $0) }.joined(separator: " "), privacy: .public)")
+            }
+            if n > 0 { parts.insert("Tone matched \(n) speaker\(n == 1 ? "" : "s")", at: 0) }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     // MARK: iPhone remote
@@ -863,6 +975,7 @@ final class AppModel: ObservableObject {
         d.set(lipSyncOn, forKey: "lipSyncOn")
         if let data = try? JSONEncoder().encode(eq) { d.set(data, forKey: "eq.v1") }
         if let data = try? JSONEncoder().encode(bass) { d.set(data, forKey: "bass.v1") }
+        if let data = try? JSONEncoder().encode(tone) { d.set(data, forKey: "tone.v1") }
         d.set(videoAdjustMs, forKey: "videoAdjustMs")
     }
 
@@ -885,6 +998,7 @@ final class AppModel: ObservableObject {
         calibratedSet = Set(d.stringArray(forKey: "calibratedSet") ?? [])
         if let data = d.data(forKey: "eq.v1"), let e = try? JSONDecoder().decode(EQSettings.self, from: data) { eq = e }
         if let data = d.data(forKey: "bass.v1"), let b = try? JSONDecoder().decode(BassSettings.self, from: data) { bass = b }
+        if let data = d.data(forKey: "tone.v1"), let t = try? JSONDecoder().decode(ToneSettings.self, from: data) { tone = t }
         if d.object(forKey: "lipSyncOn") != nil { lipSyncOn = d.bool(forKey: "lipSyncOn") }
         videoAdjustMs = d.double(forKey: "videoAdjustMs")
     }

@@ -22,7 +22,11 @@ an AV receiver would.
 - **3D surround upmixing** of stereo, receiver-style (direct/ambience split per frequency band),
   for any number of speakers at any angle.
 - **Real 5.1 / 7.1 / 7.1.4 (Atmos) input** through the BlackHole virtual driver.
-- **Bass management:** a Linkwitz-Riley crossover sends deep bass to the one speaker that can play it.
+- **Tone matching:** a sweep per speaker measures how each one sounds, and a per-speaker EQ makes
+  mismatched speakers sound alike (like Audyssey or Dirac on a receiver).
+- **Bass management:** a Linkwitz-Riley crossover sends deep bass to the one speaker that can play it,
+  with the crossover and level set from the measurement.
+- **Surround check:** receiver-style test noise around you, with per-speaker level trims.
 - **Video lip-sync:** players see the true total delay, so the picture waits for the sound.
 - **10-band equalizer**, per-speaker level, bass and nudge, level matching.
 - **iPhone remote:** calibrate from your seat, point at each speaker to place it, adjust anything.
@@ -43,7 +47,7 @@ an AV receiver would.
 - Total latency is that of your slowest speaker, typically **150–300 ms** with Bluetooth. Great for
   music and video (lip-sync handles the picture), not for games.
 - Stereo sources are upmixed, so the 3D effect is simulated: there's no height or object data.
-- Calibration plays chirps out loud for about 16 seconds. Test sounds only play when you press them.
+- Calibration plays chirps and sweeps for about 20–25 seconds, at 40% of SpeakerSync's volume. Test sounds only play when you press them.
 
 ### Privacy
 
@@ -135,6 +139,39 @@ straining, so they sound cleaner and less boomy.
 Tests: 40 Hz drops ~38 dB in the other speakers, 2 kHz is unchanged, and the bass arrives within the
 crossover's ~3 ms group delay of the front speakers in both clean-stereo and 3D modes.
 
+## Tone matching and one-tap setup
+
+One calibration run sets everything: after the timing chirps, each speaker plays a 1.5 s log sweep
+(40 Hz–16 kHz). The response is measured in 1/3-octave bands (bands that don't clear the room noise
+by 10 dB are ignored). Then:
+
+- **Tone:** each speaker's response, normalised to its own midrange, is pulled towards the average of
+  all the speakers with 9 octave peaking filters (fitted so their overlap doesn't overshoot). Cuts go
+  to −9 dB and boosts to +4 dB. A speaker is never boosted near its limits (a small speaker's 80 Hz),
+  and below the bass crossover only the bass speaker is touched, with cuts only (room boom).
+- **Bass speaker:** the crossover goes just above where the smallest other speaker runs out of bass
+  (its −6 dB point × 1.15, 60–200 Hz). The bass level makes the bass speaker's low end as loud as its
+  midrange.
+- **Loudness** (iPhone only) and **timing**, as before.
+
+Each part has its own checkbox under *Calibrating also sets*. The tone curves show per speaker, with
+a Reset button. This works best from your seat with the iPhone. With the Mac's mic it still matches
+what that mic hears.
+
+Some Bluetooth speakers run their own clock slightly off and let their buffer slide (a Spark Mini
+here slid 2.2 ms per second, then jumped back). Calibration spots the straight-line drift, sets
+that speaker to its average delay and shows a yellow warning instead of failing.
+
+Chirps and sweeps play at 40% of SpeakerSync's volume (−34 to −6 dBFS), so they stay reasonable for
+neighbours and don't overload a nearby mic.
+
+## Surround check
+
+Like a receiver's test tones: noise plays on each speaker in turn, every 2 seconds, through that
+speaker's level, bass and tone EQ, at your volume. Every speaker should sound equally loud and come from
+where the map shows. Use − / + to trim, *Stay on this speaker* to hold one, or tap a speaker to jump to
+it. It's on the Mac and in the iPhone app (step 3, from your seat).
+
 ## Equalizer
 
 A 10-band graphic EQ (the Music app's bands: 32 Hz – 16 kHz) applied to everything SpeakerSync
@@ -200,16 +237,17 @@ Allow Local Network and Microphone when it asks.
    phone flat like a compass, point it at the front, then at each speaker while it hisses. The phone's
    motion sensors give each direction and the Mac's map is set for you. (One microphone can't tell
    directions apart, so this uses the phone's heading instead.)
-4. Then **Calibrate** (≈16 s, keep quiet).
+4. Then **Calibrate** (about 23 s with three speakers, keep quiet). It sets timing, loudness, tone and the bass speaker.
    No iPhone? Use **Calibrate** under "Or use this Mac's microphone".
-5. Fine-tune by ear with **Nudge** (ms), or run **Verify & fine-tune**.
+5. Run **Surround check** and even out any speaker that sounds louder or quieter.
+6. Fine-tune timing by ear with **Nudge** (ms), or run **Verify & fine-tune**.
    The ((·)) button plays noise on one speaker so you can tell them apart.
 
 ## Tests
 
 ```bash
-./Tests/run-analyzer-test.sh   # calibration math: recovers offsets within 0.1 ms, even with strong reflections
-./Tests/run-render-test.sh     # renderer: delays, 3D steering, 7.1 routing, EQ, bass management
+./Tests/run-analyzer-test.sh   # calibration: offsets within 0.1 ms, drifting speakers, tone response within 0.3 dB
+./Tests/run-render-test.sh     # renderer: delays, 3D steering, 7.1 routing, EQ, bass, tone EQ, test noise, sweeps
 ```
 
 ## Layout

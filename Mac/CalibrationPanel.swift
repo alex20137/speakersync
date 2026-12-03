@@ -2,6 +2,7 @@ import SwiftUI
 
 struct CalibrationPanel: View {
     @EnvironmentObject var model: AppModel
+    @State private var showCheck = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -43,7 +44,7 @@ struct CalibrationPanel: View {
             GroupBox {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Or use this Mac's microphone").font(.headline)
-                    Text("Put the Mac roughly where you sit. Plays a few chirps on each speaker, one at a time.")
+                    Text("Put the Mac roughly where you sit. Plays a few chirps and one sweep on each speaker, one at a time, at your volume.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -66,11 +67,37 @@ struct CalibrationPanel: View {
                 .padding(4)
             }
 
-            Toggle("Match loudness (iPhone calibration only)", isOn: $model.matchLevels)
-                .help("Turns louder speakers down (max 10 dB) so all of them reach you at the same level. Only used when calibrating from your seat with the iPhone.")
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Calibrating also sets").font(.subheadline.weight(.semibold))
+                Toggle("Loudness, so all speakers are equally loud (iPhone only)", isOn: $model.matchLevels)
+                    .help("Turns louder speakers down (max 10 dB) so all of them reach you at the same level. Only used when calibrating from your seat with the iPhone: the Mac's mic sits next to its own speakers.")
+                Toggle("Tone, so the speakers sound alike", isOn: $model.tone.on)
+                    .help("Measures each speaker's bass, mids and treble with a sweep and EQs them towards the group's average sound. Cuts up to 9 dB, boosts up to 4 dB, never boosts what a speaker can't play. Best from your seat with the iPhone.")
+                Toggle("Bass speaker crossover and level", isOn: $model.tone.autoBass)
+                    .help("Sets the crossover just above where the smallest speaker runs out of bass, and the bass level so the bass speaker's low end matches the rest.")
+                    .disabled(!model.bass.on)
+            }
 
             if !model.lastMeasurements.isEmpty {
                 results
+            }
+
+            ToneSummary()
+
+            HStack {
+                Button {
+                    showCheck = true
+                } label: {
+                    Label("Surround check", systemImage: "dot.radiowaves.left.and.right")
+                }
+                .disabled(!model.running || model.activeDevices.count < 2 || busy)
+                Text("Test noise goes around you, one speaker at a time. Trim levels by ear.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .sheet(isPresented: $showCheck) {
+                SurroundCheckView().environmentObject(model)
             }
 
             Divider()
@@ -131,8 +158,13 @@ struct CalibrationPanel: View {
         case .analyzing:
             HStack { ProgressView().controlSize(.small); Text("Analyzing…") }
         case .done:
-            Label("Calibrated — speakers aligned", systemImage: "checkmark.circle.fill")
-                .foregroundStyle(.green)
+            VStack(alignment: .leading, spacing: 4) {
+                Label("Calibrated — speakers aligned", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                if let s = model.lastSetupSummary {
+                    Text(s).font(.caption).foregroundStyle(.secondary)
+                }
+            }
         case .failed(let msg):
             VStack(alignment: .leading, spacing: 6) {
                 Label(msg, systemImage: "exclamationmark.triangle.fill")
@@ -449,5 +481,116 @@ struct BassControls: View {
             Text(text).monospacedDigit().frame(width: 64, alignment: .trailing)
         }
         .help(help)
+    }
+}
+
+/// Each speaker's tone-matching EQ as a small bar chart (cut down, boost up).
+struct ToneSummary: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        let rows = model.activeDevices.compactMap { d in model.configs[d.uid]?.toneDB.map { (d.name, $0) } }
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Tone matching").font(.headline)
+                    Spacer()
+                    Button("Reset") { model.resetTone() }
+                        .controlSize(.small)
+                        .help("Remove the tone-matching EQ from every speaker")
+                }
+                ForEach(rows, id: \.0) { name, gains in
+                    HStack(spacing: 10) {
+                        Text(name).font(.caption).lineLimit(1).frame(width: 120, alignment: .leading)
+                        ToneBars(gains: gains)
+                            .frame(height: 30)
+                            .opacity(model.tone.on ? 1 : 0.35)
+                    }
+                }
+                HStack(spacing: 0) {
+                    Spacer().frame(width: 130)
+                    ForEach(["63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"], id: \.self) { l in
+                        Text(l).font(.system(size: 8)).foregroundStyle(.tertiary).frame(maxWidth: .infinity)
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct ToneBars: View {
+    let gains: [Double]
+    var body: some View {
+        GeometryReader { g in
+            let w = g.size.width / CGFloat(max(gains.count, 1))
+            let mid = g.size.height / 2
+            let scale = mid / 9
+            ZStack(alignment: .topLeading) {
+                Path { p in p.move(to: CGPoint(x: 0, y: mid)); p.addLine(to: CGPoint(x: g.size.width, y: mid)) }
+                    .stroke(.quaternary)
+                ForEach(gains.indices, id: \.self) { i in
+                    let h = CGFloat(gains[i]) * scale
+                    Rectangle()
+                        .fill(gains[i] >= 0 ? Color.accentColor : Color.orange)
+                        .frame(width: max(2, w * 0.6), height: max(1, abs(h)))
+                        .position(x: w * (CGFloat(i) + 0.5), y: mid - h / 2)
+                        .help(String(format: "%+.1f dB", gains[i]))
+                }
+            }
+        }
+    }
+}
+
+/// Receiver-style surround check: noise visits each speaker in turn at its real level.
+struct SurroundCheckView: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Surround check").font(.title2.weight(.semibold))
+            Text("Sit in your listening spot. Noise plays on each speaker in turn. They should all sound **equally loud** and come from **where the map shows**. Use − and + to even them out.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(spacing: 6) {
+                ForEach(model.activeDevices) { d in
+                    let playing = model.checkUID == d.uid
+                    let c = model.configs[d.uid] ?? SpeakerConfig()
+                    HStack(spacing: 10) {
+                        Image(systemName: playing ? "speaker.wave.3.fill" : "speaker.fill")
+                            .foregroundStyle(playing ? AnyShapeStyle(.tint) : AnyShapeStyle(.tertiary))
+                            .frame(width: 22)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(d.name).fontWeight(playing ? .semibold : .regular)
+                            Text(Placement.name(for: c.azimuth)).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button { model.nudgeGain(d.uid, by: -0.5) } label: { Image(systemName: "minus") }
+                        Text(String(format: "%+.1f dB", c.gainDB))
+                            .monospacedDigit()
+                            .frame(width: 64)
+                        Button { model.nudgeGain(d.uid, by: 0.5) } label: { Image(systemName: "plus") }
+                    }
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(playing ? Color.accentColor.opacity(0.12) : .clear))
+                    .contentShape(Rectangle())
+                    .onTapGesture { model.selectCheck(d.uid) }
+                }
+            }
+
+            HStack {
+                Button { model.stepSurroundCheck(-1) } label: { Label("Previous", systemImage: "chevron.left") }
+                Toggle("Stay on this speaker", isOn: $model.checkHold).toggleStyle(.checkbox)
+                Button { model.stepSurroundCheck(1) } label: { Label("Next", systemImage: "chevron.right") }
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+        .onAppear { model.startSurroundCheck() }
+        .onDisappear { model.stopSurroundCheck() }
     }
 }

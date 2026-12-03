@@ -367,6 +367,70 @@ struct RenderTest {
             }
         }
 
+        // 9. Tone matching EQ: a +6 dB 1 kHz correction on one speaker changes only that speaker, there.
+        do {
+            let lay = [SlotLayout(azimuth: -45, stereoPair: false, spread: 0, channels: 1),
+                       SlotLayout(azimuth: 45, stereoPair: false, spread: 0, channels: 1)]
+            func level(_ f: Double, tone: [Double]?) -> [Double] {
+                var st = UpmixSettings(); st.mode = .stereo; st.bassToAll = false
+                var rig = Rig(slots: lay, settings: st)
+                rig.rs.setTone(slot: 0, gainsDB: tone, sampleRate: 48000)
+                let sig = (0..<48000).map { Float(0.1 * sin(2 * Double.pi * f * Double($0) / 48000)) }
+                let out = rig.run(left: sig, right: sig, cycles: 50)
+                let skip = 25 * 512
+                return out.map { 10 * log10(energy($0[0], from: skip) / Double($0[0].count - skip) + 1e-20) }
+            }
+            let gains = ToneMatch.fitFilters([0, 0, 0, 0, 6, 0, 0, 0, 0])
+            for (f, want) in [(1000.0, 6.0), (125.0, 0.0), (8000.0, 0.0)] {
+                let off = level(f, tone: nil), on = level(f, tone: gains)
+                check(abs((on[0] - off[0]) - want) < 0.6 && abs(on[1] - off[1]) < 0.1,
+                      String(format: "tone EQ at %.0f Hz: %+.2f dB on the EQ'd speaker (want %+.0f), %+.2f dB on the other", f, on[0] - off[0], want, on[1] - off[1]))
+            }
+        }
+
+        // 10. Test noise (identify / surround check) follows the volume slider and the speaker's level.
+        do {
+            let lay = [SlotLayout(azimuth: -45, stereoPair: false, spread: 0, channels: 1),
+                       SlotLayout(azimuth: 45, stereoPair: false, spread: 0, channels: 1)]
+            func noiseLevels(master: Float, gain: Float) -> [Double] {
+                var rig = Rig(slots: lay, settings: UpmixSettings())
+                rig.rs.masterTarget = master
+                rig.rs.targetGain[1] = gain
+                rig.rs.identifySlot = 1
+                rig.rs.identifyEnd = Int64(60 * 512)
+                let out = rig.run(left: [Float](repeating: 0, count: 4800), right: [Float](repeating: 0, count: 4800), cycles: 50)
+                return out.map { 10 * log10(energy($0[0], from: 10 * 512) / Double($0[0].count - 10 * 512) + 1e-20) }
+            }
+            let ref = noiseLevels(master: 1, gain: 1), quiet = noiseLevels(master: 0.25, gain: 1), trimmed = noiseLevels(master: 1, gain: 0.5)
+            check(ref[0] < -100, String(format: "test noise: only the chosen speaker plays (other %.0f dB)", ref[0]))
+            check(abs(quiet[1] - ref[1] + 12.04) < 0.5, String(format: "test noise follows the volume: %+.1f dB at -12 dB", quiet[1] - ref[1]))
+            check(abs(trimmed[1] - ref[1] + 6.02) < 0.5, String(format: "test noise follows the speaker's level: %+.1f dB at -6 dB", trimmed[1] - ref[1]))
+        }
+
+        // 11. Calibration sweeps: after the chirps, one sweep per speaker, in order, at the chirps' level.
+        do {
+            let lay = [SlotLayout(azimuth: -45, stereoPair: false, spread: 0, channels: 1),
+                       SlotLayout(azimuth: 45, stereoPair: false, spread: 0, channels: 1)]
+            var rig = Rig(slots: lay, settings: UpmixSettings())
+            rig.rs.masterTarget = 0.5
+            var plan = CalibrationPlan(id: UUID(), slotIDs: ["a", "b"], slotNames: ["a", "b"])
+            plan.reps = 2
+            plan.sweepDuration = 1.5
+            rig.rs.startCalibration(slotOrder: [0, 1], plan: plan, leadFrames: 0)
+            let frames = Int(plan.recordDuration * 48000)
+            let out = rig.run(left: [Float](repeating: 0, count: 4800), right: [Float](repeating: 0, count: 4800), cycles: frames / 512 + 1)
+            func active(_ s: Int, _ t0: Double, _ t1: Double) -> Bool {
+                let a = Int(t0 * 48000), b = min(out[s][0].count, Int(t1 * 48000))
+                return out[s][0][a..<b].contains { abs($0) > 0.01 }
+            }
+            let s0 = plan.sweepStart(0), s1 = plan.sweepStart(1)
+            check(active(0, s0 + 0.1, s0 + 1.4) && !active(1, s0 + 0.1, s0 + 1.4) &&
+                  active(1, s1 + 0.1, s1 + 1.4) && !active(0, s1 + 0.1, s1 + 1.4),
+                  "calibration sweeps play on each speaker in turn after the chirps")
+            let pk = out[0][0][Int(s0 * 48000)..<Int((s0 + 1.5) * 48000)].map { abs($0) }.max() ?? 0
+            check(abs(pk - rig.rs.calibGain) < 0.02, String(format: "sweep level follows the volume (peak %.2f, chirp gain %.2f)", pk, rig.rs.calibGain))
+        }
+
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
         exit(failures == 0 ? 0 : 1)
     }

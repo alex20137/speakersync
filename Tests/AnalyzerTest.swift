@@ -67,7 +67,141 @@ struct AnalyzerTest {
                 }
             }
         }
+        failures += toneTest()
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
         exit(failures == 0 ? 0 : 1)
+    }
+
+    // MARK: Tone matching
+
+    /// RBJ high-pass (Butterworth) biquad: [b0, b1, b2, a1, a2].
+    static func highPass(_ f: Double, _ sr: Double) -> [Double] {
+        let w0 = 2 * Double.pi * f / sr, cs = cos(w0), alpha = sin(w0) / (2 * 0.7071)
+        let a0 = 1 + alpha
+        return [(1 + cs) / 2 / a0, -(1 + cs) / a0, (1 + cs) / 2 / a0, -2 * cs / a0, (1 - alpha) / a0]
+    }
+
+    static func filter(_ x: [Float], _ cs: [[Double]]) -> [Float] {
+        var y = x.map(Double.init)
+        for c in cs {
+            var z1 = 0.0, z2 = 0.0
+            for i in y.indices {
+                let v = y[i], o = c[0] * v + z1
+                z1 = c[1] * v - c[3] * o + z2
+                z2 = c[2] * v - c[4] * o
+                y[i] = o
+            }
+        }
+        return y.map(Float.init)
+    }
+
+    static func magDB(_ cs: [[Double]], _ f: Double, _ sr: Double) -> Double {
+        let w = 2 * Double.pi * f / sr
+        return cs.reduce(0) { t, c in
+            let nr = c[0] + c[1] * cos(w) + c[2] * cos(2 * w), ni = -(c[1] * sin(w) + c[2] * sin(2 * w))
+            let dr = 1 + c[3] * cos(w) + c[4] * cos(2 * w), di = -(c[3] * sin(w) + c[4] * sin(2 * w))
+            return t + 10 * log10((nr * nr + ni * ni) / (dr * dr + di * di))
+        }
+    }
+
+    /// Three speakers with different sounds play chirps then sweeps; the analyzer must recover each
+    /// one's response shape, the corrections must make them alike, and the bass setup must be sane.
+    static func toneTest() -> Int {
+        var failures = 0
+        func check(_ ok: Bool, _ msg: String) { print((ok ? "OK    " : "FAIL  ") + msg); if !ok { failures += 1 } }
+        let sr = 48000.0
+        // MacBook: little bass (HP 120 Hz). JBL: HP 110 Hz + boomy 200 Hz bump + dull top.
+        // Spark: full bass (HP 45 Hz) + a 3 kHz dip.
+        let speakers: [(name: String, lat: Double, gain: Float, eq: [[Double]])] = [
+            ("MacBook", 28, 0.5, [highPass(120, sr)]),
+            ("JBL", 144, 0.08, [highPass(110, sr), ToneMatch.peaking(freq: 200, gainDB: 6, sampleRate: sr),
+                                ToneMatch.peaking(freq: 8000, gainDB: -6, sampleRate: sr)]),
+            ("Spark", 190, 0.15, [highPass(45, sr), ToneMatch.peaking(freq: 3000, gainDB: -6, sampleRate: sr)]),
+        ]
+        var plan = CalibrationPlan(id: UUID(), slotIDs: speakers.map(\.name), slotNames: speakers.map(\.name))
+        plan.sweepDuration = 1.5
+        let total = Int(plan.recordDuration * sr)
+        var rec = [Float](repeating: 0, count: total)
+        var seed: UInt32 = 999
+        for i in 0..<total {
+            seed = seed &* 1664525 &+ 1013904223
+            rec[i] = (Float(seed >> 8) / Float(1 << 24) - 0.5) * 0.002
+        }
+        let chirp = Chirp.make(sampleRate: sr, duration: plan.chirpDuration, f0: plan.f0, f1: plan.f1)
+        let sweep = Chirp.makeLog(sampleRate: sr, duration: plan.sweepDuration!, f0: ToneMatch.sweepF0, f1: ToneMatch.sweepF1)
+        let net = 0.031
+        for (k, sp) in speakers.enumerated() {
+            var events: [(Double, [Float])] = []
+            for r in 0..<plan.reps { events.append((Double(r * speakers.count + k) * plan.spacing, chirp)) }
+            events.append((plan.sweepStart(k), sweep))
+            for (t0, sig) in events {
+                let y = filter(sig + [Float](repeating: 0, count: Int(0.05 * sr)), sp.eq)
+                let start = Int((plan.preroll + net + t0 + sp.lat / 1000) * sr)
+                for (i, v) in y.enumerated() where start + i < total { rec[start + i] += v * sp.gain }
+            }
+        }
+        guard let res = try? CalibrationAnalyzer.analyze(recording: rec, sampleRate: sr, plan: plan) else {
+            check(false, "tone: analysis failed"); return failures
+        }
+        let bands = ToneMatch.analysisBands
+        var measured: [[Double?]] = []
+        for (k, m) in res.measurements.enumerated() {
+            guard let r = m.responseDB, let n = ToneMatch.normalized(r) else {
+                check(false, "tone: \(m.name) has no response"); measured.append([]); continue
+            }
+            measured.append(n)
+            // Expected shape, normalised the same way.
+            let exp = ToneMatch.normalized(bands.map { Optional(magDB(speakers[k].eq, $0, sr)) })!
+            var worst = 0.0, have = 0, want = 0
+            for b in bands.indices where bands[b] >= 63 && bands[b] <= 12500 {
+                want += 1
+                guard let v = n[b], let e = exp[b] else { continue }
+                have += 1
+                worst = max(worst, abs(v - e))
+            }
+            check(m.ok && worst < 1.5 && have * 10 >= want * 9,
+                  String(format: "tone: %@ response measured within %.2f dB (%d/%d bands, 63 Hz–12.5 kHz)", m.name, worst, have, want))
+        }
+        // Corrections: after EQ, the speakers should be much more alike where they all play.
+        let corr = ToneMatch.corrections(res.measurements.map(\.responseDB), bassIndex: nil, crossoverHz: nil)
+        func spread(_ withEQ: Bool) -> Double {
+            var tot = 0.0, cnt = 0
+            for b in bands.indices where bands[b] >= 250 && bands[b] <= 8000 {
+                let v = measured.indices.compactMap { k -> Double? in
+                    guard let x = measured[k][b] else { return nil }
+                    return x + (withEQ ? ToneMatch.responseDB(gains: corr[k] ?? [], at: bands[b], sampleRate: sr) : 0)
+                }
+                guard v.count == measured.count else { continue }
+                let m = v.reduce(0, +) / Double(v.count)
+                tot += v.reduce(0) { $0 + ($1 - m) * ($1 - m) } / Double(v.count)
+                cnt += 1
+            }
+            return (tot / Double(max(cnt, 1))).squareRoot()
+        }
+        let before = spread(false), after = spread(true)
+        check(after < before * 0.5, String(format: "tone: speakers' difference 250 Hz–8 kHz %.2f dB → %.2f dB after matching", before, after))
+        let allGains = corr.compactMap { $0 }.flatMap { $0 }
+        check(!allGains.isEmpty && allGains.allSatisfy { $0 >= ToneMatch.maxCut - 3 && $0 <= ToneMatch.maxBoost + 2 },
+              "tone: corrections stay within limits")
+        // The MacBook and JBL can't play 63 Hz: no boost there.
+        for k in 0..<2 {
+            check((corr[k]?[0] ?? 0) <= 0.5, String(format: "tone: no deep-bass boost on the %@ (%+.1f dB at 63 Hz)", speakers[k].name, corr[k]?[0] ?? 0))
+        }
+        // The JBL's 200 Hz boom gets cut.
+        let jblBoom = min(corr[1]?[1] ?? 0, corr[1]?[2] ?? 0)
+        check(jblBoom <= -2, String(format: "tone: the JBL's boom is cut (%+.1f dB at 125/250 Hz)", jblBoom))
+        // With the Spark playing the bass below 110 Hz, the others get no correction down there.
+        let withBass = ToneMatch.corrections(res.measurements.map(\.responseDB), bassIndex: 2, crossoverHz: 110)
+        for k in 0..<2 {
+            check(abs(withBass[k]?[0] ?? 1) < 0.6, String(format: "tone: %@ untouched below the crossover (%+.1f dB at 63 Hz)", speakers[k].name, withBass[k]?[0] ?? 0))
+        }
+        // Bass setup with the Spark as the bass speaker.
+        if let b = ToneMatch.bassSetup(res.measurements.map(\.responseDB), bassIndex: 2) {
+            check(b.crossoverHz >= 90 && b.crossoverHz <= 170 && abs(b.levelDB) <= 2,
+                  String(format: "tone: bass setup %.0f Hz crossover, %+.1f dB level", b.crossoverHz, b.levelDB))
+        } else {
+            check(false, "tone: no bass setup")
+        }
+        return failures
     }
 }

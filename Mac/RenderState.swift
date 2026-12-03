@@ -286,6 +286,23 @@ final class RenderState {
     private let calibOrder = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxSlots)
     private var chirp = UnsafeMutablePointer<Float>.allocate(capacity: 1)
     private var chirpLen = 0
+    // Tone-matching sweeps: one per speaker after the chirps.
+    private var sweep = UnsafeMutablePointer<Float>.allocate(capacity: 1)
+    private var sweepLen = 0
+    private var sweepBase = 0      // frames from calibStart to the first sweep
+    private var sweepStride = 0    // frames between sweeps
+
+    // Per-speaker tone EQ (tone matching): `toneBands` octave peaking filters per speaker.
+    // Same handoff as the master EQ: the UI writes pending + dirty, the audio thread adopts it.
+    static let toneBands = 9
+    private let toneCoef = UnsafeMutablePointer<Double>.allocate(capacity: RenderState.maxSlots * 9 * 5)
+    private let tonePending = UnsafeMutablePointer<Double>.allocate(capacity: RenderState.maxSlots * 9 * 5)
+    private let toneOn = UnsafeMutablePointer<Bool>.allocate(capacity: RenderState.maxSlots)
+    private let tonePendingOn = UnsafeMutablePointer<Bool>.allocate(capacity: RenderState.maxSlots)
+    private let toneDirty = UnsafeMutablePointer<Bool>.allocate(capacity: RenderState.maxSlots)
+    private let toneState = UnsafeMutablePointer<Double>.allocate(capacity: RenderState.maxSlots * 8 * 9 * 2)
+    private let slotTmp = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxFrames)
+    private let noiseBuf = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxFrames)
     /// Chirp level: follows the volume slider (40% of it), between -34 and -6 dBFS.
     /// The analyzer has ~50 dB of headroom, so quiet chirps still time to well under 0.1 ms,
     /// and they don't overload a microphone sitting next to a speaker.
@@ -363,6 +380,13 @@ final class RenderState {
         eqOn.initialize(repeating: false, count: RenderState.maxSlots)
         eqState.initialize(repeating: 0, count: RenderState.maxSlots * 8 * 2)
         chirp.initialize(to: 0)
+        sweep.initialize(to: 0)
+        toneCoef.initialize(repeating: 0, count: RenderState.maxSlots * 9 * 5)
+        tonePending.initialize(repeating: 0, count: RenderState.maxSlots * 9 * 5)
+        for p in [toneOn, tonePendingOn, toneDirty] { p.initialize(repeating: false, count: RenderState.maxSlots) }
+        toneState.initialize(repeating: 0, count: RenderState.maxSlots * 8 * 9 * 2)
+        slotTmp.initialize(repeating: 0, count: RenderState.maxFrames)
+        noiseBuf.initialize(repeating: 0, count: RenderState.maxFrames)
         mcIn.initialize(repeating: 0, count: RenderState.maxInputChannels * RenderState.maxFrames)
         for p in [chAzimuth, chGain, inChPeak] { p.initialize(repeating: 0, count: RenderState.maxInputChannels) }
         chKind.initialize(repeating: 0, count: RenderState.maxInputChannels)
@@ -586,6 +610,19 @@ final class RenderState {
         }
     }
 
+    /// Tone-matching EQ for one speaker: gains (dB) for `ToneMatch.eqBands`, or nil to turn it off.
+    func setTone(slot s: Int, gainsDB: [Double]?, sampleRate rate: Double? = nil) {
+        guard s < RenderState.maxSlots else { return }
+        let sr = rate ?? sampleRate
+        let g = gainsDB ?? []
+        for b in 0..<RenderState.toneBands {
+            let c = ToneMatch.peaking(freq: ToneMatch.eqBands[b], gainDB: b < g.count ? g[b] : 0, sampleRate: sr)
+            for k in 0..<5 { tonePending[(s * 9 + b) * 5 + k] = c[k] }
+        }
+        tonePendingOn[s] = g.contains { abs($0) >= 0.05 }
+        toneDirty[s] = true
+    }
+
     func setBass(slot s: Int, db: Double) {
         guard s < RenderState.maxSlots else { return }
         if abs(db) < 0.05 { eqOn[s] = false; return }
@@ -650,6 +687,20 @@ final class RenderState {
         calibStart = frameCounter + Int64(leadFrames)
         let maxDelay = plan.useCurrentDelays ? Int64(RenderState.maxDelayFrames) : 0
         calibEnd = calibStart + Int64(calibCount * calibReps * calibSpacing) + Int64(chirpLen) + maxDelay
+        let oldSweep = sweep
+        if let d = plan.sweepDuration, !plan.useCurrentDelays {
+            let sw = Chirp.makeLog(sampleRate: sampleRate, duration: d, f0: ToneMatch.sweepF0, f1: ToneMatch.sweepF1)
+            let q = UnsafeMutablePointer<Float>.allocate(capacity: sw.count)
+            sw.withUnsafeBufferPointer { q.initialize(from: $0.baseAddress!, count: sw.count) }
+            sweep = q
+            sweepLen = sw.count
+            sweepBase = calibCount * calibReps * calibSpacing
+            sweepStride = Int(((d + CalibrationPlan.sweepGap) * sampleRate).rounded())
+            calibEnd = max(calibEnd, calibStart + Int64(sweepBase + calibCount * sweepStride))
+        } else {
+            sweepLen = 0
+        }
+        if oldSweep != sweep { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { oldSweep.deallocate() } }
         calibActive = true
     }
 
@@ -1036,6 +1087,12 @@ final class RenderState {
                             _ n: Int, _ now: Int64, _ lay: UpmixLayout) {
         data.update(repeating: 0, count: n * ch)
         var pk: Float = 0
+        if toneDirty[s] {
+            toneDirty[s] = false
+            toneCoef.advanced(by: s * 9 * 5).update(from: tonePending.advanced(by: s * 9 * 5), count: 9 * 5)
+            if tonePendingOn[s] && !toneOn[s] { toneState.advanced(by: s * 8 * 9 * 2).update(repeating: 0, count: 8 * 9 * 2) }
+            toneOn[s] = tonePendingOn[s]
+        }
 
         if calibActive {
             let pos = Int(calibOrder[s])
@@ -1053,75 +1110,119 @@ final class RenderState {
                         pk = max(pk, abs(v))
                     }
                 }
-            }
-            slotPeak[s] = max(pk, slotPeak[s] * 0.8)
-            return
-        }
-
-        if identifySlot >= 0 && now < identifyEnd {
-            if Int(identifySlot) == s {
-                for i in 0..<n {
-                    let v = nextPink() * 0.6
-                    for c in 0..<ch { data[i * ch + c] = v }
-                    pk = max(pk, abs(v))
+                if sweepLen > 0 {
+                    let e = calibStart + Int64(sweepBase + pos * sweepStride)
+                    let lo = max(Int64(0), e - now)
+                    let hi = min(Int64(n), e + Int64(sweepLen) - now)
+                    if lo < hi {
+                        for i in Int(lo)..<Int(hi) {
+                            let v = sweep[Int(now + Int64(i) - e)] * cg
+                            for c in 0..<ch { data[i * ch + c] = v }
+                            pk = max(pk, abs(v))
+                        }
+                    }
                 }
             }
             slotPeak[s] = max(pk, slotPeak[s] * 0.8)
             return
         }
 
-        let g0 = curGain[s], g1 = targetGain[s]
+        // Test noise (identify, point-to-place, surround check) on one speaker, silence on the rest.
+        // It goes through that speaker's level, bass and tone EQ and follows the volume slider,
+        // so what you hear in the surround check is what music gets.
+        let noise = identifySlot >= 0 && now < identifyEnd
+        if noise {
+            if Int(identifySlot) != s {
+                slotPeak[s] = slotPeak[s] * 0.8
+                return
+            }
+            let lvl = 0.6 * max(0.05, min(1, masterTarget))
+            for i in 0..<n { noiseBuf[i] = nextPink() * lvl }
+        }
+
+        let gNoise = targetGain[s] > 0 ? targetGain[s] : 1   // a muted speaker still identifies itself
+        let g0 = noise ? gNoise : curGain[s], g1 = noise ? gNoise : targetGain[s]
         let eq = eqOn[s]
+        let tone = toneOn[s]
         let cf = eqCoef + s * 5
         let b0 = cf[0], b1 = cf[1], b2 = cf[2], a1 = cf[3], a2 = cf[4]
         let d0 = Int(curDelay[s]), d1 = Int(targetDelay[s])
         let invN = 1 / Float(n)
         let lat = Int64(RenderState.processingLatency)
-        let isBass = bmOn && Int32(s) == bassSlot
+        let isBass = bmOn && Int32(s) == bassSlot && !noise
         // A speaker used as an L/R pair gets the mono bass on both drivers at -3 dB each.
         let lowShare: Float = lay.slotVirtual[s * 2] != lay.slotVirtual[s * 2 + 1] ? 0.7071 : 1
         let lStart1 = now - lat - Int64(d1), lStart0 = now - lat - Int64(d0)
         for c in 0..<ch {
             let gc = min(chOff + c, 1)
-            let z = eqState + (s * 8 + min(chOff + c, 7)) * 2
+            let cs = s * 8 + min(chOff + c, 7)
+            let z = eqState + cs * 2
             var z1 = z[0], z2 = z[1]
             let v = Int(lay.slotVirtual[s * 2 + gc])
-            if v >= lay.count { continue }
-            let r = vring + v * RenderState.ringSize
-            // The circling test checks placement, so it skips the rear "precedence" delay.
-            let extra = source == .orbit ? 0 : Int(lay.extraDelay[v])
-            let start1 = now - lat - Int64(d1 + extra)
-            let start0 = now - lat - Int64(d0 + extra)
-            for i in 0..<n {
-                let t = Float(i) * invN
-                var x = r[Int(start1 + Int64(i)) & mask]
-                if d0 != d1 {
-                    // Crossfade when the delay changes so nudging doesn't click.
-                    let x0 = r[Int(start0 + Int64(i)) & mask]
-                    x = x0 + (x - x0) * t
-                }
-                if isBass {
-                    var lo = lowRing[Int(lStart1 + Int64(i)) & mask]
+            if v >= lay.count && !noise { continue }
+            if noise {
+                slotTmp.update(from: noiseBuf, count: n)
+            } else {
+                let r = vring + v * RenderState.ringSize
+                // The circling test checks placement, so it skips the rear "precedence" delay.
+                let extra = source == .orbit ? 0 : Int(lay.extraDelay[v])
+                let start1 = now - lat - Int64(d1 + extra)
+                let start0 = now - lat - Int64(d0 + extra)
+                for i in 0..<n {
+                    var x = r[Int(start1 + Int64(i)) & mask]
                     if d0 != d1 {
-                        let l0 = lowRing[Int(lStart0 + Int64(i)) & mask]
-                        lo = l0 + (lo - l0) * t
+                        // Crossfade when the delay changes so nudging doesn't click.
+                        let t = Float(i) * invN
+                        let x0 = r[Int(start0 + Int64(i)) & mask]
+                        x = x0 + (x - x0) * t
                     }
-                    x += lo * lowShare
+                    if isBass {
+                        var lo = lowRing[Int(lStart1 + Int64(i)) & mask]
+                        if d0 != d1 {
+                            let t = Float(i) * invN
+                            let l0 = lowRing[Int(lStart0 + Int64(i)) & mask]
+                            lo = l0 + (lo - l0) * t
+                        }
+                        x += lo * lowShare
+                    }
+                    slotTmp[i] = x
                 }
-                if eq {
-                    // Transposed direct form II biquad
+            }
+            if eq {
+                // Bass shelf, transposed direct form II
+                for i in 0..<n {
+                    let x = slotTmp[i]
                     let y = b0 * x + z1
                     z1 = b1 * x - a1 * y + z2
                     z2 = b2 * x - a2 * y
-                    x = y
+                    slotTmp[i] = y
                 }
-                x *= g0 + (g1 - g0) * t
+            }
+            z[0] = eq ? z1 : 0
+            z[1] = eq ? z2 : 0
+            if tone {
+                for b in 0..<RenderState.toneBands {
+                    let tc = toneCoef + (s * 9 + b) * 5
+                    let c0 = tc[0], c1 = tc[1], c2 = tc[2], c3 = tc[3], c4 = tc[4]
+                    let st = toneState + (cs * 9 + b) * 2
+                    var w1 = st[0], w2 = st[1]
+                    for i in 0..<n {
+                        let x = Double(slotTmp[i])
+                        let y = c0 * x + w1
+                        w1 = c1 * x - c3 * y + w2
+                        w2 = c2 * x - c4 * y
+                        slotTmp[i] = Float(y)
+                    }
+                    st[0] = w1
+                    st[1] = w2
+                }
+            }
+            for i in 0..<n {
+                var x = slotTmp[i] * (g0 + (g1 - g0) * Float(i) * invN)
                 x = max(-1, min(1, x))
                 data[i * ch + c] = x
                 pk = max(pk, abs(x))
             }
-            z[0] = eq ? z1 : 0
-            z[1] = eq ? z2 : 0
         }
         slotPeak[s] = max(pk, slotPeak[s] * 0.8)
     }
@@ -1168,6 +1269,14 @@ struct EQSettings: Codable, Equatable {
 
 /// Where the deep bass goes. Below ~80-120 Hz your ears can't tell direction, so a receiver sends it
 /// to the one speaker that can play it (the subwoofer) and filters it out of the small ones.
+/// What a full calibration sets besides timing (and loudness, which has its own toggle).
+struct ToneSettings: Codable, Equatable {
+    /// Apply the per-speaker tone-matching EQ (and measure it when calibrating).
+    var on = true
+    /// Set the bass speaker's crossover and level from the measurement.
+    var autoBass = true
+}
+
 struct BassSettings: Codable, Equatable {
     var on = true
     /// nil = automatic choice

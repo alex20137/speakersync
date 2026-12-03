@@ -3,6 +3,7 @@ import SwiftUI
 struct SessionView: View {
     @EnvironmentObject var model: RemoteModel
     @State private var placing = false
+    @State private var checking = false
 
     var body: some View {
         NavigationStack {
@@ -27,7 +28,25 @@ struct SessionView: View {
                 Section {
                     CalibrateCard()
                 } footer: {
-                    Text("Step 2: sit where you normally listen, hold the phone at ear height and keep the room quiet. Each speaker plays a few chirps in turn; your phone works out how late each one arrives.")
+                    Text("Step 2: sit where you normally listen, hold the phone at ear height and keep the room quiet. Each speaker plays a few chirps and a sweep in turn. That sets timing, loudness, tone matching and the bass speaker in one go.")
+                }
+
+                if let st = model.state, st.slots.count >= 2 {
+                    Section {
+                        Button {
+                            checking = true
+                        } label: {
+                            Label("Surround check", systemImage: "dot.radiowaves.left.and.right")
+                                .font(.headline)
+                        }
+                        .disabled(!st.running)
+                    } footer: {
+                        Text("Step 3: noise goes around you, one speaker at a time. Even out any that sound louder or quieter.")
+                    }
+                    .sheet(isPresented: $checking) {
+                        SurroundCheckSheet()
+                            .environmentObject(model)
+                    }
                 }
 
                 if !model.lastResult.isEmpty {
@@ -300,5 +319,86 @@ struct SoundFieldControls: View {
             Slider(value: Binding(get: { local[keyPath: value] }, set: { local[keyPath: value] = $0; push() }),
                    in: range) { editing = $0 }
         }
+    }
+}
+
+/// Receiver-style surround check from the listening seat: noise visits each speaker in turn.
+struct SurroundCheckSheet: View {
+    @EnvironmentObject var model: RemoteModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var current = 0
+    @State private var hold = false
+    @State private var timer: Timer?
+
+    private var slots: [SlotInfo] { model.state?.slots ?? [] }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(Array(slots.enumerated()), id: \.element.id) { i, slot in
+                        HStack(spacing: 12) {
+                            Image(systemName: i == current ? "speaker.wave.3.fill" : "speaker.fill")
+                                .foregroundStyle(i == current ? AnyShapeStyle(.tint) : AnyShapeStyle(.tertiary))
+                                .frame(width: 26)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(slot.name).fontWeight(i == current ? .semibold : .regular).lineLimit(1)
+                                Text(slot.positionName).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button { setGain(slot, slot.gainDB - 0.5) } label: { Image(systemName: "minus.circle.fill") }
+                                .buttonStyle(.borderless)
+                            Text(String(format: "%+.1f", slot.gainDB))
+                                .monospacedDigit()
+                                .frame(width: 44)
+                            Button { setGain(slot, slot.gainDB + 0.5) } label: { Image(systemName: "plus.circle.fill") }
+                                .buttonStyle(.borderless)
+                        }
+                        .font(.title3)
+                        .contentShape(Rectangle())
+                        .onTapGesture { play(i) }
+                    }
+                } footer: {
+                    Text("Each speaker plays noise for a moment. They should sound equally loud and come from where they are. Tap a speaker to jump to it.")
+                }
+                Section {
+                    Toggle("Stay on this speaker", isOn: $hold)
+                }
+            }
+            .navigationTitle("Surround check")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+        }
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
+            play(0)
+            let remote = model
+            timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { _ in
+                Task { @MainActor in advance(remote) }
+            }
+        }
+        .onDisappear {
+            timer?.invalidate()
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+    }
+
+    private func advance(_ remote: RemoteModel) {
+        let n = remote.state?.slots.count ?? 0
+        guard n > 0 else { return }
+        if !hold { current = (current + 1) % n }
+        if let s = remote.state?.slots[min(current, n - 1)] { remote.send(.identify(slotID: s.id)) }
+    }
+
+    private func play(_ i: Int) {
+        guard i < slots.count else { return }
+        current = i
+        model.send(.identify(slotID: slots[i].id))
+    }
+
+    private func setGain(_ slot: SlotInfo, _ db: Double) {
+        model.send(.setGain(slotID: slot.id, gainDB: max(-30, min(6, db))))
     }
 }
