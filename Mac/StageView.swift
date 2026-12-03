@@ -3,7 +3,6 @@ import SwiftUI
 /// Top-down 360° view of the room. Drag speakers around you to tell the upmixer where they are.
 struct StageView: View {
     @EnvironmentObject var model: AppModel
-    @EnvironmentObject var meters: Meters
     @State private var dragging: String?
 
     private func point(_ az: Double, _ r: Double, _ c: CGPoint) -> CGPoint {
@@ -61,12 +60,14 @@ struct StageView: View {
                     .position(x: c.x, y: c.y + R + 40)
 
                 // Orbit test sound
-                if let oa = meters.orbitAzimuth {
-                    Circle()
-                        .fill(Color.orange)
-                        .frame(width: 16, height: 16)
-                        .shadow(color: .orange, radius: 10)
-                        .position(point(oa, R * 0.66, c))
+                LiveMeters { m in
+                    if let oa = m.orbitAzimuth {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 16, height: 16)
+                            .shadow(color: .orange, radius: 10)
+                            .position(point(oa, R * 0.66, c))
+                    }
                 }
 
                 // Listener
@@ -89,17 +90,21 @@ struct StageView: View {
                                 .position(point(cfg.azimuth + side * cfg.spread, R, c))
                         }
                     }
-                    Path { p in
-                        p.move(to: pos)
-                        p.addLine(to: c)
+                    LiveMeters { m in
+                        Path { p in
+                            p.move(to: pos)
+                            p.addLine(to: c)
+                        }
+                        .stroke(Color.accentColor.opacity(0.12 + min(0.6, Double(m.slot[d.uid] ?? 0) * 2)),
+                                style: StrokeStyle(lineWidth: 2, dash: [5, 6]))
                     }
-                    .stroke(Color.accentColor.opacity(0.12 + min(0.6, Double(meters.slot[d.uid] ?? 0) * 2)),
-                            style: StrokeStyle(lineWidth: 2, dash: [5, 6]))
 
-                    SpeakerNode(device: d, config: cfg,
-                                level: meters.slot[d.uid] ?? 0,
-                                measured: model.calibratedSet.contains(d.uid),
-                                highlighted: dragging == d.uid)
+                    LiveMeters { m in
+                        SpeakerNode(device: d, config: cfg,
+                                    level: m.slot[d.uid] ?? 0,
+                                    measured: model.calibratedSet.contains(d.uid),
+                                    highlighted: dragging == d.uid)
+                    }
                         .position(pos)
                         .gesture(
                             DragGesture(minimumDistance: 2, coordinateSpace: .named("stage"))
@@ -169,7 +174,6 @@ struct SpeakerNode: View {
                     .fill(Color.accentColor.opacity(0.12 + min(0.5, Double(level) * 1.5)))
                     .frame(width: 54, height: 54)
                     .scaleEffect(1 + min(0.25, CGFloat(level) * 0.6))
-                    .animation(.easeOut(duration: 0.1), value: level)
                 Circle()
                     .fill(.background)
                     .frame(width: 42, height: 42)

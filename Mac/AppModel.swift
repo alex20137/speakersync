@@ -814,10 +814,15 @@ final class AppModel: ObservableObject {
         }
         checkEngineAlive()
         let rs = engine.rs
-        var m: [String: Float] = [:]
-        for (i, uid) in activeUIDs.enumerated() where i < RenderState.maxSlots { m[uid] = rs.slotPeak[i] }
-        meters.slot = m
-        meters.input = rs.inputPeak
+        // Meters only drive the window. When it's hidden, minimised or covered, skip them:
+        // redrawing them is most of the app's CPU while it plays.
+        let visible = NSApp.windows.contains { $0.isVisible && $0.occlusionState.contains(.visible) }
+        if visible {
+            var m: [String: Float] = [:]
+            for (i, uid) in activeUIDs.enumerated() where i < RenderState.maxSlots { m[uid] = rs.slotPeak[i] }
+            setIfChanged(\.slot, m)
+            setIfChanged(\.input, rs.inputPeak)
+        }
         // System audio capture that stays at exact zero usually means the permission is missing.
         if case .system = source, rs.inputPeak == 0 {
             if silentTapSince == nil { silentTapSince = Date() }
@@ -829,12 +834,18 @@ final class AppModel: ObservableObject {
             silentTapSince = nil
             if privacyHint == .systemAudio { privacyHint = nil }
         }
-        meters.fileProgress = rs.fileProgress
-        meters.orbitAzimuth = source == .orbit ? Double(rs.orbitAzimuth) : nil
+        guard visible else { return }
+        setIfChanged(\.fileProgress, rs.fileProgress)
+        setIfChanged(\.orbitAzimuth, source == .orbit ? Double(rs.orbitAzimuth) : nil)
         if source.isSurround {
-            meters.inChannels = (0..<surroundFormat.channels.count).map { rs.inChPeak[$0] }
-            meters.discrete = rs.discreteActive
+            setIfChanged(\.inChannels, (0..<surroundFormat.channels.count).map { rs.inChPeak[$0] })
+            setIfChanged(\.discrete, rs.discreteActive)
         }
+    }
+
+    /// Publishing an unchanged value still makes every meter view redraw.
+    private func setIfChanged<T: Equatable>(_ key: ReferenceWritableKeyPath<Meters, T>, _ value: T) {
+        if meters[keyPath: key] != value { meters[keyPath: key] = value }
     }
 
     // MARK: Persistence

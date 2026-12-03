@@ -37,7 +37,6 @@ struct ContentView: View {
 
 struct StatusBar: View {
     @EnvironmentObject var model: AppModel
-    @EnvironmentObject var meters: Meters
 
     var body: some View {
         HStack(spacing: 10) {
@@ -53,7 +52,7 @@ struct StatusBar: View {
             }
             Spacer()
             Text("Input").foregroundStyle(.secondary)
-            LevelBar(level: meters.input)
+            LiveMeters { LevelBar(level: $0.input) }
                 .frame(width: 120, height: 6)
         }
         .font(.caption)
@@ -158,6 +157,14 @@ struct TransportBar: ToolbarContent {
     }
 }
 
+/// The only views that watch the meters (updated 15×/s). Keep them small: everything inside
+/// redraws on every tick, so whole rows or panels must not observe `Meters` themselves.
+struct LiveMeters<Content: View>: View {
+    @EnvironmentObject private var meters: Meters
+    @ViewBuilder let content: (Meters) -> Content
+    var body: some View { content(meters) }
+}
+
 struct LevelBar: View {
     var level: Float
     var body: some View {
@@ -178,7 +185,6 @@ struct LevelBar: View {
 
 struct SpeakerRow: View {
     @EnvironmentObject var model: AppModel
-    @EnvironmentObject var meters: Meters
     let device: AudioDeviceInfo
 
     private var config: Binding<SpeakerConfig> {
@@ -258,7 +264,7 @@ struct SpeakerRow: View {
                     + Text(model.calibratedSet.contains(device.uid) ? "  (measured)" : "  (estimated from reported latency)")
                         .foregroundStyle(.secondary)
                     Spacer()
-                    LevelBar(level: meters.slot[device.uid] ?? 0)
+                    LiveMeters { LevelBar(level: $0.slot[device.uid] ?? 0) }
                         .frame(width: 160, height: 6)
                 }
                 .font(.caption)
