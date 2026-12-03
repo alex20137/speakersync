@@ -1,0 +1,15 @@
+// Signing for the iPhone remote.
+//
+// Leave this file as it is. Put your own values in Config/Local.xcconfig (git-ignored), e.g.
+//
+//   DEVELOPMENT_TEAM = ABCDE12345
+//   REMOTE_BUNDLE_ID = com.speakersync.remote.yourname
+//
+// A free Apple ID team works. Bundle IDs are unique per team, so pick your own suffix if
+// Xcode says the default is taken. Find your team ID with:
+//   security find-identity -v -p codesigning     (the value in parentheses)
+
+DEVELOPMENT_TEAM =
+REMOTE_BUNDLE_ID = com.speakersync.remote
+
+#include? "Local.xcconfig"

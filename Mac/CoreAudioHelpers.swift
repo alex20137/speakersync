@@ -76,13 +76,15 @@ enum CA {
         return s.takeRetainedValue() as String
     }
 
-    static func array<T>(_ obj: AudioObjectID, _ address: AudioObjectPropertyAddress, zero: T) -> [T] {
+    /// Reads a variable-length property of plain-value elements (IDs, ranges…).
+    static func array<T: BitwiseCopyable>(_ obj: AudioObjectID, _ address: AudioObjectPropertyAddress, zero: T) -> [T] {
         var a = address
         var size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(obj, &a, 0, nil, &size) == noErr, size > 0 else { return [] }
         let count = Int(size) / MemoryLayout<T>.stride
         var arr = [T](repeating: zero, count: count)
-        guard AudioObjectGetPropertyData(obj, &a, 0, nil, &size, &arr) == noErr else { return [] }
+        let err = arr.withUnsafeMutableBytes { AudioObjectGetPropertyData(obj, &a, 0, nil, &size, $0.baseAddress!) }
+        guard err == noErr else { return [] }
         return Array(arr.prefix(Int(size) / MemoryLayout<T>.stride))
     }
 

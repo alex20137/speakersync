@@ -1,16 +1,54 @@
 # SpeakerSync
 
-Turn a pile of mismatched speakers into one synced "surround" setup on macOS — e.g.
+**Turn the mismatched speakers you already own into one synced surround system on your Mac.**
+
+Your MacBook speakers, a JBL in one corner, a Bluetooth speaker from a different brand behind the
+couch: macOS can play to all of them at once (Multi-Output Device), but each one has a different
+delay, so the result is an echo. SpeakerSync measures every speaker's real delay from where you sit,
+holds the faster ones back so all of them land at the same moment, and places sound around you like
+an AV receiver would.
 
 ```
-   JBL Go 4            MacBook Pro speakers            Spark Mini
-    (Left)              (Center, L/R stereo)             (Right)
-                              🧑 you
+          MacBook Pro speakers (front, L/R)
+                       🧑 you
+   JBL Go 4 (rear left)          Spark Mini (rear right, plays the bass)
 ```
 
-A Mac app captures your system audio (or one app, a file, or test noise), upmixes the stereo
-signal into a receiver-style 3D sound field around you, and **delays the faster speakers so everything arrives in time with the
-slowest Bluetooth speaker**. An iPhone companion app measures each speaker's real delay from your seat.
+### Features
+
+- **Automatic delay calibration** with your iPhone's (or the Mac's) microphone: chirps on each
+  speaker, matched-filter timing, accurate to well under a millisecond in tests.
+- **Any audio, system-wide** via a CoreAudio process tap: Music, Spotify, browsers, games, video.
+- **3D surround upmixing** of stereo, receiver-style (direct/ambience split per frequency band),
+  for any number of speakers at any angle.
+- **Real 5.1 / 7.1 / 7.1.4 (Atmos) input** through the BlackHole virtual driver.
+- **Bass management:** a Linkwitz-Riley crossover sends deep bass to the one speaker that can play it.
+- **Video lip-sync:** players see the true total delay, so the picture waits for the sound.
+- **10-band equalizer**, per-speaker level, bass and nudge, level matching.
+- **iPhone remote:** calibrate from your seat, point at each speaker to place it, adjust anything.
+
+### Why this exists
+
+| | Per-speaker delay | Measures delay for you | Surround placement | Open source |
+|---|---|---|---|---|
+| macOS Multi-Output Device | – | – | – | – |
+| [Airfoil](https://rogueamoeba.com/airfoil/mac/) | manual | tries to match | – | – |
+| [Tutti](https://www.producthunt.com/products/tutti-2) | manual, by ear | – | – | – |
+| [PairPods](https://mac.softpedia.com/get/Audio/PairPods.shtml) | – | – | – | ✓ (2 devices) |
+| **SpeakerSync** | ✓ | ✓ (microphone) | ✓ | ✓ |
+
+### Requirements and limits
+
+- macOS 14.4+ (process tap), Xcode 16+ to build. The iPhone remote needs iOS 17+ and is optional.
+- Total latency is that of your slowest speaker, typically **150–300 ms** with Bluetooth. Great for
+  music and video (lip-sync handles the picture), not for games.
+- Stereo sources are upmixed, so the 3D effect is simulated: there's no height or object data.
+- Calibration plays chirps out loud for about 16 seconds. Test sounds only play when you press them.
+
+### Privacy
+
+Everything stays on your devices. The microphone is used only during calibration, and the Mac and
+iPhone talk directly over your local network (Bonjour). No accounts, analytics or internet access.
 
 ## How the sync works
 
@@ -125,30 +163,34 @@ sources for Atmos.
 
 ## Build & run
 
-Requirements: Xcode 16+ (built with Xcode 27), macOS 14.4+, iOS 17+.
+Requirements: Xcode 16+, macOS 14.4+, iOS 17+.
 
-```bash
-open SpeakerSync.xcodeproj
-```
-
-- **Mac:** choose the `SpeakerSync` scheme → Run. The first time you press **Start**, macOS asks to
-  allow *System Audio Recording*: allow it under System Settings › Privacy & Security ›
-  Screen & System Audio Recording.
-- **iPhone:** choose `SpeakerSyncRemote`, pick your iPhone, and under Signing & Capabilities set your
-  Team (a free Apple ID works). Change the bundle ID if Xcode says it's taken. Allow Local Network
-  + Microphone when it asks.
-
-From the command line (Mac app only). This builds, signs with your Apple Development certificate,
-installs to `~/Applications` and launches:
+**Mac app** (builds, signs with your Apple Development certificate, installs to `~/Applications`
+and launches):
 
 ```bash
 ./Scripts/run-mac.sh
 ```
 
+Or open `SpeakerSync.xcodeproj` and run the `SpeakerSync` scheme. The first time you press
+**Start**, macOS asks to allow *System Audio Recording*: allow it under System Settings ›
+Privacy & Security › Screen & System Audio Recording.
+
 Signing with a real certificate matters: macOS ties Microphone and System Audio Recording permission
 to the app's signature. Ad-hoc builds get a new signature every rebuild, and the app then silently
 receives no audio. The script installs outside `~/Documents` because iCloud Drive adds Finder
 metadata that `codesign` rejects.
+
+**iPhone remote:** create `Config/Local.xcconfig` (git-ignored) with your signing team and a bundle
+ID of your own, then run the `SpeakerSyncRemote` scheme on your iPhone. A free Apple ID works
+(the app then expires after 7 days; just run it again).
+
+```
+DEVELOPMENT_TEAM = ABCDE12345
+REMOTE_BUNDLE_ID = com.speakersync.remote.yourname
+```
+
+Allow Local Network and Microphone when it asks.
 
 ## Using it
 
@@ -167,7 +209,7 @@ metadata that `codesign` rejects.
 
 ```bash
 ./Tests/run-analyzer-test.sh   # calibration math: recovers offsets within 0.1 ms, even with strong reflections
-./Tests/run-render-test.sh     # renderer: sample-exact delays, 3D steering, discrete 7.1 routing
+./Tests/run-render-test.sh     # renderer: delays, 3D steering, 7.1 routing, EQ, bass management
 ```
 
 ## Layout
@@ -175,6 +217,16 @@ metadata that `codesign` rejects.
 ```
 Shared/   protocol, chirp + matched-filter analyzer, mic recorder (both apps)
 Mac/      CoreAudio engine (aggregate + tap + IOProc), real-time mixer, SwiftUI UI, Bonjour server
-iOS/      Remote: Bonjour discovery, calibration recording, per-speaker trim
-Config/   Info.plists
+iOS/      Remote: Bonjour discovery, calibration recording, point-to-place, per-speaker trim
+Config/   Info.plists, signing (Signing.xcconfig + your git-ignored Local.xcconfig)
+Tests/    offline analyzer and renderer tests (no sound)
 ```
+
+## Contributing
+
+Bug reports with your speaker models and macOS version are very welcome. See
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE)
