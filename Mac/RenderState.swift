@@ -286,7 +286,10 @@ final class RenderState {
     private let calibOrder = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxSlots)
     private var chirp = UnsafeMutablePointer<Float>.allocate(capacity: 1)
     private var chirpLen = 0
-    private let calibGain: Float = 0.9
+    /// Chirp level: follows the volume slider (40% of it), between -34 and -6 dBFS.
+    /// The analyzer has ~50 dB of headroom, so quiet chirps still time to well under 0.1 ms,
+    /// and they don't overload a microphone sitting next to a speaker.
+    var calibGain: Float { min(0.5, max(0.02, masterTarget * 0.4)) }
 
     // File source
     private let fileLock: UnsafeMutablePointer<os_unfair_lock> = {
@@ -1037,6 +1040,7 @@ final class RenderState {
         if calibActive {
             let pos = Int(calibOrder[s])
             if pos >= 0 {
+                let cg = calibGain
                 let extra: Int64 = calibUseDelays ? Int64(targetDelay[s]) : 0
                 for r in 0..<calibReps {
                     let e = calibStart + Int64((r * calibCount + pos) * calibSpacing) + extra
@@ -1044,7 +1048,7 @@ final class RenderState {
                     let hi = min(Int64(n), e + Int64(chirpLen) - now)
                     if lo >= hi { continue }
                     for i in Int(lo)..<Int(hi) {
-                        let v = chirp[Int(now + Int64(i) - e)] * calibGain
+                        let v = chirp[Int(now + Int64(i) - e)] * cg
                         for c in 0..<ch { data[i * ch + c] = v }
                         pk = max(pk, abs(v))
                     }

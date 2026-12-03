@@ -125,10 +125,22 @@ enum CalibrationAnalyzer {
             let snr = median(s)
             // Timing that repeats to within 3 ms across reps can't be random noise, so even a quiet
             // speaker counts once most repetitions agree (and it's clearly above the noise floor).
-            let ok = snr > 6 && inliers.count * 2 > o.count
+            var ok = snr > 6 && inliers.count * 2 > o.count
+            var offset = median(inliers.isEmpty ? o : inliers)
+            var drift: Double?
+            // Some Bluetooth speakers run their own clock slightly off and let their buffer slide
+            // (then jump back). The chirps then land on a straight line instead of one spot.
+            // Use the speaker's average delay over the measurement and report the drift.
+            if !ok && snr > 6, let fit = Self.lineFit(o, secondsPerRep: Double(n) * plan.spacing),
+               fit.maxResidual < 1.5, abs(fit.slope) > 0.3 {
+                ok = true
+                offset = fit.mean
+                drift = fit.slope
+            }
             ms.append(SlotMeasurement(id: plan.slotIDs[k], name: plan.slotNames[k],
-                                      offsetMs: median(inliers.isEmpty ? o : inliers), levelDB: 20 * log10(max(median(l), 1e-9)),
-                                      snrDB: snr, jitterMs: jitter, ok: ok))
+                                      offsetMs: offset, levelDB: 20 * log10(max(median(l), 1e-9)),
+                                      snrDB: snr, jitterMs: drift == nil ? jitter : (o.max()! - o.min()!), ok: ok,
+                                      driftMsPerSec: drift))
         }
         // Normalize so the earliest (good) speaker is 0 ms and the loudest is 0 dB.
         let good = ms.filter(\.ok)
@@ -149,6 +161,19 @@ enum CalibrationAnalyzer {
             best = i
         }
         return (best, bv)
+    }
+
+    /// Least-squares line through per-repetition offsets (ms). Slope in ms per second.
+    static func lineFit(_ o: [Double], secondsPerRep: Double) -> (slope: Double, mean: Double, maxResidual: Double)? {
+        guard o.count >= 3, secondsPerRep > 0 else { return nil }
+        let n = Double(o.count)
+        let xs = o.indices.map(Double.init)
+        let mx = xs.reduce(0, +) / n, my = o.reduce(0, +) / n
+        let sxx = xs.reduce(0) { $0 + ($1 - mx) * ($1 - mx) }
+        let sxy = zip(xs, o).reduce(0) { $0 + ($1.0 - mx) * ($1.1 - my) }
+        let perRep = sxy / sxx
+        let maxRes = zip(xs, o).map { abs($0.1 - (my + perRep * ($0.0 - mx))) }.max() ?? 0
+        return (perRep / secondsPerRep, my, maxRes)
     }
 
     static func median(_ a: [Double]) -> Double {

@@ -159,12 +159,18 @@ struct CalibrationPanel: View {
                         Text(m.name).lineLimit(1)
                         Text(String(format: "+%.1f ms", m.offsetMs)).monospacedDigit()
                         Text(String(format: "%.1f dB", m.levelDB)).monospacedDigit()
-                        Image(systemName: m.ok ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                            .foregroundStyle(m.ok ? .green : .red)
-                            .help(String(format: "SNR %.0f dB, spread %.1f ms", m.snrDB, m.jitterMs))
+                        Image(systemName: m.statusSymbol)
+                            .foregroundStyle(!m.ok ? .red : m.driftMsPerSec != nil ? .yellow : .green)
+                            .help(m.driftNote ?? String(format: "SNR %.0f dB, spread %.1f ms", m.snrDB, m.jitterMs))
                     }
                     .font(.callout)
                 }
+            }
+            ForEach(model.lastMeasurements.compactMap(\.driftNote), id: \.self) { note in
+                Label(note, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

@@ -34,8 +34,8 @@ struct SessionView: View {
                     Section("Measured at your seat") {
                         ForEach(model.lastResult) { m in
                             HStack {
-                                Image(systemName: m.ok ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                                    .foregroundStyle(m.ok ? .green : .red)
+                                Image(systemName: m.statusSymbol)
+                                    .foregroundStyle(!m.ok ? .red : m.driftMsPerSec != nil ? .yellow : .green)
                                 Text(m.name).lineLimit(1)
                                 Spacer()
                                 VStack(alignment: .trailing, spacing: 2) {

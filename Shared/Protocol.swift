@@ -123,6 +123,14 @@ struct SlotMeasurement: Codable, Identifiable, Equatable {
     var snrDB: Double
     var jitterMs: Double   // spread across repetitions
     var ok: Bool
+    /// Set when the speaker's delay slid steadily during calibration (its own clock runs off).
+    /// `offsetMs` is then its average delay. Optional so older remotes still decode.
+    var driftMsPerSec: Double? = nil
+
+    var statusSymbol: String { !ok ? "xmark.octagon.fill" : driftMsPerSec != nil ? "exclamationmark.triangle.fill" : "checkmark.circle.fill" }
+    var driftNote: String? {
+        driftMsPerSec.map { String(format: "%@'s own clock runs off: its delay slid %.1f ms per second while measuring, then jumps back. It's set to its average, so it drifts a little around the others. Bluetooth gives the Mac no way to correct that.", name, abs($0)) }
+    }
 }
 
 struct CalibrationResult: Codable, Equatable {

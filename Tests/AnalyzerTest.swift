@@ -12,11 +12,14 @@ struct AnalyzerTest {
             [(300, 0.05), (10, 0.6)],
             // Your setup: MacBook right next to the mic, JBL ~38 dB quieter, Spark in between.
             [(28, 0.8), (144, 0.01), (190, 0.03)],
+            // A speaker whose own clock runs off (Spark Mini): its delay slides +2.2 ms per second.
+            [(28, 0.8), (144, 0.01), (130, 0.05)],
         ]
+        let driftCase = 4, driftSlot = 2, driftRate = 2.2   // ms per second
         for (ci, speakers) in cases.enumerated() {
             for sr in [44100.0, 48000.0] {
                 var plan = CalibrationPlan(id: UUID(), slotIDs: speakers.indices.map { "s\($0)" }, slotNames: speakers.indices.map { "Speaker \($0)" })
-                plan.reps = 3
+                plan.reps = ci == driftCase ? 4 : 3
                 let total = Int(plan.recordDuration * sr)
                 var rec = [Float](repeating: 0, count: total)
                 // noise
@@ -31,7 +34,8 @@ struct AnalyzerTest {
                     for (k, sp) in speakers.enumerated() {
                         // Case 0: the last speaker misses its first chirp (Bluetooth speaker waking up).
                         if ci == 0 && r == 0 && k == speakers.count - 1 { continue }
-                        let t = plan.preroll + netDelay + Double(r * speakers.count + k) * plan.spacing + sp.0 / 1000
+                        let slide = ci == driftCase && k == driftSlot ? driftRate * Double(r * speakers.count) * plan.spacing : 0
+                        let t = plan.preroll + netDelay + Double(r * speakers.count + k) * plan.spacing + (sp.0 + slide) / 1000
                         let start = Int(t * sr)
                         for (i, v) in chirp.enumerated() where start + i < total {
                             rec[start + i] += v * sp.1
@@ -45,12 +49,17 @@ struct AnalyzerTest {
                     let res = try CalibrationAnalyzer.analyze(recording: rec, sampleRate: sr, plan: plan)
                     let minLat = speakers.map(\.0).min()!
                     for (k, m) in res.measurements.enumerated() {
-                        let expected = speakers[k].0 - minLat
+                        let drifting = ci == driftCase && k == driftSlot
+                        // A drifting speaker is set to its average delay over the repetitions.
+                        let avgSlide = drifting ? driftRate * Double(speakers.count) * plan.spacing * Double(plan.reps - 1) / 2 : 0
+                        let expected = speakers[k].0 + avgSlide - minLat
                         let err = abs(m.offsetMs - expected)
-                        let pass = m.ok && err < 1.0
+                        let driftOK = drifting ? abs((m.driftMsPerSec ?? 0) - driftRate) < 0.2 : m.driftMsPerSec == nil
+                        let pass = m.ok && err < 1.0 && driftOK
                         if !pass { failures += 1 }
-                        print(String(format: "case %d sr %.0f  %@: offset %.2f ms (expected %.1f)  level %.1f dB  snr %.1f  jitter %.2f  %@",
-                                     ci, sr, m.name, m.offsetMs, expected, m.levelDB, m.snrDB, m.jitterMs, pass ? "OK" : "FAIL"))
+                        print(String(format: "case %d sr %.0f  %@: offset %.2f ms (expected %.1f)  level %.1f dB  snr %.1f  jitter %.2f%@  %@",
+                                     ci, sr, m.name, m.offsetMs, expected, m.levelDB, m.snrDB, m.jitterMs,
+                                     m.driftMsPerSec.map { String(format: "  drift %.2f ms/s", $0) } ?? "", pass ? "OK" : "FAIL"))
                     }
                 } catch {
                     print("case \(ci) error: \(error)")
