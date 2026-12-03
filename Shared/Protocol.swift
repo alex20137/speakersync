@@ -30,6 +30,19 @@ enum Placement {
         normalize(-(yaw - frontYaw) * 180 / .pi)
     }
 
+    /// Automatic placement from two stereo recordings (Sony D.C.A.C.-style): the phone, held
+    /// sideways, hears each speaker `itdFront` ms earlier on its right mic than its left while facing
+    /// the front, and `itdTurned` ms after turning `turnDeg` degrees clockwise. With ITD = K·sin(θ − turn)
+    /// for some K > 0 (mic spacing / speed of sound), two turns pin θ down with no front/back ambiguity.
+    static func azimuth(itdFront: Double, itdTurned: Double, turnDeg: Double) -> Double? {
+        let a = turnDeg * .pi / 180
+        guard abs(sin(a)) > 0.5 else { return nil }
+        let kSin = itdFront
+        let kCos = (itdFront * cos(a) - itdTurned) / sin(a)
+        guard (kSin * kSin + kCos * kCos).squareRoot() > 0.02 else { return nil }
+        return normalize(atan2(kSin, kCos) * 180 / .pi)
+    }
+
     static func shortName(for az: Double) -> String {
         let a = normalize(az)
         switch abs(a) {
@@ -112,6 +125,9 @@ struct CalibrationPlan: Codable, Equatable {
     /// this long, in the same order. nil = timing only (and what older versions send).
     var sweepDuration: Double? = nil
 
+    /// Direction pass: the phone records in stereo, held sideways, to find where speakers are.
+    var direction: Bool? = nil
+
     /// Silence after each sweep, for the speaker's delay and the room's decay.
     static let sweepGap = 0.7
 
@@ -148,6 +164,15 @@ struct SlotMeasurement: Codable, Identifiable, Equatable {
     }
 }
 
+/// What a stereo direction pass heard from one speaker.
+struct DirectionCue: Codable, Equatable {
+    var slotID: String
+    /// Left-mic arrival minus right-mic arrival (ms): positive = the speaker is to the right.
+    var itdMs: Double?
+    /// Left minus right level (dB).
+    var ildDB: Double?
+}
+
 struct CalibrationResult: Codable, Equatable {
     var planID: UUID
     var sampleRate: Double
@@ -171,6 +196,10 @@ enum ClientMessage: Codable {
     case orbitTest(Bool)
     /// Point-to-place result: where the speaker sits around the listener (degrees, + = right).
     case setAzimuth(slotID: String, azimuth: Double)
+    /// Automatic placement: play a short chirp pass the phone records in stereo.
+    case startDirectionPass
+    /// The phone finished a direction pass (cues are logged on the Mac).
+    case directionPassDone(planID: UUID, headingDeg: Double, cues: [DirectionCue])
 }
 
 /// Mac -> iPhone

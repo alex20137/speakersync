@@ -3,14 +3,16 @@ import Accelerate
 
 enum Chirp {
     /// Linear sine sweep with raised-cosine fades. Same formula on Mac (playback) and iPhone (matched filter).
-    static func make(sampleRate: Double, duration: Double, f0: Double, f1: Double, amplitude: Float = 0.7) -> [Float] {
+    /// `quadrature`: the same sweep 90° shifted (cosine), to get the matched filter's envelope.
+    static func make(sampleRate: Double, duration: Double, f0: Double, f1: Double, amplitude: Float = 0.7,
+                     quadrature: Bool = false) -> [Float] {
         let n = max(16, Int(duration * sampleRate))
         var out = [Float](repeating: 0, count: n)
         let k = (f1 - f0) / duration
         let fade = max(1, n / 10)
         for i in 0..<n {
             let t = Double(i) / sampleRate
-            let phase = 2 * Double.pi * (f0 * t + 0.5 * k * t * t)
+            let phase = 2 * Double.pi * (f0 * t + 0.5 * k * t * t) + (quadrature ? Double.pi / 2 : 0)
             var w = 1.0
             if i < fade {
                 w = 0.5 - 0.5 * cos(Double.pi * Double(i) / Double(fade))
@@ -65,6 +67,12 @@ enum CalibrationAnalyzer {
     /// Offsets are relative (the earliest speaker is 0 ms), so no clock sync between devices is needed:
     /// all chirps are scheduled on the Mac's single output clock at exactly known spacings.
     static func analyze(recording: [Float], sampleRate sr: Double, plan: CalibrationPlan) throws -> CalibrationResult {
+        try analyzeDetailed(recording: recording, sampleRate: sr, plan: plan).result
+    }
+
+    /// Also returns where each chirp was found: per speaker, per repetition, (sample index, SNR dB).
+    static func analyzeDetailed(recording: [Float], sampleRate sr: Double, plan: CalibrationPlan) throws
+        -> (result: CalibrationResult, arrivals: [[(index: Int, snr: Double)]]) {
         let tmpl = Chirp.make(sampleRate: sr, duration: plan.chirpDuration, f0: plan.f0, f1: plan.f1, amplitude: 1)
         let m = tmpl.count
         guard recording.count > m * 8 else { throw CalibrationError.tooShort }
@@ -110,6 +118,7 @@ enum CalibrationAnalyzer {
         var offsets = Array(repeating: [Double](), count: n)
         var levels = Array(repeating: [Double](), count: n)
         var snrs = Array(repeating: [Double](), count: n)
+        var arrivals = Array(repeating: [(index: Int, snr: Double)](), count: n)
 
         for r in 0..<plan.reps {
             for k in 0..<n {
@@ -130,6 +139,7 @@ enum CalibrationAnalyzer {
                 offsets[k].append(Double(idx - center) / sr * 1000)
                 levels[k].append(Double(v))
                 snrs[k].append(20 * log10(Double(v) / Double(noise)))
+                arrivals[k].append((idx, 20 * log10(Double(v) / Double(noise))))
             }
         }
 
@@ -182,7 +192,54 @@ enum CalibrationAnalyzer {
                 ms[i].levelDB -= maxL
             }
         }
-        return CalibrationResult(planID: plan.id, sampleRate: sr, measurements: ms)
+        return (CalibrationResult(planID: plan.id, sampleRate: sr, measurements: ms), arrivals)
+    }
+
+    /// Direction pass: for every speaker, how much earlier (and louder) its chirps reach the right
+    /// channel than the left of a stereo recording. Uses the direct sound only: each channel's
+    /// matched-filter envelope peak within 1 ms of where the chirp was found.
+    static func directionCues(left: [Float], right: [Float], sampleRate sr: Double, plan: CalibrationPlan) throws -> [DirectionCue] {
+        let len = min(left.count, right.count)
+        let mono = (0..<len).map { (left[$0] + right[$0]) * 0.5 }
+        let arrivals = try analyzeDetailed(recording: mono, sampleRate: sr, plan: plan).arrivals
+        let ti = Chirp.make(sampleRate: sr, duration: plan.chirpDuration, f0: plan.f0, f1: plan.f1, amplitude: 1)
+        let tq = Chirp.make(sampleRate: sr, duration: plan.chirpDuration, f0: plan.f0, f1: plan.f1, amplitude: 1, quadrature: true)
+        let m = ti.count
+        let w = Int(0.001 * sr)
+        // Matched-filter envelope of `x` at lags idx-w...idx+w.
+        func envelope(_ x: [Float], _ idx: Int) -> [Double]? {
+            guard idx - w >= 0, idx + w + m <= len else { return nil }
+            return (0...(2 * w)).map { j in
+                var si: Float = 0, sq: Float = 0
+                x.withUnsafeBufferPointer { xp in
+                    let base = xp.baseAddress! + idx - w + j
+                    vDSP_dotpr(base, 1, ti, 1, &si, vDSP_Length(m))
+                    vDSP_dotpr(base, 1, tq, 1, &sq, vDSP_Length(m))
+                }
+                return Double(si * si + sq * sq).squareRoot()
+            }
+        }
+        // Peak position (samples, sub-sample by parabola) and height.
+        func peak(_ e: [Double]) -> (Double, Double) {
+            let i = e.indices.max { e[$0] < e[$1] }!
+            guard i > 0, i < e.count - 1 else { return (Double(i), e[i]) }
+            let a = e[i - 1], b = e[i], c = e[i + 1]
+            let den = a - 2 * b + c
+            return (Double(i) + (den == 0 ? 0 : 0.5 * (a - c) / den), b)
+        }
+        return plan.slotIDs.indices.map { k in
+            var itds: [Double] = [], ilds: [Double] = []
+            for a in arrivals[k] where a.snr > 12 {
+                guard let eL = envelope(left, a.index), let eR = envelope(right, a.index) else { continue }
+                let (pL, hL) = peak(eL), (pR, hR) = peak(eR)
+                guard hL > 0, hR > 0 else { continue }
+                itds.append((pL - pR) / sr * 1000)
+                ilds.append(20 * log10(hL / hR))
+            }
+            return DirectionCue(slotID: plan.slotIDs[k],
+                                itdMs: itds.isEmpty ? nil : median(itds),
+                                ildDB: ilds.isEmpty ? nil : median(ilds))
+        }
     }
 
     /// Each speaker's frequency response from its sweep: recorded energy / played energy per

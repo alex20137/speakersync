@@ -68,8 +68,95 @@ struct AnalyzerTest {
             }
         }
         failures += toneTest()
+        failures += directionTest()
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
         exit(failures == 0 ? 0 : 1)
+    }
+
+    // MARK: Automatic placement
+
+    /// The angle solver alone, then the whole thing: synthetic stereo recordings of a phone with
+    /// two mics 12 cm apart, facing the front and then turned clockwise, must give each speaker's
+    /// direction (including one behind, which one recording alone can't tell from the front).
+    static func directionTest() -> Int {
+        var failures = 0
+        func angleErr(_ a: Double, _ b: Double) -> Double { abs(Placement.normalize(a - b)) }
+        let K = 0.35   // ms: 12 cm mic spacing
+        var worst = 0.0
+        for turn in [60.0, 75, 90, 110, 120] {
+            for theta in stride(from: -180.0, to: 180, by: 15) {
+                let i1 = K * sin(theta * .pi / 180), i2 = K * sin((theta - turn) * .pi / 180)
+                guard let az = Placement.azimuth(itdFront: i1, itdTurned: i2, turnDeg: turn) else { failures += 1; continue }
+                worst = max(worst, angleErr(az, theta))
+            }
+        }
+        if worst > 0.01 { failures += 1 }
+        print(String(format: "direction solver: worst error %.4f°  %@", worst, worst > 0.01 ? "FAIL" : "OK"))
+        if Placement.azimuth(itdFront: 0.2, itdTurned: 0.1, turnDeg: 20) != nil { failures += 1; print("direction solver: accepted a 20° turn  FAIL") }
+
+        // (azimuth clockwise from the front, gain, latency ms): MacBook in front, JBL rear left,
+        // Spark rear right (and drifting), all at different loudness.
+        let speakers: [(az: Double, gain: Float, lat: Double)] = [(0, 0.8, 28), (-130, 0.02, 144), (140, 0.05, 190)]
+        let drifting = 2, driftRate = 2.2
+        for sr in [44100.0, 48000.0] {
+            let turn = 85.0
+            var itd = [[Double?]](repeating: [], count: 2)
+            for pass in 0..<2 {
+                var plan = CalibrationPlan(id: UUID(), slotIDs: speakers.indices.map { "s\($0)" }, slotNames: speakers.indices.map { "Speaker \($0)" })
+                plan.reps = 3
+                plan.direction = true
+                let total = Int(plan.recordDuration * sr)
+                var L = [Float](repeating: 0, count: total), R = L
+                var seed: UInt32 = 777 + UInt32(pass)
+                for i in 0..<total {
+                    seed = seed &* 1664525 &+ 1013904223
+                    L[i] = (Float(seed >> 8) / Float(1 << 24) - 0.5) * 0.01
+                    seed = seed &* 1664525 &+ 1013904223
+                    R[i] = (Float(seed >> 8) / Float(1 << 24) - 0.5) * 0.01
+                }
+                let chirp = Chirp.make(sampleRate: sr, duration: plan.chirpDuration, f0: plan.f0, f1: plan.f1)
+                // Adds the chirp starting at a fractional sample position (linear interpolation).
+                func add(_ x: inout [Float], at t: Double, gain: Float) {
+                    let p = t * sr, i0 = Int(p.rounded(.down)), fr = Float(p - Double(i0))
+                    for i in 0..<chirp.count + 1 where i0 + i < total {
+                        let a = i < chirp.count ? chirp[i] : 0, b = i > 0 ? chirp[i - 1] : 0
+                        x[i0 + i] += gain * ((1 - fr) * a + fr * b)
+                    }
+                }
+                for r in 0..<plan.reps {
+                    for (k, sp) in speakers.enumerated() {
+                        let slide = k == drifting ? driftRate * Double(r * speakers.count) * plan.spacing : 0
+                        let t = plan.preroll + 0.04 + Double(r * speakers.count + k) * plan.spacing + (sp.lat + slide) / 1000
+                        // Relative to where the phone faces; positive ITD = right mic hears it first.
+                        let rel = (sp.az - (pass == 0 ? 0 : turn)) * .pi / 180
+                        let d = K / 1000 * sin(rel)
+                        add(&L, at: t + max(0, d), gain: sp.gain)
+                        add(&R, at: t + max(0, -d), gain: sp.gain)
+                        // Room reflection 6 ms later from another direction.
+                        add(&L, at: t + 0.006, gain: sp.gain * 0.7)
+                        add(&R, at: t + 0.006 + K / 1000 * 0.5, gain: sp.gain * 0.7)
+                    }
+                }
+                do {
+                    let cues = try CalibrationAnalyzer.directionCues(left: L, right: R, sampleRate: sr, plan: plan)
+                    itd[pass] = cues.map(\.itdMs)
+                } catch {
+                    print("direction sr \(Int(sr)) pass \(pass) error: \(error)")
+                    failures += 1
+                }
+            }
+            for (k, sp) in speakers.enumerated() {
+                guard k < itd[0].count, k < itd[1].count, let a = itd[0][k], let b = itd[1][k],
+                      let az = Placement.azimuth(itdFront: a, itdTurned: b, turnDeg: turn) else {
+                    print("direction sr \(Int(sr)) speaker \(k): no estimate  FAIL"); failures += 1; continue
+                }
+                let err = angleErr(az, sp.az), pass = err < 12
+                if !pass { failures += 1 }
+                print(String(format: "direction sr %.0f speaker %d: itd %.3f / %.3f ms -> %.0f° (true %.0f°)  %@",
+                             sr, k, a, b, az, sp.az, pass ? "OK" : "FAIL"))
+            }
+        }
+        return failures
     }
 
     // MARK: Tone matching

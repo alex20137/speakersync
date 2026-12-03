@@ -1,6 +1,7 @@
 import SwiftUI
 import Network
 import UIKit
+import AVFoundation
 
 struct FoundMac: Identifiable, Hashable {
     let id: String
@@ -32,10 +33,16 @@ final class RemoteModel: ObservableObject {
     @Published var calib: PhoneCalib = .idle
     @Published var lastResult: [SlotMeasurement] = []
     @Published var banner: String?
+    /// Whether the calibration in progress is a full one (not a quick check): only a full one
+    /// leads straight on to finding the speaker positions.
+    private(set) var calibIsFull = false
 
     private var browser: NWBrowser?
     private var conn: LineConnection<ServerMessage>?
     private var recorder: MicRecorder?
+    // Direction pass in progress (automatic placement).
+    private var directionOrientation: AVAudioSession.StereoOrientation?
+    private var directionDone: ((Result<(planID: UUID, cues: [DirectionCue]), Error>) -> Void)?
     private var lastMac: String? {
         get { UserDefaults.standard.string(forKey: "lastMac") }
         set { UserDefaults.standard.set(newValue, forKey: "lastMac") }
@@ -121,13 +128,16 @@ final class RemoteModel: ObservableObject {
         case .state(let s):
             state = s
         case .calibrationPlan(let plan):
-            record(plan)
+            if plan.direction == true { recordDirection(plan) } else { record(plan) }
         case .calibrationApplied(let ms):
             lastResult = ms
             calib = .applied
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         case .error(let msg):
-            if calib.busy {
+            if let done = directionDone {
+                directionDone = nil
+                done(.failure(RemoteError(msg)))
+            } else if calib.busy {
                 calib = .failed(msg)
                 UINotificationFeedbackGenerator().notificationOccurred(.error)
             } else {
@@ -139,6 +149,7 @@ final class RemoteModel: ObservableObject {
     // MARK: Calibration
 
     func calibrate(verify: Bool) {
+        calibIsFull = !verify
         MicRecorder.requestPermission { [weak self] ok in
             guard let self else { return }
             guard ok else {
@@ -149,6 +160,63 @@ final class RemoteModel: ObservableObject {
             self.send(.startCalibration(verify: verify))
             DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
                 if self.calib == .requesting { self.calib = .failed("The Mac didn't respond. Is SpeakerSync running there?") }
+            }
+        }
+    }
+
+    struct RemoteError: LocalizedError {
+        let message: String
+        init(_ m: String) { message = m }
+        var errorDescription: String? { message }
+    }
+
+    /// Automatic placement: asks the Mac for a short chirp pass and records it in stereo, the phone
+    /// held sideways in `orientation`. Returns what each speaker sounded like on the left vs right mic.
+    func measureDirection(orientation: AVAudioSession.StereoOrientation,
+                          done: @escaping (Result<(planID: UUID, cues: [DirectionCue]), Error>) -> Void) {
+        MicRecorder.requestPermission { [weak self] ok in
+            guard let self else { return }
+            guard ok else { done(.failure(MicRecorder.RecorderError.denied)); return }
+            self.directionOrientation = orientation
+            self.directionDone = done
+            self.send(.startDirectionPass)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+                if self.directionDone != nil && self.recorder == nil {
+                    self.directionDone = nil
+                    done(.failure(RemoteError("The Mac didn't respond. Is SpeakerSync playing there?")))
+                }
+            }
+        }
+    }
+
+    private func recordDirection(_ plan: CalibrationPlan) {
+        guard let orientation = directionOrientation, let done = directionDone else { return }
+        let rec = MicRecorder()
+        do {
+            try rec.start(stereoOrientation: orientation)
+        } catch {
+            directionDone = nil
+            send(.calibrationFailed(planID: plan.id, reason: error.localizedDescription))
+            done(.failure(error))
+            return
+        }
+        recorder = rec
+        send(.recordingStarted(planID: plan.id))
+        UIApplication.shared.isIdleTimerDisabled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + plan.recordDuration + 0.3) { [weak self] in
+            guard let self else { return }
+            let (l, r) = rec.stopStereo()
+            self.recorder = nil
+            let sr = rec.sampleRate
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = Result { (planID: plan.id, cues: try CalibrationAnalyzer.directionCues(left: l, right: r, sampleRate: sr, plan: plan)) }
+                DispatchQueue.main.async {
+                    self.directionDone = nil
+                    if case .failure(let e) = result {
+                        self.send(.calibrationFailed(planID: plan.id, reason: e.localizedDescription))
+                    }
+                    done(result)
+                }
             }
         }
     }

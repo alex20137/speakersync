@@ -668,7 +668,11 @@ final class AppModel: ObservableObject {
 
     // MARK: Calibration
 
-    func beginCalibration(verify: Bool, phone: LineConnection<ClientMessage>?) {
+    func beginCalibration(verify: Bool, phone: LineConnection<ClientMessage>?, direction: Bool = false) {
+        if direction && !running {
+            phone?.send(ServerMessage.error("Start SpeakerSync on the Mac first."))
+            return
+        }
         if !running {
             pendingCalibration = (verify, phone)
             if !starting { start() }
@@ -683,8 +687,14 @@ final class AppModel: ObservableObject {
         }
         let names = activeUIDs.map { uid in engine.slots.first { $0.uid == uid }?.name ?? uid }
         var plan = CalibrationPlan(id: UUID(), slotIDs: activeUIDs, slotNames: names, useCurrentDelays: verify)
-        // Full setup: a sweep per speaker for tone matching and the bass crossover/level.
-        if !verify && (tone.on || tone.autoBass) { plan.sweepDuration = 1.5 }
+        if direction {
+            // Short pass the phone records in stereo to hear which way each speaker is.
+            plan.direction = true
+            plan.reps = 3
+        } else if !verify && (tone.on || tone.autoBass) {
+            // Full setup: a sweep per speaker for tone matching and the bass crossover/level.
+            plan.sweepDuration = 1.5
+        }
         stopSurroundCheck()
         currentPlan = plan
         planFromPhone = phone != nil
@@ -864,6 +874,14 @@ final class AppModel: ObservableObject {
             applyCalibration(r)
         case .calibrationFailed(_, let reason):
             calibPhase = .failed(reason)
+        case .startDirectionPass:
+            beginCalibration(verify: false, phone: conn, direction: true)
+        case .directionPassDone(let id, let heading, let cues):
+            for c in cues {
+                let name = engine.slots.first { $0.uid == c.slotID }?.name ?? c.slotID
+                Self.log.notice("direction \(name, privacy: .public): itd \(c.itdMs ?? .nan) ms, ild \(c.ildDB ?? .nan) dB, heading \(heading)")
+            }
+            if currentPlan?.id == id { calibPhase = calibratedSet.isEmpty ? .idle : .done }
         case .setTrim(let id, let ms):
             configs[id]?.trimMs = max(-400, min(400, ms))
         case .setGain(let id, let db):

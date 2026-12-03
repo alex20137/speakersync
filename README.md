@@ -29,7 +29,9 @@ an AV receiver would.
 - **Surround check:** receiver-style test noise around you, with per-speaker level trims.
 - **Video lip-sync:** players see the true total delay, so the picture waits for the sound.
 - **10-band equalizer**, per-speaker level, bass and nudge, level matching.
-- **iPhone remote:** calibrate from your seat, point at each speaker to place it, adjust anything.
+- **Automatic speaker positions:** the iPhone's stereo microphones hear which way each speaker is, from
+  two short recordings at your seat (like Sony's D.C.A.C. calibration mic). No pointing, no tape measure.
+- **iPhone remote:** one-tap setup from your seat, surround check, adjust anything.
 
 ### Why this exists
 
@@ -165,6 +167,27 @@ that speaker to its average delay and shows a yellow warning instead of failing.
 Chirps and sweeps play at 40% of SpeakerSync's volume (−34 to −6 dBFS), so they stay reasonable for
 neighbours and don't overload a nearby mic.
 
+## Automatic speaker positions
+
+A receiver knows which speaker is where from the jack it's plugged into. SpeakerSync doesn't, so it
+finds out the way Sony's two-capsule calibration mic does: by listening with two microphones.
+
+1. Right after calibrating, the phone asks you to hold it sideways, screen facing you, like filming the
+   front of the room. When it's held still it records the chirps in **stereo** by itself.
+2. It asks you to turn about a quarter to your right (it shows the angle) and records again.
+
+For each speaker the analyzer measures the **interaural time difference** (ITD): how much earlier the
+chirp reaches one microphone than the other, from the matched-filter envelope peaks (I/Q chirps,
+sub-sample), median over the repetitions. One recording gives `K·sin θ`, which can't tell front from
+back; the turned one gives `K·sin(θ − α)` with α from the phone's motion sensors. Together:
+
+```
+θ = atan2(ITD₁, (ITD₁·cos α − ITD₂) / sin α)
+```
+
+The mic spacing K cancels out, so it works on any iPhone with stereo recording. The Mac's map is set
+to the result (rounded to 5°) and the upmixer follows.
+
 ## Surround check
 
 Like a receiver's test tones: noise plays on each speaker in turn, every 2 seconds, through that
@@ -232,21 +255,19 @@ Allow Local Network and Microphone when it asks.
 ## Using it
 
 1. Pair the JBL Go 4 and Spark Mini with the Mac (System Settings › Bluetooth).
-2. Turn them on in SpeakerSync, drag each one on the map to where it really sits, and press **Start**.
-3. Sit in your listening spot with the iPhone app open → **Place speakers by pointing**: hold the
-   phone flat like a compass, point it at the front, then at each speaker while it hisses. The phone's
-   motion sensors give each direction and the Mac's map is set for you. (One microphone can't tell
-   directions apart, so this uses the phone's heading instead.)
-4. Then **Calibrate** (about 23 s with three speakers, keep quiet). It sets timing, loudness, tone and the bass speaker.
-   No iPhone? Use **Calibrate** under "Or use this Mac's microphone".
-5. Run **Surround check** and even out any speaker that sounds louder or quieter.
-6. Fine-tune timing by ear with **Nudge** (ms), or run **Verify & fine-tune**.
+2. Turn them on in SpeakerSync and press **Start**.
+3. Sit in your listening spot with the iPhone app open → **Calibrate** (about 23 s with three speakers,
+   keep quiet). It sets timing, loudness, tone and the bass speaker, then goes straight on to
+   **Find speaker positions**: hold the phone sideways, then turn a quarter right; it records by itself.
+   No iPhone? Use **Calibrate** under "Or use this Mac's microphone" and drag the speakers on the map.
+4. Run **Surround check** and even out any speaker that sounds louder or quieter.
+5. Fine-tune timing by ear with **Nudge** (ms), or run **Verify & fine-tune**.
    The ((·)) button plays noise on one speaker so you can tell them apart.
 
 ## Tests
 
 ```bash
-./Tests/run-analyzer-test.sh   # calibration: offsets within 0.1 ms, drifting speakers, tone response within 0.3 dB
+./Tests/run-analyzer-test.sh   # calibration: offsets within 0.1 ms, drifting speakers, tone response within 0.3 dB, speaker directions
 ./Tests/run-render-test.sh     # renderer: delays, 3D steering, 7.1 routing, EQ, bass, tone EQ, test noise, sweeps
 ```
 
@@ -255,7 +276,7 @@ Allow Local Network and Microphone when it asks.
 ```
 Shared/   protocol, chirp + matched-filter analyzer, mic recorder (both apps)
 Mac/      CoreAudio engine (aggregate + tap + IOProc), real-time mixer, SwiftUI UI, Bonjour server
-iOS/      Remote: Bonjour discovery, calibration recording, point-to-place, per-speaker trim
+iOS/      Remote: Bonjour discovery, calibration recording, automatic positions, surround check
 Config/   Info.plists, signing (Signing.xcconfig + your git-ignored Local.xcconfig)
 Tests/    offline analyzer and renderer tests (no sound)
 ```

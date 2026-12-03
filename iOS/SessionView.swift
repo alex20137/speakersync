@@ -2,33 +2,30 @@ import SwiftUI
 
 struct SessionView: View {
     @EnvironmentObject var model: RemoteModel
-    @State private var placing = false
+    @State private var finding = false
     @State private var checking = false
 
     var body: some View {
         NavigationStack {
             List {
-                if let st = model.state, !st.slots.isEmpty {
-                    Section {
-                        Button {
-                            placing = true
-                        } label: {
-                            Label("Place speakers by pointing", systemImage: "location.north.circle")
-                                .font(.headline)
-                        }
-                    } footer: {
-                        Text("Step 1: from your seat, point the phone at each speaker while it plays. The Mac's map is set for you.")
-                    }
-                    .sheet(isPresented: $placing) {
-                        PlaceSpeakersView(slots: st.slots)
-                            .environmentObject(model)
-                    }
-                }
-
                 Section {
                     CalibrateCard()
                 } footer: {
-                    Text("Step 2: sit where you normally listen, hold the phone at ear height and keep the room quiet. Each speaker plays a few chirps and a sweep in turn. That sets timing, loudness, tone matching and the bass speaker in one go.")
+                    Text("Step 1: sit where you normally listen, hold the phone at ear height and keep the room quiet. Each speaker plays a few chirps and a sweep in turn. That sets timing, loudness, tone matching and the bass speaker in one go, then finds where each speaker is.")
+                }
+
+                if let st = model.state, st.slots.count >= 2 {
+                    Section {
+                        Button {
+                            finding = true
+                        } label: {
+                            Label("Find speaker positions", systemImage: "scope")
+                                .font(.headline)
+                        }
+                        .disabled(!st.running)
+                    } footer: {
+                        Text("Step 2 (starts by itself after calibrating): hold the phone sideways like filming the front, then turn a quarter to your right. Its microphones hear which way each speaker is.")
+                    }
                 }
 
                 if let st = model.state, st.slots.count >= 2 {
@@ -101,6 +98,17 @@ struct SessionView: View {
                         }
                         MasterSlider(db: s.masterDB)
                     }
+                }
+            }
+            .sheet(isPresented: $finding) {
+                FindPositionsView()
+                    .environmentObject(model)
+            }
+            .onChange(of: model.calib) { old, new in
+                // Like a receiver's setup: right after a full calibration, go on to the positions.
+                if old == .sent, new == .applied, model.calibIsFull,
+                   let st = model.state, st.slots.count >= 2, st.running {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { finding = true }
                 }
             }
             .navigationTitle(model.connectedName ?? "SpeakerSync")
