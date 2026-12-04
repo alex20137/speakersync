@@ -41,6 +41,7 @@ final class MicRecorder {
         isStereo = false
         if let orientation = stereoOrientation {
             // Stereo capture needs the normal mode; .measurement only offers one mic.
+            // Activate the session first so built-in mic data sources and polar patterns apply.
             try session.setCategory(.record, mode: .default, options: [])
             try session.setActive(true)
             guard let mic = session.availableInputs?.first(where: { $0.portType == .builtInMic }),

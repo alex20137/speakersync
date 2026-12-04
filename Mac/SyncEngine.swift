@@ -4,6 +4,162 @@ import AudioToolbox
 import AVFoundation
 import os
 
+/// C-compatible IOProc callback invoked directly on CoreAudio's real-time audio thread.
+/// Uses an unretained raw pointer to `RenderState` so there is zero Swift closure allocation
+/// or ARC retain/release traffic on the real-time thread.
+private func syncEngineIOProc(
+    _ inDevice: AudioObjectID,
+    _ inNow: UnsafePointer<AudioTimeStamp>,
+    _ inInputData: UnsafePointer<AudioBufferList>,
+    _ inInputTime: UnsafePointer<AudioTimeStamp>,
+    _ outOutputData: UnsafeMutablePointer<AudioBufferList>,
+    _ inOutputTime: UnsafePointer<AudioTimeStamp>,
+    _ inClientData: UnsafeMutableRawPointer?
+) -> OSStatus {
+    guard let ptr = inClientData else { return noErr }
+    Unmanaged<RenderState>.fromOpaque(ptr).takeUnretainedValue().render(inInputData, outOutputData)
+    return noErr
+}
+
+/// Bridge to the optional native CoreAudio HAL driver (`Driver/SpeakerSyncDriver.c`,
+/// installed at `/Library/Audio/Plug-Ins/HAL/SpeakerSync.driver`).
+///
+/// When installed, `"SpeakerSync"` provides a single 16-channel virtual loopback device with:
+/// - Switchable 2.0 / 5.1 / 7.1 / 7.1.4 Dolby Atmos preferred channel layout (`'ssly'`)
+/// - Dynamic Output-scope lip-sync latency (`'sslt'`) with 0-frame Input-scope loopback delay
+/// - Telemetry-only master Output Volume & Mute controls enabling native macOS keyboard keys & HUD
+enum SpeakerSyncDriver {
+    static let uid = "com.speakersync.driver"
+    /// Custom property: CFPropertyList (CFNumber SInt32) output latency in frames.
+    static let latencySelector: AudioObjectPropertySelector = 0x7373_6C74 // 'sslt'
+    /// Custom property: CFString ("2.0", "5.1", "7.1", "7.1.4").
+    static let layoutSelector: AudioObjectPropertySelector = 0x7373_6C79  // 'ssly'
+
+    static var deviceID: AudioObjectID? { CA.device(forUID: uid) }
+    static var isInstalled: Bool { deviceID != nil }
+
+    @discardableResult
+    static func setOutputLatency(frames: Int) -> Bool {
+        guard let dev = deviceID else { return false }
+        let clamped = Int32(clamping: max(0, frames))
+        let num = NSNumber(value: clamped)
+        var ref: Unmanaged<CFNumber> = Unmanaged.passUnretained(num as CFNumber)
+        var addr = CA.addr(latencySelector)
+        return withUnsafePointer(to: &ref) {
+            AudioObjectSetPropertyData(dev, &addr, 0, nil, UInt32(MemoryLayout<Unmanaged<CFNumber>>.size), $0)
+        } == noErr
+    }
+
+    static func outputLatencyFrames() -> Int {
+        guard let dev = deviceID else { return 0 }
+        return Int(CA.value(dev, CA.addr(kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput), UInt32(0)))
+    }
+
+    @discardableResult
+    static func setLayout(_ layout: String) -> Bool {
+        guard let dev = deviceID else { return false }
+        var ref: Unmanaged<CFString> = Unmanaged.passUnretained(layout as CFString)
+        var addr = CA.addr(layoutSelector)
+        return withUnsafePointer(to: &ref) {
+            AudioObjectSetPropertyData(dev, &addr, 0, nil, UInt32(MemoryLayout<Unmanaged<CFString>>.size), $0)
+        } == noErr
+    }
+
+    @discardableResult
+    static func setLayout(_ format: SurroundFormat) -> Bool {
+        setLayout(format.rawValue)
+    }
+
+    static func layout() -> String? {
+        guard let dev = deviceID else { return nil }
+        return CA.string(dev, CA.addr(layoutSelector))
+    }
+
+    static func volumeScalar() -> Float? {
+        guard let dev = deviceID else { return nil }
+        var addr = CA.addr(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput)
+        guard AudioObjectHasProperty(dev, &addr) else { return nil }
+        return CA.value(dev, addr, Float32(1.0))
+    }
+
+    @discardableResult
+    static func setVolumeScalar(_ scalar: Float) -> Bool {
+        guard let dev = deviceID else { return false }
+        let clamped = Float32(max(0, min(1, scalar)))
+        return CA.set(dev, CA.addr(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput), clamped) == noErr
+    }
+
+    static func volumeDB() -> Float? {
+        guard let dev = deviceID else { return nil }
+        var addr = CA.addr(kAudioDevicePropertyVolumeDecibels, kAudioObjectPropertyScopeOutput)
+        guard AudioObjectHasProperty(dev, &addr) else { return nil }
+        return CA.value(dev, addr, Float32(0.0))
+    }
+
+    @discardableResult
+    static func setVolumeDB(_ db: Float) -> Bool {
+        guard let dev = deviceID else { return false }
+        return CA.set(dev, CA.addr(kAudioDevicePropertyVolumeDecibels, kAudioObjectPropertyScopeOutput), Float32(db)) == noErr
+    }
+
+    static func isMuted() -> Bool? {
+        guard let dev = deviceID else { return nil }
+        var addr = CA.addr(kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput)
+        guard AudioObjectHasProperty(dev, &addr) else { return nil }
+        return CA.value(dev, addr, UInt32(0)) != 0
+    }
+
+    @discardableResult
+    static func setMuted(_ muted: Bool) -> Bool {
+        guard let dev = deviceID else { return false }
+        return CA.set(dev, CA.addr(kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput), UInt32(muted ? 1 : 0)) == noErr
+    }
+
+    final class VolumeObserver {
+        private let deviceID: AudioObjectID
+        private let queue: DispatchQueue
+        private var entries: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+
+        fileprivate init(deviceID: AudioObjectID, queue: DispatchQueue,
+                         onChange: @escaping (_ volumeDB: Float, _ muted: Bool) -> Void) {
+            self.deviceID = deviceID
+            self.queue = queue
+            let selectors: [AudioObjectPropertySelector] = [
+                kAudioDevicePropertyVolumeScalar,
+                kAudioDevicePropertyVolumeDecibels,
+                kAudioDevicePropertyMute,
+            ]
+            for sel in selectors {
+                var addr = CA.addr(sel, kAudioObjectPropertyScopeOutput)
+                guard AudioObjectHasProperty(deviceID, &addr) else { continue }
+                let block: AudioObjectPropertyListenerBlock = { _, _ in
+                    let db = SpeakerSyncDriver.volumeDB() ?? 0
+                    let muted = SpeakerSyncDriver.isMuted() ?? false
+                    onChange(db, muted)
+                }
+                if AudioObjectAddPropertyListenerBlock(deviceID, &addr, queue, block) == noErr {
+                    entries.append((addr, block))
+                }
+            }
+        }
+
+        func invalidate() {
+            for (var addr, block) in entries {
+                AudioObjectRemovePropertyListenerBlock(deviceID, &addr, queue, block)
+            }
+            entries.removeAll()
+        }
+
+        deinit { invalidate() }
+    }
+
+    static func observeVolume(queue: DispatchQueue = .main,
+                              onChange: @escaping (_ volumeDB: Float, _ muted: Bool) -> Void) -> VolumeObserver? {
+        guard let dev = deviceID else { return nil }
+        return VolumeObserver(deviceID: dev, queue: queue, onChange: onChange)
+    }
+}
+
 /// Builds one private aggregate device containing every selected speaker (plus, optionally,
 /// a process tap that captures system audio), and drives it with a single IOProc.
 ///
@@ -19,7 +175,7 @@ final class SyncEngine {
         case none
         case system
         case process(AudioObjectID)
-        /// Read discrete channels from another device's input (e.g. BlackHole set up as 7.1.4).
+        /// Read discrete channels from another device's input (e.g. BlackHole or SpeakerSync.driver 7.1.4).
         case device(String)
     }
 
@@ -39,7 +195,12 @@ final class SyncEngine {
     private(set) var ioBufferFrames = 512
     /// Called on the main queue if the clock device's sample rate changes while running.
     var onRateChange: (() -> Void)?
+    /// Called on the main queue if an active Bluetooth speaker's CoreAudio-reported output latency changes
+    /// (device UID, new total output latency in ms).
+    var onLatencyChange: ((String, Double) -> Void)?
     private var rateListener: (AudioObjectID, AudioObjectPropertyListenerBlock)?
+    private var latencyListeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+    private var lastReportedLatencyMs: [String: Double] = [:]
     var isRunning: Bool { procID != nil }
 
     deinit { stop() }
@@ -50,14 +211,17 @@ final class SyncEngine {
         let slots = Array(requested.prefix(RenderState.maxSlots))
         // Never let a Bluetooth speaker be the clock if anything wired/built-in is available:
         // Bluetooth clocks are derived from radio packet timing and wobble.
-        let requested = slots.first { $0.uid == clockUID }
-        let clock = (requested.map { !$0.isBluetooth } == true ? requested : nil)
-            ?? slots.first { $0.isBuiltIn } ?? slots.first { !$0.isBluetooth } ?? requested ?? slots[0]
+        let requestedClock = slots.first { $0.uid == clockUID }
+        let clock = (requestedClock.map { !$0.isBluetooth } == true ? requestedClock : nil)
+            ?? slots.first { $0.isBuiltIn } ?? slots.first { !$0.isBluetooth } ?? requestedClock ?? slots[0]
         clockName = clock.name
 
         // 1. Common sample rate (aggregates are happiest when every sub-device runs at the same rate).
         let rate = Self.chooseRate(slots, clock: clock)
         for d in slots { CA.setNominalRate(d.objectID, rate) }
+        if case .device(let uid) = capture, let sdev = CA.device(forUID: uid) {
+            CA.setNominalRate(sdev, rate)
+        }
         for _ in 0..<40 where slots.contains(where: { abs(CA.nominalRate($0.objectID) - rate) > 1 && $0.availableRates.contains(rate) }) {
             Thread.sleep(forTimeInterval: 0.05)
         }
@@ -97,14 +261,25 @@ final class SyncEngine {
         }
 
         // 3. Private aggregate device: clock speaker first, others drift-compensated.
+        // Bluetooth subdevices use HighQuality (instead of MaxQuality) to reduce HAL SRC filter
+        // length and CPU spikes on high-drift BT clocks without audible loss over A2DP.
         let ordered = [clock] + slots.filter { $0.uid != clock.uid }
         var subs: [[String: Any]] = ordered.map { d in
-            [kAudioSubDeviceUIDKey: d.uid,
-             kAudioSubDeviceDriftCompensationKey: d.uid == clock.uid ? 0 : 1,
-             kAudioSubDeviceDriftCompensationQualityKey: kAudioAggregateDriftCompensationMaxQuality]
+            let quality = d.isBluetooth
+                ? kAudioAggregateDriftCompensationHighQuality
+                : kAudioAggregateDriftCompensationMaxQuality
+            return [
+                kAudioSubDeviceUIDKey: d.uid,
+                kAudioSubDeviceDriftCompensationKey: d.uid == clock.uid ? 0 : 1,
+                kAudioSubDeviceDriftCompensationQualityKey: quality,
+            ]
         }
         if let surroundUID, !ordered.contains(where: { $0.uid == surroundUID }) {
-            subs.append([kAudioSubDeviceUIDKey: surroundUID, kAudioSubDeviceDriftCompensationKey: 1])
+            subs.append([
+                kAudioSubDeviceUIDKey: surroundUID,
+                kAudioSubDeviceDriftCompensationKey: 1,
+                kAudioSubDeviceDriftCompensationQualityKey: kAudioAggregateDriftCompensationMediumQuality,
+            ])
         }
         let expectedSubs = subs.count
         var desc: [String: Any] = [
@@ -117,8 +292,11 @@ final class SyncEngine {
         ]
         if let tapUUID {
             desc[kAudioAggregateDeviceTapAutoStartKey] = 1
-            desc[kAudioAggregateDeviceTapListKey] = [[kAudioSubTapUIDKey: tapUUID,
-                                                      kAudioSubTapDriftCompensationKey: 1]]
+            desc[kAudioAggregateDeviceTapListKey] = [[
+                kAudioSubTapUIDKey: tapUUID,
+                kAudioSubTapDriftCompensationKey: 1,
+                kAudioSubTapDriftCompensationQualityKey: kAudioAggregateDriftCompensationMediumQuality,
+            ]]
         }
         var agg = AudioObjectID(kAudioObjectUnknown)
         let aggErr = AudioHardwareCreateAggregateDevice(desc as CFDictionary, &agg)
@@ -183,12 +361,9 @@ final class SyncEngine {
         let missing = slots.indices.filter { !mapped.contains($0) }.map { slots[$0].name }
         self.slots = slots
 
-        // 5. IOProc on the aggregate.
-        let rs = self.rs
+        // 5. C-function IOProc on the aggregate (zero Swift closure / ARC on CoreAudio's RT thread).
         var pid: AudioDeviceIOProcID?
-        let ioErr = AudioDeviceCreateIOProcIDWithBlock(&pid, agg, nil) { _, inData, _, outData, _ in
-            rs.render(inData, outData)
-        }
+        let ioErr = AudioDeviceCreateIOProcID(agg, syncEngineIOProc, Unmanaged.passUnretained(rs).toOpaque(), &pid)
         guard ioErr == noErr, let pid else {
             stop()
             throw EngineError(message: "Couldn't create the audio callback (error \(ioErr)).")
@@ -196,7 +371,7 @@ final class SyncEngine {
         procID = pid
 
         // Don't open speaker microphones (that would force Bluetooth speakers into low-quality
-        // hands-free mode). Only the tap's input stream stays on.
+        // hands-free mode). Only the tap's or surround device's input stream stays on.
         let totalInputs = CA.ids(agg, CA.addr(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput)).count
         if totalInputs > 0 {
             Self.setInputStreamUsage(agg, pid, (0..<totalInputs).map {
@@ -204,6 +379,19 @@ final class SyncEngine {
             })
         }
 
+        let hasBluetooth = slots.contains(where: \.isBluetooth)
+        if hasBluetooth {
+            // Give Bluetooth A2DP + drift-compensation resampling a 1024-frame (~21-23 ms) buffer
+            // instead of 512 frames (~11 ms) to prevent packet-boundary underruns / crackling.
+            let ranges = CA.array(agg, CA.addr(kAudioDevicePropertyBufferFrameSizeRange, kAudioObjectPropertyScopeOutput), zero: AudioValueRange())
+            let wanted: Double = 1024
+            if let r = ranges.first {
+                let clamped = UInt32(max(r.mMinimum, min(r.mMaximum, wanted)))
+                CA.set(agg, CA.addr(kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeOutput), clamped)
+            } else {
+                CA.set(agg, CA.addr(kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeOutput), UInt32(1024))
+            }
+        }
         let startErr = AudioDeviceStart(agg, pid)
         ioBufferFrames = Int(CA.value(agg, CA.addr(kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeOutput), UInt32(512)))
         Self.log.notice("""
@@ -221,19 +409,13 @@ final class SyncEngine {
         if clockRate > 0 && abs(clockRate - sampleRate) > 1 {
             Self.log.notice("rate changed under us (\(self.sampleRate) -> \(clockRate))")
             sampleRate = clockRate
+            rs.updateSampleRate(clockRate)
         }
-        var rateAddr = CA.addr(kAudioDevicePropertyNominalSampleRate)
-        let clockID = clock.objectID
-        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            guard let self else { return }
-            let r = CA.nominalRate(clockID)
-            if r > 0 && abs(r - self.sampleRate) > 1 {
-                self.sampleRate = r
-                self.onRateChange?()
-            }
-        }
-        if AudioObjectAddPropertyListenerBlock(clockID, &rateAddr, .main, listener) == noErr {
-            rateListener = (clockID, listener)
+        logSubdeviceDiagnostics(slots)
+        installClockRateListener(clockID: clock.objectID)
+        installBluetoothLatencyListeners(slots)
+        if let hfpTrap = Self.defaultInputIsBluetoothOutput(slots.map(\.uid)) {
+            Self.log.warning("default input device is active Bluetooth output \(hfpTrap, privacy: .public) (HFP mic trap risk)")
         }
         if !missing.isEmpty {
             Self.log.error("not mapped: \(missing, privacy: .public)")
@@ -246,6 +428,11 @@ final class SyncEngine {
             AudioObjectRemovePropertyListenerBlock(dev, &a, .main, block)
             rateListener = nil
         }
+        for (obj, var addr, block) in latencyListeners {
+            AudioObjectRemovePropertyListenerBlock(obj, &addr, .main, block)
+        }
+        latencyListeners.removeAll()
+        lastReportedLatencyMs.removeAll()
         if let p = procID {
             AudioDeviceStop(aggregateID, p)
             AudioDeviceDestroyIOProcID(aggregateID, p)
@@ -266,14 +453,128 @@ final class SyncEngine {
         rs.startCalibration(slotOrder: order, plan: plan, leadFrames: Int(plan.preroll * sampleRate))
     }
 
+    // MARK: Listeners & Diagnostics
+
+    private func installClockRateListener(clockID: AudioObjectID) {
+        var rateAddr = CA.addr(kAudioDevicePropertyNominalSampleRate)
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            let r = CA.nominalRate(clockID)
+            if r > 0 && abs(r - self.sampleRate) > 1 {
+                self.sampleRate = r
+                self.rs.updateSampleRate(r)
+                self.onRateChange?()
+            }
+        }
+        if AudioObjectAddPropertyListenerBlock(clockID, &rateAddr, .main, listener) == noErr {
+            rateListener = (clockID, listener)
+        }
+    }
+
+    private func installBluetoothLatencyListeners(_ slots: [AudioDeviceInfo]) {
+        for d in slots where d.isBluetooth {
+            let devID = d.objectID
+            let uid = d.uid
+            let name = d.name
+            let initialRate = CA.nominalRate(devID)
+            let initialMs = initialRate > 0 ? Double(CA.outputLatencyFrames(devID)) / initialRate * 1000 : d.latencyMs
+            lastReportedLatencyMs[uid] = initialMs
+
+            func makeBlock() -> AudioObjectPropertyListenerBlock {
+                { [weak self] _, _ in
+                    guard let self else { return }
+                    let r = CA.nominalRate(devID)
+                    let rate = r > 0 ? r : self.sampleRate
+                    guard rate > 0 else { return }
+                    let ms = Double(CA.outputLatencyFrames(devID)) / rate * 1000
+                    let prev = self.lastReportedLatencyMs[uid] ?? ms
+                    guard abs(ms - prev) > 0.1 else { return }
+                    self.lastReportedLatencyMs[uid] = ms
+                    Self.log.notice("BT latency change on \(name, privacy: .public): \(prev, format: .fixed(precision: 1)) -> \(ms, format: .fixed(precision: 1)) ms")
+                    self.onLatencyChange?(uid, ms)
+                }
+            }
+
+            let deviceAddrs = [
+                CA.addr(kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput),
+                CA.addr(kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput),
+            ]
+            for var addr in deviceAddrs {
+                let block = makeBlock()
+                if AudioObjectAddPropertyListenerBlock(devID, &addr, .main, block) == noErr {
+                    latencyListeners.append((devID, addr, block))
+                }
+            }
+            for streamID in CA.ids(devID, CA.addr(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput)) {
+                var addr = CA.addr(kAudioStreamPropertyLatency)
+                let block = makeBlock()
+                if AudioObjectAddPropertyListenerBlock(streamID, &addr, .main, block) == noErr {
+                    latencyListeners.append((streamID, addr, block))
+                }
+            }
+        }
+    }
+
+    private func logSubdeviceDiagnostics(_ slots: [AudioDeviceInfo]) {
+        let out = kAudioObjectPropertyScopeOutput
+        for d in slots {
+            let dev = d.objectID
+            let rate = CA.nominalRate(dev)
+            let buf = CA.value(dev, CA.addr(kAudioDevicePropertyBufferFrameSize, out), UInt32(0))
+            let safety = CA.value(dev, CA.addr(kAudioDevicePropertySafetyOffset, out), UInt32(0))
+            let totalFrames = CA.outputLatencyFrames(dev)
+            let ms = rate > 0 ? Double(totalFrames) / rate * 1000 : 0
+            Self.log.notice("""
+                subdevice \(d.name, privacy: .public) [bt=\(d.isBluetooth)]: \
+                rate \(rate, format: .fixed(precision: 0)) Hz, buf \(buf), safety \(safety), \
+                totalLatency \(totalFrames)f (\(ms, format: .fixed(precision: 1)) ms)
+                """)
+        }
+    }
+
     // MARK: Helpers
 
+    /// Picks a common sample rate across all speakers. When Bluetooth speakers are active and all of
+    /// them natively run at 44.1 kHz (and wired speakers support 44.1 kHz), prefers 44.1 kHz to
+    /// eliminate a second real-time resampling stage inside `coreaudiod`'s Bluetooth A2DP encoder.
     static func chooseRate(_ slots: [AudioDeviceInfo], clock: AudioDeviceInfo) -> Double {
+        let btSlots = slots.filter(\.isBluetooth)
+        if !btSlots.isEmpty,
+           btSlots.allSatisfy({ abs($0.nominalRate - 44100.0) < 1.0 }),
+           slots.allSatisfy({ $0.availableRates.isEmpty || $0.availableRates.contains(44100.0) }) {
+            return 44100.0
+        }
         for r in [48000.0, 44100.0] where slots.allSatisfy({ $0.availableRates.isEmpty || $0.availableRates.contains(r) }) {
             return r
         }
         // Bluetooth devices usually only offer one rate; follow the first one.
-        return slots.first { $0.isBluetooth }?.nominalRate ?? clock.nominalRate
+        return btSlots.first?.nominalRate ?? clock.nominalRate
+    }
+
+    /// Returns the speaker's name if macOS's default input device is one of our active Bluetooth
+    /// output speakers (opening its microphone drops A2DP stereo into 16 kHz mono HFP/SCO).
+    static func defaultInputIsBluetoothOutput(_ activeUIDs: [String]) -> String? {
+        guard !activeUIDs.isEmpty else { return nil }
+        let inDev = CA.value(CA.system, CA.addr(kAudioHardwarePropertyDefaultInputDevice), AudioObjectID(kAudioObjectUnknown))
+        guard inDev != AudioObjectID(kAudioObjectUnknown) else { return nil }
+        let transport = CA.value(inDev, CA.addr(kAudioDevicePropertyTransportType), UInt32(0))
+        guard transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE else {
+            return nil
+        }
+        let inUID = CA.uid(inDev) ?? ""
+        let inBase = bluetoothBaseUID(inUID)
+        let activeBases = Set(activeUIDs.map(bluetoothBaseUID))
+        if activeUIDs.contains(inUID) || (!inBase.isEmpty && activeBases.contains(inBase)) {
+            return CA.string(inDev, CA.addr(kAudioObjectPropertyName)) ?? inUID
+        }
+        return nil
+    }
+
+    private static func bluetoothBaseUID(_ uid: String) -> String {
+        for suffix in [":input", ":output"] where uid.hasSuffix(suffix) {
+            return String(uid.dropLast(suffix.count))
+        }
+        return uid
     }
 
     private static func setInputStreamUsage(_ dev: AudioObjectID, _ proc: AudioDeviceIOProcID, _ on: [Bool]) {

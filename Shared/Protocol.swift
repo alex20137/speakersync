@@ -68,7 +68,7 @@ enum UpmixMode: String, Codable, CaseIterable, Identifiable {
 }
 
 struct UpmixSettings: Codable, Equatable {
-    var mode: UpmixMode = .stereo
+    var mode: UpmixMode = .surround
     /// Where hard-left/right sounds land, in degrees. > 90 wraps the stage around you (like "Panorama").
     var stageWidth: Double = 55
     /// Ambience level for speakers at the sides / behind you (0...1.5).
@@ -92,7 +92,24 @@ struct SlotInfo: Codable, Identifiable, Equatable {
     var gainDB: Double
     var muted: Bool
     var reportedLatencyMs: Double
-    var totalDelayMs: Double { max(0, alignMs + trimMs) }
+    /// Actual delay applied after shifting for any negative nudges (optional for older peers).
+    var effectiveDelayMs: Double? = nil
+    /// Whether this speaker is currently enabled in the Mac app (nil = true for older peers).
+    var enabled: Bool? = true
+    /// Per-speaker low-shelf bass EQ (dB).
+    var bassDB: Double? = nil
+    /// Legacy 9-band tone-matching EQ gains (dB).
+    var toneDB: [Double]? = nil
+    /// Schroeder-aware parametric Room EQ bands.
+    var toneFilters: [ParametricBand]? = nil
+    /// Last measured 1/3-octave frequency response (`ToneMatch.analysisBands`).
+    var responseDB: [Double?]? = nil
+    /// True when this Bluetooth speaker temporarily dropped and SpeakerSync is waiting to rejoin it.
+    var detached: Bool? = false
+
+    var isEnabled: Bool { enabled ?? true }
+    var isDetached: Bool { detached ?? false }
+    var totalDelayMs: Double { effectiveDelayMs ?? max(0, alignMs + trimMs) }
     var positionName: String { Placement.name(for: azimuth) }
 }
 
@@ -106,6 +123,45 @@ struct SessionState: Codable, Equatable {
     var upmix: UpmixSettings
     var orbitTest: Bool
     var slots: [SlotInfo]
+
+    // Extended AV-receiver state (all optional for backward compatibility with older peers).
+    var masterMuted: Bool? = nil
+    var bypassMode: BypassMode? = nil
+    var eq: EQSettings? = nil
+    var bass: BassSettings? = nil
+    var tone: ToneSettings? = nil
+    var upmixPreset: UpmixPreset? = nil
+    var lipSyncOn: Bool? = nil
+    var videoDelayMs: Double? = nil
+    var videoAdjustMs: Double? = nil
+    var sourceID: String? = nil
+    var availableSources: [SourceOption]? = nil
+    var surroundFormatRaw: String? = nil
+    var profiles: [RoomProfileSummary]? = nil
+    var activeProfileID: UUID? = nil
+    var resyncPrompt: String? = nil
+    var activeTest: TestMode? = nil
+    var filePlaying: Bool? = nil
+    var hfpMicWarning: String? = nil
+    var autoLevel: AutoLevelSettings? = nil
+}
+
+/// Lightweight 12 Hz live telemetry pushed to subscribed iOS remotes while in foreground.
+struct MeterSnapshot: Codable, Equatable {
+    var input: Float
+    var slots: [String: Float]
+    var inChannels: [Float]? = nil
+    var discrete: Bool = false
+    var orbitAzimuth: Float? = nil
+    var testChannelIndex: Int? = nil
+    var testChannelAzimuth: Float? = nil
+    /// 36 angular bins (10° each) quantized to 0...255 for compact JSON transport.
+    var radarDirect: [UInt8]? = nil
+    var radarAmbience: UInt8? = nil
+    var radarSub: UInt8? = nil
+    var autoLevelGainDB: Float? = nil
+    var limiterGainReductionDB: Float? = nil
+    var autoLevelLUFS: Float? = nil
 }
 
 /// The chirp sequence the Mac will play. The phone (or Mac mic) records it and
@@ -157,10 +213,16 @@ struct SlotMeasurement: Codable, Identifiable, Equatable {
     /// Frequency response at the microphone, dB per `ToneMatch.analysisBands` band (nil = below the
     /// noise). Relative: only its shape matters. nil when no sweep was played.
     var responseDB: [Double?]? = nil
+    /// Downsampled Energy-Time Curve (ETC) in dB (0 to −60 dB) around the direct RIR peak.
+    var impulseEnvelope: [Double]? = nil
+    /// Per-repetition chirp arrival offsets (ms) relative to expected cadence, revealing BT clock drift.
+    var repOffsetsMs: [Double]? = nil
+    /// Summary bass harmonic distortion (%) across 50–160 Hz from Farina ESS deconvolution.
+    var thdBassPct: Double? = nil
 
     var statusSymbol: String { !ok ? "xmark.octagon.fill" : driftMsPerSec != nil ? "exclamationmark.triangle.fill" : "checkmark.circle.fill" }
     var driftNote: String? {
-        driftMsPerSec.map { String(format: "%@'s own clock runs off: its delay slid %.1f ms per second while measuring, then jumps back. It's set to its average, so it drifts a little around the others. Bluetooth gives the Mac no way to correct that.", name, abs($0)) }
+        driftMsPerSec.map { String(format: "%@'s own clock runs off: its delay slid %.1f ms per second while measuring, then jumps back. It's set to its average, so it drifts a little around the others. Tip: connect via USB-C or AUX for 0 ms drift, or use it as Sub-Only.", name, abs($0)) }
     }
 }
 
@@ -200,11 +262,31 @@ enum ClientMessage: Codable {
     case startDirectionPass
     /// The phone finished a direction pass (cues are logged on the Mac).
     case directionPassDone(planID: UUID, headingDeg: Double, cues: [DirectionCue])
+    // Extended AV-receiver controls
+    case setMasterMuted(Bool)
+    case setBypass(BypassMode)
+    case setSlotEnabled(slotID: String, enabled: Bool)
+    case setSlotBass(slotID: String, bassDB: Double)
+    case setEQ(EQSettings)
+    case setBass(BassSettings)
+    case setTone(ToneSettings)
+    case resetTone
+    case setUpmixPreset(UpmixPreset)
+    case setLipSync(on: Bool, adjustMs: Double)
+    case setSource(id: String)
+    case setSurroundFormat(String)
+    case setFilePlaying(Bool)
+    case selectProfile(UUID)
+    case setTestMode(TestMode)
+    case quickResync
+    case setMeterSubscription(Bool)
+    case setAutoLevel(AutoLevelSettings)
 }
 
 /// Mac -> iPhone
 enum ServerMessage: Codable {
     case state(SessionState)
+    case meters(MeterSnapshot)
     case calibrationPlan(CalibrationPlan)
     case calibrationApplied([SlotMeasurement])
     case error(String)

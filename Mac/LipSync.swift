@@ -8,10 +8,12 @@ import os
 /// That's why a single Bluetooth speaker stays lip-synced: it reports ~150–250 ms and players wait.
 /// With SpeakerSync in between, players see the MacBook speakers (~25 ms) and the picture runs ahead.
 ///
-/// Fix: a public aggregate device "SpeakerSync" that wraps the built-in speakers with
-/// `kAudioSubDeviceExtraOutputLatencyKey` set to SpeakerSync's real delay. It's made the default output
-/// while SpeakerSync runs, so Safari, Chrome, QuickTime, TV, IINA… compensate. The audio players
-/// send to it is muted by the process tap and replayed in sync by the engine, so nothing plays twice.
+/// Two modes:
+/// 1. **Native HAL driver (`SpeakerSync.driver`)**: Sets Output-scope latency directly via custom
+///    property `'sslt'` (and optional channel layout via `'ssly'`). Works in BOTH Stereo AND
+///    5.1/7.1/7.1.4 Dolby Atmos with zero aggregate creation and native keyboard volume keys.
+/// 2. **Fallback public aggregate**: Wraps the built-in speakers (or an optional multichannel virtual
+///    device like BlackHole 16ch) with `kAudioSubDeviceExtraOutputLatencyKey`.
 final class LipSyncDevice {
     static let uid = "com.speakersync.lipsync"
     private static let log = Logger(subsystem: "com.speakersync.mac", category: "lipsync")
@@ -21,11 +23,18 @@ final class LipSyncDevice {
     private var extraFrames = -1
     private var previousDefault: AudioObjectID?
     private(set) var appliedMs: Double = 0
+    /// True when driving the installed `SpeakerSync.driver` HAL plugin directly instead of a public aggregate.
+    private(set) var usingVirtualDriver = false
 
     var isActive: Bool { deviceID != AudioObjectID(kAudioObjectUnknown) }
 
-    /// Public aggregates outlive the process, so remove one left over from a crash.
+    /// Public aggregates outlive the process, so remove one left over from a crash,
+    /// and reset any stale extra latency left on `SpeakerSync.driver`.
     static func cleanUpStale() {
+        if SpeakerSyncDriver.isInstalled && SpeakerSyncDriver.outputLatencyFrames() != 0 {
+            SpeakerSyncDriver.setOutputLatency(frames: 0)
+            log.notice("reset stale lip-sync latency on SpeakerSync.driver")
+        }
         guard let d = CA.device(forUID: uid) else { return }
         if CA.defaultOutput() == d, let builtIn = CA.outputDevices().first(where: \.isBuiltIn) {
             CA.setDefaultOutput(builtIn.objectID)
@@ -34,16 +43,72 @@ final class LipSyncDevice {
         log.notice("removed stale lip-sync device")
     }
 
-    /// Creates or updates the device so players compensate `extraMs` on top of `subUID`'s own latency,
+    /// Drives the installed `SpeakerSync.driver` HAL plugin directly (works for both Stereo and
+    /// 5.1/7.1/7.1.4 Dolby Atmos with zero aggregate creation).
+    @discardableResult
+    func activate(extraMs: Double, sampleRate: Double, layout: String? = nil) -> Bool {
+        guard let drvID = SpeakerSyncDriver.deviceID else { return false }
+        if !usingVirtualDriver && isActive {
+            destroy()
+        }
+        if let layout {
+            SpeakerSyncDriver.setLayout(layout)
+        }
+        let frames = max(0, Int((extraMs / 1000 * sampleRate).rounded()))
+        let needsUpdate = !usingVirtualDriver || abs(frames - extraFrames) > Int(sampleRate * 0.002)
+        if needsUpdate {
+            if SpeakerSyncDriver.setOutputLatency(frames: frames) {
+                extraFrames = frames
+            } else {
+                Self.log.error("failed to set SpeakerSync.driver latency (\(frames) frames)")
+            }
+        }
+        usingVirtualDriver = true
+        deviceID = drvID
+        subUID = SpeakerSyncDriver.uid
+        appliedMs = Double(max(0, extraFrames)) / max(sampleRate, 1) * 1000
+
+        let current = CA.defaultOutput()
+        if current != drvID {
+            if previousDefault == nil { previousDefault = current }
+            CA.setDefaultOutput(drvID)
+        }
+        Self.log.notice("lip-sync active via SpeakerSync.driver: \(self.appliedMs, format: .fixed(precision: 1)) ms")
+        return true
+    }
+
+    /// Creates or updates the lip-sync device so players compensate `extraMs` on top of `subUID`'s own latency,
     /// and makes it the default output.
-    func activate(subUID: String, extraMs: Double, sampleRate: Double) {
+    ///
+    /// - If `subUID == SpeakerSyncDriver.uid` (and the driver is installed), delegates directly to the
+    ///   HAL driver (`'sslt'`) without creating an aggregate.
+    /// - Otherwise wraps `subUID` (built-in speakers, or optionally BlackHole 16ch when `surroundSubUID` /
+    ///   `surroundFormat` is supplied) in a public aggregate with `kAudioSubDeviceExtraOutputLatencyKey`.
+    func activate(subUID: String, extraMs: Double, sampleRate: Double, surroundFormat: SurroundFormat? = nil) {
+        if subUID == SpeakerSyncDriver.uid && SpeakerSyncDriver.isInstalled {
+            activate(extraMs: extraMs, sampleRate: sampleRate, layout: surroundFormat?.rawValue)
+            return
+        }
+        if usingVirtualDriver {
+            SpeakerSyncDriver.setOutputLatency(frames: 0)
+            usingVirtualDriver = false
+            deviceID = AudioObjectID(kAudioObjectUnknown)
+            extraFrames = -1
+        }
         let frames = max(0, Int((extraMs / 1000 * sampleRate).rounded()))
         if isActive && subUID == self.subUID {
-            if abs(frames - extraFrames) > Int(sampleRate * 0.002) {
+            let needsUpdate = abs(frames - extraFrames) > Int(sampleRate * 0.002)
+            let needsDefault = CA.defaultOutput() != deviceID
+            if needsUpdate {
                 let comp = description(frames) as CFDictionary
                 let err = CA.set(deviceID, CA.addr(kAudioAggregateDevicePropertyComposition), comp)
                 if err == noErr { extraFrames = frames } else { Self.log.error("composition update failed \(err)") }
             }
+            if let surroundFormat {
+                let chans = CA.channelCount(deviceID, scope: kAudioObjectPropertyScopeOutput)
+                CA.setPreferredLayout(deviceID, format: surroundFormat, totalChannels: chans)
+            }
+            guard needsUpdate || needsDefault else { return }
         } else {
             destroy()
             Self.cleanUpStale()
@@ -58,6 +123,10 @@ final class LipSyncDevice {
             extraFrames = frames
             // The new device needs a moment before it can become the default output.
             for _ in 0..<20 where CA.nominalRate(dev) <= 0 { Thread.sleep(forTimeInterval: 0.025) }
+            if let surroundFormat {
+                let chans = CA.channelCount(dev, scope: kAudioObjectPropertyScopeOutput)
+                CA.setPreferredLayout(dev, format: surroundFormat, totalChannels: chans)
+            }
         }
         appliedMs = Double(extraFrames) / sampleRate * 1000
         let current = CA.defaultOutput()
@@ -68,10 +137,18 @@ final class LipSyncDevice {
         Self.log.notice("lip-sync active: \(self.appliedMs, format: .fixed(precision: 1)) ms extra on \(subUID, privacy: .public)")
     }
 
-    /// Puts the previous default output back and removes the device.
+    /// Convenience wrapper for Surround (BlackHole 16ch or `SpeakerSync.driver`) lip-sync.
+    func activateSurround(surroundSubUID: String, format: SurroundFormat, extraMs: Double, sampleRate: Double) {
+        activate(subUID: surroundSubUID, extraMs: extraMs, sampleRate: sampleRate, surroundFormat: format)
+    }
+
+    /// Puts the previous default output back and removes/resets the lip-sync device.
     func deactivate() {
         guard isActive else { return }
         let dev = deviceID
+        if usingVirtualDriver {
+            SpeakerSyncDriver.setOutputLatency(frames: 0)
+        }
         if CA.defaultOutput() == dev {
             if let prev = previousDefault, prev != dev,
                CA.ids(CA.system, CA.addr(kAudioHardwarePropertyDevices)).contains(prev) {
@@ -86,7 +163,10 @@ final class LipSyncDevice {
     }
 
     private func destroy() {
-        if isActive { AudioHardwareDestroyAggregateDevice(deviceID) }
+        if isActive && !usingVirtualDriver {
+            AudioHardwareDestroyAggregateDevice(deviceID)
+        }
+        usingVirtualDriver = false
         deviceID = AudioObjectID(kAudioObjectUnknown)
         extraFrames = -1
         appliedMs = 0

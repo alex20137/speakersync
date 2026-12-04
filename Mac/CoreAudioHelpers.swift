@@ -244,11 +244,12 @@ enum SurroundFormat: String, Codable, CaseIterable, Identifiable {
                   Channel(label: kAudioChannelLabel_RearSurroundRight, name: "Rrs", azimuth: 145, kind: .speaker, gain: 1)]
         }
         if self == .s714 {
-            // No ceiling speakers: fold heights onto the matching ear-level direction, a bit quieter.
-            c += [Channel(label: kAudioChannelLabel_VerticalHeightLeft, name: "Ltf", azimuth: -30, kind: .speaker, gain: 0.75),
-                  Channel(label: kAudioChannelLabel_VerticalHeightRight, name: "Rtf", azimuth: 30, kind: .speaker, gain: 0.75),
-                  Channel(label: kAudioChannelLabel_TopBackLeft, name: "Ltr", azimuth: -145, kind: .speaker, gain: 0.75),
-                  Channel(label: kAudioChannelLabel_TopBackRight, name: "Rtr", azimuth: 145, kind: .speaker, gain: 0.75)]
+            // Height channels: tagged `.overhead` with their target azimuth so RenderState applies
+            // psychoacoustic elevation EQ, all-pass decorrelation, and front-rear elevation spread.
+            c += [Channel(label: kAudioChannelLabel_VerticalHeightLeft, name: "Ltf", azimuth: -30, kind: .overhead, gain: 0.75),
+                  Channel(label: kAudioChannelLabel_VerticalHeightRight, name: "Rtf", azimuth: 30, kind: .overhead, gain: 0.75),
+                  Channel(label: kAudioChannelLabel_TopBackLeft, name: "Ltr", azimuth: -145, kind: .overhead, gain: 0.75),
+                  Channel(label: kAudioChannelLabel_TopBackRight, name: "Rtr", azimuth: 145, kind: .overhead, gain: 0.75)]
         }
         return c
     }

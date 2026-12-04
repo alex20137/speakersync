@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSCameraUsageDescription</key>
+	<string>SpeakerSync uses the camera only for motion tracking while you wave the phone to locate speakers; no images are saved.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>SpeakerSync Remote records calibration chirps at your listening spot to line up your speakers.</string>
 	<key>NSLocalNetworkUsageDescription</key>

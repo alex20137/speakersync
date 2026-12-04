@@ -6,14 +6,42 @@ struct SpeakerSyncApp: App {
     @StateObject private var model = AppModel()
 
     var body: some Scene {
-        WindowGroup("SpeakerSync") {
+        WindowGroup("SpeakerSync", id: "main") {
             ContentView()
                 .environmentObject(model)
                 .environmentObject(model.meters)
+                .environmentObject(model.profileStore)
                 .frame(minWidth: 1020, minHeight: 700)
-                .onAppear { delegate.model = model }
+                .onAppear {
+                    delegate.model = model
+                    model.applyActivationPolicy()
+                }
+                .onDisappear {
+                    DispatchQueue.main.async { model.applyActivationPolicy() }
+                }
         }
         .windowToolbarStyle(.unified(showsTitle: false))
+
+        MenuBarExtra {
+            MenuBarView()
+                .environmentObject(model)
+                .environmentObject(model.meters)
+                .environmentObject(model.profileStore)
+        } label: {
+            Image(systemName: menuBarSymbol)
+                .symbolRenderingMode(.hierarchical)
+        }
+        .menuBarExtraStyle(.window)
+    }
+
+    private var menuBarSymbol: String {
+        if !model.detachedSpeakers.isEmpty {
+            return "exclamationmark.triangle.fill"
+        }
+        if model.running {
+            return model.masterMuted ? "speaker.slash.fill" : "hifispeaker.2.fill"
+        }
+        return "hifispeaker.2"
     }
 }
 
@@ -25,5 +53,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model?.shutdown()
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    /// Keep SpeakerSync running quietly in the menu bar when the main window is closed.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
 }

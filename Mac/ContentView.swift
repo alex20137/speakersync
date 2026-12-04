@@ -2,15 +2,27 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
+    @EnvironmentObject var profileStore: RoomProfileStore
+    @State private var showSaveProfile = false
 
     var body: some View {
         HStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 16) {
+                    banners
                     StageView()
-                        .frame(height: 400)
-                    Text("Speakers")
-                        .font(.title3.weight(.semibold))
+                        .frame(height: 410)
+                    HStack {
+                        Text("Speakers")
+                            .font(.title3.weight(.semibold))
+                        Spacer()
+                        if !model.detachedSpeakers.isEmpty {
+                            Label("Waiting for \(model.detachedSpeakers.values.joined(separator: ", "))…",
+                                  systemImage: "antenna.radiowaves.left.and.right")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
                     ForEach(model.devices) { d in
                         SpeakerRow(device: d)
                     }
@@ -24,14 +36,88 @@ struct ContentView: View {
             Divider()
             ScrollView {
                 CalibrationPanel()
-                    .padding(20)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 28)
+                    .padding(.bottom, 20)
             }
-            .frame(width: 340)
+            .frame(width: 360)
             .background(.background.secondary)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { StatusBar() }
         .sheet(isPresented: $model.showSurroundHelp) { SurroundSetupSheet() }
-        .toolbar { TransportBar() }
+        .sheet(isPresented: $showSaveProfile) { SaveProfileSheet() }
+        .toolbar { TransportBar(showSaveProfile: $showSaveProfile) }
+    }
+
+    @ViewBuilder
+    private var banners: some View {
+        if let prompt = model.resyncPrompt {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.orange)
+                Text(prompt)
+                    .font(.callout)
+                Spacer()
+                Button("Quick Sync (2.5 s)") { model.quickResyncWithMacMic() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                Button("Dismiss") { model.resyncPrompt = nil }
+                    .controlSize(.small)
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.14)))
+        }
+
+        if let hfp = model.hfpMicWarning {
+            HStack(spacing: 10) {
+                Image(systemName: "mic.slash.fill").foregroundStyle(.red)
+                Text("macOS default input is \"\(hfp)\" — opening its microphone forces Bluetooth into low-quality mono HFP. Switch Sound › Input to MacBook Microphone.")
+                    .font(.caption)
+                Spacer()
+                Button("Sound settings") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                .controlSize(.small)
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.red.opacity(0.12)))
+        }
+
+        if let toast = model.autoSwitchToast {
+            HStack(spacing: 10) {
+                Image(systemName: "sparkles").foregroundStyle(.tint)
+                Text("Switched to profile \"\(toast.name)\"").font(.callout)
+                Spacer()
+                Button("Undo") { model.undoAutoProfileSwitch() }
+                    .controlSize(.small)
+                Button {
+                    model.autoSwitchToast = nil
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.accentColor.opacity(0.12)))
+        }
+
+        if model.running && !model.driverInstalled && !model.volumeKeysGranted {
+            HStack(spacing: 10) {
+                Image(systemName: "keyboard").foregroundStyle(.secondary)
+                Text("Allow Accessibility permission so your Mac's F10/F11/F12 volume keys control SpeakerSync directly.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Enable volume keys") { model.requestVolumeKeyPermission() }
+                    .controlSize(.small)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 10).fill(.quaternary.opacity(0.5)))
+        }
     }
 }
 
@@ -51,6 +137,11 @@ struct StatusBar: View {
                     .controlSize(.small)
             }
             Spacer()
+            if model.driverInstalled {
+                Label("HAL Driver", systemImage: "checkmark.shield.fill")
+                    .foregroundStyle(.green)
+                    .help("SpeakerSync.driver installed: native 7.1.4 Atmos, Lip-Sync, and keyboard volume keys active.")
+            }
             Text("Input").foregroundStyle(.secondary)
             LiveMeters { LevelBar(level: $0.input) }
                 .frame(width: 120, height: 6)
@@ -63,10 +154,37 @@ struct StatusBar: View {
     }
 }
 
-// MARK: - Transport / source
+// MARK: - Transport / source / A-B-C bypass / profiles
 
 struct TransportBar: ToolbarContent {
     @EnvironmentObject var model: AppModel
+    @EnvironmentObject var profileStore: RoomProfileStore
+    @Binding var showSaveProfile: Bool
+
+    private enum ABChoice: Hashable {
+        case surround, stereo, original
+    }
+
+    private var abBinding: Binding<ABChoice> {
+        Binding(
+            get: {
+                if model.bypassMode == .originalBuiltIn { return .original }
+                return model.upmix.mode == .surround ? .surround : .stereo
+            },
+            set: { choice in
+                switch choice {
+                case .surround:
+                    model.bypassMode = .normal
+                    model.upmix.mode = .surround
+                case .stereo:
+                    model.bypassMode = .normal
+                    model.upmix.mode = .stereo
+                case .original:
+                    model.bypassMode = .originalBuiltIn
+                }
+            }
+        )
+    }
 
     var body: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
@@ -82,7 +200,7 @@ struct TransportBar: ToolbarContent {
             } label: {
                 Label(model.running ? "Stop" : (model.starting ? "Starting…" : "Start"),
                       systemImage: model.running ? "stop.fill" : "play.fill")
-                    .frame(minWidth: 80)
+                    .frame(minWidth: 74)
             }
             .labelStyle(.titleAndIcon)
             .buttonStyle(.borderedProminent)
@@ -106,12 +224,17 @@ struct TransportBar: ToolbarContent {
                         model.showSurroundHelp = true
                     }
                 }
+                Divider()
+                Section("Built-in test suite") {
+                    Button("Channel walk (\(model.surroundFormat.rawValue))") { model.setChannelWalk(true) }
+                    Button("Circling test sound") { model.setOrbit(true) }
+                    Button("Pink noise (test)") { model.source = .noise }
+                }
+                Divider()
                 Button("Audio file…") {
                     model.source = .file
                     model.pickFile()
                 }
-                Button("Pink noise (test)") { model.source = .noise }
-                Button("Circling test sound") { model.setOrbit(true) }
             } label: {
                 Label(sourceLabel, systemImage: sourceIcon)
                     .labelStyle(.titleAndIcon)
@@ -126,13 +249,69 @@ struct TransportBar: ToolbarContent {
                 }
             }
 
+            // Instant A/B/C comparison pill (3D | Stereo | Original built-in)
+            Picker("Compare", selection: abBinding) {
+                Text("3D").tag(ABChoice.surround)
+                Text("Stereo").tag(ABChoice.stereo)
+                Text("Original").tag(ABChoice.original)
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 184)
+            .help("Instantly compare 3D Surround, Clean Stereo, and Original raw built-in speakers")
+
+            // Profile switcher
+            Menu {
+                if profileStore.profiles.isEmpty {
+                    Button("Create starter presets (Movies, Music, Late Night)") {
+                        model.seedStarterProfilesIfEmpty()
+                    }
+                } else {
+                    ForEach(profileStore.profiles) { p in
+                        Button {
+                            model.applyProfile(p.id)
+                        } label: {
+                            Label(p.name + (p.autoSwitch ? " · Auto" : ""),
+                                  systemImage: p.id == profileStore.activeProfileID ? "checkmark" : p.icon)
+                        }
+                    }
+                    Divider()
+                    Menu("Manage profiles") {
+                        ForEach(profileStore.profiles) { p in
+                            Menu(p.name) {
+                                Toggle("Auto-switch on Bluetooth connect", isOn: Binding(
+                                    get: { p.autoSwitch },
+                                    set: { profileStore.setAutoSwitch(p.id, enabled: $0) }
+                                ))
+                                Button("Delete \"\(p.name)\"", role: .destructive) {
+                                    profileStore.delete(p.id)
+                                }
+                            }
+                        }
+                    }
+                }
+                Divider()
+                Button("Save current as profile…") { showSaveProfile = true }
+            } label: {
+                Label(profileStore.activeProfile?.name ?? "Profiles",
+                      systemImage: profileStore.activeProfile?.icon ?? "slider.horizontal.3")
+                    .labelStyle(.titleAndIcon)
+            }
+            .fixedSize()
         }
         ToolbarItem(placement: .primaryAction) {
             HStack(spacing: 6) {
-                Image(systemName: "speaker.fill").foregroundStyle(.secondary)
+                Button {
+                    model.masterMuted.toggle()
+                } label: {
+                    Image(systemName: model.masterMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .foregroundStyle(model.masterMuted ? .red : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Mute master output")
                 Slider(value: $model.masterDB, in: -40...6)
-                    .frame(width: 140)
-                Text(String(format: "%+.0f dB", model.masterDB))
+                    .frame(width: 120)
+                    .disabled(model.masterMuted)
+                Text(model.masterMuted ? "Mute" : String(format: "%+.0f dB", model.masterDB))
                     .monospacedDigit()
                     .frame(width: 48, alignment: .trailing)
                     .foregroundStyle(.secondary)
@@ -152,8 +331,52 @@ struct TransportBar: ToolbarContent {
         case .file: "music.note"
         case .noise: "waveform"
         case .orbit: "arrow.triangle.2.circlepath"
+        case .channelWalk: "dot.radiowaves.left.and.right"
         case .surround: "hifispeaker.2.fill"
         }
+    }
+}
+
+struct SaveProfileSheet: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var icon = "hifispeaker.2.fill"
+    @State private var autoSwitch = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Save Room Profile").font(.title3.weight(.semibold))
+            TextField("Profile name (e.g. Desk 3-Speaker, Late Night)", text: $name)
+                .textFieldStyle(.roundedBorder)
+            HStack(spacing: 8) {
+                ForEach(RoomProfileStore.availableIcons, id: \.symbol) { item in
+                    Button {
+                        icon = item.symbol
+                    } label: {
+                        Image(systemName: item.symbol)
+                            .frame(width: 30, height: 30)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(icon == item.symbol ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+                    .help(item.name)
+                }
+            }
+            Toggle("Auto-switch when these \(model.activeDevices.count) speakers connect", isOn: $autoSwitch)
+                .font(.callout)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save") {
+                    model.saveCurrentAsProfile(name: name.isEmpty ? "Room Profile" : name, icon: icon, autoSwitch: autoSwitch)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 400)
     }
 }
 
@@ -186,6 +409,7 @@ struct LevelBar: View {
 struct SpeakerRow: View {
     @EnvironmentObject var model: AppModel
     let device: AudioDeviceInfo
+    @State private var showFineTune = false
 
     private var config: Binding<SpeakerConfig> {
         Binding(get: { model.configs[device.uid] ?? SpeakerConfig() },
@@ -194,6 +418,7 @@ struct SpeakerRow: View {
 
     var body: some View {
         let c = config.wrappedValue
+        let isDetached = model.detachedSpeakers[device.uid] != nil
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
                 Toggle("", isOn: config.enabled)
@@ -204,7 +429,25 @@ struct SpeakerRow: View {
                     .frame(width: 32)
                     .foregroundStyle(c.enabled ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(device.name).font(.headline)
+                    HStack(spacing: 6) {
+                        Text(device.name).font(.headline)
+                        if isDetached {
+                            Text("Reconnecting…")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.orange.opacity(0.2)))
+                                .foregroundStyle(.orange)
+                        }
+                        if let filters = c.toneFilters, !filters.isEmpty, model.tone.on {
+                            Text("\(filters.count) PEQ")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     Text("\(device.transportName) · \(device.outputChannels) ch · reports \(Int(device.latencyMs)) ms")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -230,44 +473,58 @@ struct SpeakerRow: View {
                 .disabled(!model.running || !c.enabled)
             }
             if c.enabled {
-                HStack(spacing: 18) {
+                HStack(spacing: 14) {
                     labeled("Level") {
                         Slider(value: config.gainDB, in: -24...6)
-                        Text(String(format: "%+.1f dB", c.gainDB)).monospacedDigit().frame(width: 60, alignment: .trailing)
-                    }
-                    labeled("Bass") {
-                        Slider(value: config.bassDB, in: -12...12, step: 0.5)
-                        Text(String(format: "%+.0f dB", c.bassDB)).monospacedDigit().frame(width: 48, alignment: .trailing)
-                    }
-                    .help("This speaker's low end below ~250 Hz. Turn it down if the speaker sounds boomy or boxy, up if it sounds thin.")
-                }
-                HStack(spacing: 18) {
-                    labeled("Nudge") {
-                        Slider(value: config.trimMs, in: -400...400, step: 1)
-                        Stepper("", value: config.trimMs, in: -400...400, step: 1).labelsHidden()
-                            .help("Fine-tune 1 ms at a time")
-                        Text(String(format: "%+.0f ms", c.trimMs)).monospacedDigit().frame(width: 56, alignment: .trailing)
-                    }
-                    if device.outputChannels >= 2 {
-                        Toggle("L/R pair", isOn: config.stereoPair)
-                            .toggleStyle(.checkbox)
-                            .help("Use this device's two channels as two separate speakers (good for the MacBook's left/right drivers). Leave off for single-box speakers.")
+                        Text(String(format: "%+.1f dB", c.gainDB)).monospacedDigit().frame(width: 58, alignment: .trailing)
                     }
                     Toggle(isOn: config.muted) { Image(systemName: "speaker.slash") }
                         .toggleStyle(.button)
                         .help("Mute")
-                }
-                HStack(spacing: 10) {
-                    Text("Delay applied: ")
-                        .foregroundStyle(.secondary)
-                    + Text(String(format: "%.1f ms", model.effectiveDelays()[device.uid] ?? max(0, c.alignMs + c.trimMs))).bold()
-                    + Text(model.calibratedSet.contains(device.uid) ? "  (measured)" : "  (estimated from reported latency)")
-                        .foregroundStyle(.secondary)
-                    Spacer()
                     LiveMeters { LevelBar(level: $0.slot[device.uid] ?? 0) }
-                        .frame(width: 160, height: 6)
+                        .frame(width: 120, height: 6)
+                }
+                DisclosureGroup("Fine-tune", isExpanded: $showFineTune) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 18) {
+                            labeled("Nudge") {
+                                Slider(value: config.trimMs, in: -400...400, step: 1)
+                                Stepper("", value: config.trimMs, in: -400...400, step: 1).labelsHidden()
+                                    .help("Fine-tune 1 ms at a time")
+                                Text(String(format: "%+.0f ms", c.trimMs)).monospacedDigit().frame(width: 56, alignment: .trailing)
+                            }
+                            labeled("Bass") {
+                                Slider(value: config.bassDB, in: -12...12, step: 0.5)
+                                Text(String(format: "%+.0f dB", c.bassDB)).monospacedDigit().frame(width: 48, alignment: .trailing)
+                            }
+                            .help("This speaker's low end below ~250 Hz. Turn it down if the speaker sounds boomy or boxy, up if it sounds thin.")
+                        }
+                        HStack(spacing: 12) {
+                            Text("Delay applied: ")
+                                .foregroundStyle(.secondary)
+                            + Text(String(format: "%.1f ms", model.effectiveDelays()[device.uid] ?? max(0, c.alignMs + c.trimMs))).bold()
+                            + Text(model.calibratedSet.contains(device.uid) ? "  (measured)" : "  (estimated)")
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if device.outputChannels >= 2 {
+                                Toggle("L/R pair", isOn: config.stereoPair)
+                                    .toggleStyle(.checkbox)
+                                    .help("Use this device's two channels as two separate speakers (good for the MacBook's left/right drivers). Leave off for single-box speakers.")
+                            }
+                            Button("Reset") {
+                                config.wrappedValue.bassDB = 0
+                                config.wrappedValue.trimMs = 0
+                            }
+                            .controlSize(.mini)
+                            .disabled(c.bassDB == 0 && c.trimMs == 0)
+                            .help("Reset Bass EQ and Nudge to 0")
+                        }
+                        .font(.caption)
+                    }
+                    .padding(.top, 6)
                 }
                 .font(.caption)
+                .foregroundStyle(.secondary)
             }
         }
         .padding(14)
@@ -288,37 +545,62 @@ struct SpeakerRow: View {
 struct SurroundSetupSheet: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
-    private let command = "brew install --cask blackhole-16ch"
+    private let driverCmd = "./Scripts/install-driver.sh"
+    private let blackholeCmd = "brew install --cask blackhole-16ch"
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Label("Real surround input", systemImage: "hifispeaker.2.fill").font(.title2.weight(.semibold))
-            Text("Apps never get the raw Dolby stream on a Mac. macOS decodes it and renders it for whatever speaker system the output device says it is. So SpeakerSync uses a virtual 16-channel device, tells macOS it's a 5.1 / 7.1 / 7.1.4 system, and places each discrete channel at its real angle around you.")
+            Label("Real surround input (5.1 / 7.1 / Dolby Atmos)", systemImage: "hifispeaker.2.fill").font(.title2.weight(.semibold))
+            Text("Apps never get the raw Dolby stream on a Mac — macOS decodes Atmos and renders it for whatever speaker layout the virtual output device reports.")
                 .fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 10) {
-                step(1, "Install the free BlackHole 16ch driver (asks for your password):")
+
+            GroupBox("Recommended: Built-in SpeakerSync Virtual Driver") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Combines 7.1.4 Dolby Atmos, dynamic Video Lip-Sync, and native Mac keyboard volume keys (F10/F11/F12) in a single lightweight HAL driver:")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Text(driverCmd).font(.system(.callout, design: .monospaced))
+                            .padding(6)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(.quaternary))
+                        Button("Copy") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(driverCmd, forType: .string)
+                        }
+                        if model.driverInstalled {
+                            Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green).font(.caption)
+                        }
+                    }
+                }
+                .padding(4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            GroupBox("Alternative: BlackHole 16ch") {
                 HStack {
-                    Text(command).font(.system(.body, design: .monospaced))
-                        .padding(8)
+                    Text(blackholeCmd).font(.system(.callout, design: .monospaced))
+                        .padding(6)
                         .background(RoundedRectangle(cornerRadius: 6).fill(.quaternary))
                     Button("Copy") {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(command, forType: .string)
+                        NSPasteboard.general.setString(blackholeCmd, forType: .string)
                     }
                 }
-                .padding(.leading, 28)
-                step(2, "Pick \"BlackHole 16ch\" under Source › Surround input. SpeakerSync switches your Mac's output to it while playing and switches back when you stop.")
-                step(3, "Play something in surround. The channel meters show what's really arriving. Plain stereo is upmixed in 3D automatically.")
+                .padding(4)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Text("Works best with the Apple TV and Music apps (Dolby Atmos). Netflix in a browser often only sends stereo; the meters will tell you.")
+
+            Text("Works best with Apple TV and Apple Music (Dolby Atmos). Try Source › Channel Walk anytime to verify 7.1.4 imaging right away.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+
             HStack {
                 Button("Check again") { model.refreshDevices() }
                 Spacer()
-                if let d = model.surroundInputs.first {
+                if let d = model.surroundInputs.first(where: { $0.uid == SpeakerSyncDriver.uid }) ?? model.surroundInputs.first {
                     Button("Use \(d.name)") {
                         model.source = .surround(d.uid, d.name)
                         dismiss()
@@ -330,16 +612,6 @@ struct SurroundSetupSheet: View {
             }
         }
         .padding(24)
-        .frame(width: 540)
-    }
-
-    private func step(_ n: Int, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Text("\(n)")
-                .font(.caption.weight(.bold))
-                .frame(width: 18, height: 18)
-                .background(Circle().fill(Color.accentColor.opacity(0.25)))
-            Text(text).fixedSize(horizontal: false, vertical: true)
-        }
+        .frame(width: 560)
     }
 }

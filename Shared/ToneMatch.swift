@@ -1,43 +1,493 @@
 import Foundation
 
-/// Tone matching ("speaker difference calibration") and automatic bass setup, from the
-/// frequency responses measured by the calibration sweeps.
+/// Single parametric biquad band (peaking EQ) for room correction.
+struct ParametricBand: Codable, Equatable {
+    var freq: Double
+    var q: Double
+    var gainDB: Double
+}
+
+/// Target in-room frequency response curve for room EQ.
+enum TargetCurve: String, Codable, CaseIterable, Identifiable {
+    case harman = "Harman"
+    case matchFront = "Match front"
+    case flat = "Flat"
+    var id: String { rawValue }
+}
+
+/// Tone matching ("speaker difference calibration"), Schroeder-aware parametric room EQ,
+/// ITU-R BS.1770 K-weighted loudness matching, and automatic bass setup.
 ///
 /// Every speaker's response is normalised to its own midrange (level matching is separate).
-/// The target is the average shape of all the speakers that play each band, so they end up
-/// sounding alike rather than all being forced flat. Corrections are limited: cuts up to 9 dB,
-/// boosts up to 4 dB, and never a boost where a speaker can't physically play (a small speaker's
-/// deep bass, a tweeterless speaker's top end).
+/// Corrections are limited to protect small drivers and avoid chasing non-minimum-phase room nulls.
 enum ToneMatch {
     static let sweepF0 = 40.0, sweepF1 = 16000.0
-    /// 1/3-octave bands the response is measured in.
+    /// 1/3-octave bands the response is measured in (kept for protocol & chart compatibility).
     static let analysisBands: [Double] = [40, 50, 63, 80, 100, 125, 160, 200, 250, 315, 400, 500, 630, 800,
                                           1000, 1250, 1600, 2000, 2500, 3150, 4000, 5000, 6300, 8000,
                                           10000, 12500, 16000]
-    /// Octave peaking filters (Q 1.41) each speaker's correction is built from.
+    /// 1/12-octave analysis grid (40 Hz–16 kHz) for high-resolution FDW RIR analysis and modal EQ.
+    static let fineBands: [Double] = {
+        var out: [Double] = []
+        var i = 0
+        while true {
+            let f = 40.0 * pow(2.0, Double(i) / 12.0)
+            if f > 16001.0 { break }
+            out.append((f * 10).rounded() / 10)
+            i += 1
+        }
+        return out
+    }()
+    /// Legacy fixed octave peaking filters (Q 1.41).
     static let eqBands: [Double] = [63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
     static let eqQ = 1.41
     static let maxCut = -9.0, maxBoost = 4.0
+    /// Schroeder transition frequency separating modal room EQ (<300 Hz) from broad tonal EQ (>300 Hz).
+    static let schroederHz = 300.0
+    static let modalMaxCut = -12.0, modalMaxBoost = 2.5
+    static let highMaxCut = -4.0, highMaxBoost = 4.0
 
     /// A speaker's response relative to its own 300 Hz–3 kHz average, or nil without enough data.
-    static func normalized(_ r: [Double?]) -> [Double?]? {
-        guard r.count == analysisBands.count else { return nil }
-        let mid = analysisBands.indices.filter { analysisBands[$0] >= 300 && analysisBands[$0] <= 3200 }
+    static func normalized(_ r: [Double?], bands: [Double] = analysisBands) -> [Double?]? {
+        guard r.count == bands.count else { return nil }
+        let mid = bands.indices.filter { bands[$0] >= 300 && bands[$0] <= 3200 }
             .compactMap { r[$0] }
         guard mid.count >= 5 else { return nil }
         let m = mid.reduce(0, +) / Double(mid.count)
         return r.map { $0.map { $0 - m } }
     }
 
+    /// Backwards-compatible overload matching the original single-parameter signature.
+    static func normalized(_ r: [Double?]) -> [Double?]? {
+        normalized(r, bands: analysisBands)
+    }
+
     /// The range a speaker really plays: bands from its low limit to its high limit, where the
-    /// response stays within `drop` dB of its midrange (walking outwards from 1 kHz).
-    static func usableRange(_ n: [Double?], drop: Double = 10) -> ClosedRange<Int> {
-        let k1 = analysisBands.firstIndex(of: 1000)!
+    /// response stays within `drop` dB of its midrange (walking outwards from ~1 kHz).
+    static func usableRange(_ n: [Double?], drop: Double = 10, bands: [Double] = analysisBands) -> ClosedRange<Int> {
+        let k1 = bands.indices.min { abs(bands[$0] - 1000) < abs(bands[$1] - 1000) } ?? (bands.count / 2)
         var lo = k1, hi = k1
         while lo > 0, let v = n[lo - 1], v > -drop { lo -= 1 }
         while hi < n.count - 1, let v = n[hi + 1], v > -drop { hi += 1 }
         return lo...hi
     }
+
+    /// Backwards-compatible overload matching the original signature.
+    static func usableRange(_ n: [Double?], drop: Double = 10) -> ClosedRange<Int> {
+        usableRange(n, drop: drop, bands: analysisBands)
+    }
+
+    // MARK: Smoothing & Target Curves
+
+    /// REW-style Variable (Var) smoothing: 1/48-oct below 100 Hz (preserves sharp room modes),
+    /// transitioning logarithmically to 1/6-oct at 1 kHz and 1/3-oct at >= 10 kHz.
+    static func varSmooth(_ response: [Double?], bands: [Double] = analysisBands) -> [Double?] {
+        guard response.count == bands.count else { return response }
+        let logF = bands.map { log2(max($0, 1.0)) }
+        let linPow: [Double?] = response.map { $0.map { pow(10.0, $0 / 10.0) } }
+        return bands.indices.map { i -> Double? in
+            guard linPow[i] != nil else { return nil }
+            let f = bands[i]
+            let bwOct: Double
+            if f <= 100.0 {
+                bwOct = 1.0 / 48.0
+            } else if f < 1000.0 {
+                let t = log10(f / 100.0) / log10(1000.0 / 100.0)
+                bwOct = (1.0 / 48.0) + t * (1.0 / 6.0 - 1.0 / 48.0)
+            } else if f < 10000.0 {
+                let t = log10(f / 1000.0) / log10(10000.0 / 1000.0)
+                bwOct = (1.0 / 6.0) + t * (1.0 / 3.0 - 1.0 / 6.0)
+            } else {
+                bwOct = 1.0 / 3.0
+            }
+            let sigma = max(bwOct / 2.35482, 1e-4)
+            let cutoff = sigma * 3.5
+            var wSum = 0.0, pSum = 0.0
+            for j in bands.indices {
+                guard let pj = linPow[j] else { continue }
+                let d = abs(logF[j] - logF[i])
+                if d > cutoff { continue }
+                let w = exp(-0.5 * (d / sigma) * (d / sigma))
+                wSum += w
+                pSum += w * pj
+            }
+            guard wSum > 0, pSum > 0 else { return response[i] }
+            return 10.0 * log10(pSum / wSum)
+        }
+    }
+
+    /// REW-style Psychoacoustic smoothing (cubic-mean peak weighting, 1/3-oct <100 Hz -> 1/6-oct >=1 kHz).
+    /// Useful for visualising perceived tonal balance (not for direct auto-EQ fitting).
+    static func psychoacousticSmooth(_ response: [Double?], bands: [Double] = analysisBands) -> [Double?] {
+        guard response.count == bands.count else { return response }
+        let logF = bands.map { log2(max($0, 1.0)) }
+        let magCube: [Double?] = response.map { $0.map { pow(10.0, ($0 / 20.0) * 3.0) } }
+        return bands.indices.map { i -> Double? in
+            guard magCube[i] != nil else { return nil }
+            let f = bands[i]
+            let bwOct: Double
+            if f <= 100.0 {
+                bwOct = 1.0 / 3.0
+            } else if f < 1000.0 {
+                let t = log10(f / 100.0)
+                bwOct = (1.0 / 3.0) + t * (1.0 / 6.0 - 1.0 / 3.0)
+            } else {
+                bwOct = 1.0 / 6.0
+            }
+            let sigma = max(bwOct / 2.35482, 1e-4)
+            let cutoff = sigma * 3.0
+            var wSum = 0.0, cSum = 0.0
+            for j in bands.indices {
+                guard let cj = magCube[j] else { continue }
+                let d = abs(logF[j] - logF[i])
+                if d > cutoff { continue }
+                let w = exp(-0.5 * (d / sigma) * (d / sigma))
+                wSum += w
+                cSum += w * cj
+            }
+            guard wSum > 0, cSum > 0 else { return response[i] }
+            return 20.0 / 3.0 * log10(cSum / wSum)
+        }
+    }
+
+    /// Harman / Toole-Olive in-room target curve (dB, normalized to 0 dB across 300 Hz–3.2 kHz):
+    /// gentle −0.8 dB/octave downward tilt above 200 Hz plus a smooth low-frequency bass shelf.
+    static func harmanTarget(at freq: Double, bassShelfDB: Double = 2.5) -> Double {
+        let f = max(freq, 20.0)
+        let tilt = -0.8 * log2(max(f, 200.0) / 1000.0)
+        let shelf = bassShelfDB / (1.0 + pow(f / 120.0, 2.5))
+        return tilt + shelf
+    }
+
+    static func harmanTarget(bands: [Double] = analysisBands, bassShelfDB: Double = 2.5) -> [Double] {
+        let raw = bands.map { harmanTarget(at: $0, bassShelfDB: bassShelfDB) }
+        let mid = bands.indices.filter { bands[$0] >= 300 && bands[$0] <= 3200 }.map { raw[$0] }
+        let ref = mid.isEmpty ? 0.0 : mid.reduce(0, +) / Double(mid.count)
+        return raw.map { $0 - ref }
+    }
+
+    // MARK: Schroeder-Aware Parametric Room EQ
+
+    /// Builds up to 9 Schroeder-aware parametric peaking filters per speaker:
+    /// - Below 300 Hz (modal zone): up to 5 narrow/medium filters (Q 1.5–6.0), cut-biased down to −12 dB,
+    ///   never boosting narrow non-minimum-phase room cancellation nulls or high-THD bands.
+    /// - Above 300 Hz (transition/ray zone): up to 4 broad tonal filters (Q 0.5–1.5, ±4 dB) pulling
+    ///   broad spectral balance toward `target` without chasing high-frequency comb ripples.
+    static func parametricCorrections(
+        responses: [[Double?]?],
+        thdBassPct: [Double?]? = nil,
+        thdByBand: [[Double?]?]? = nil,
+        bassIndex: Int? = nil,
+        crossoverHz: Double? = nil,
+        target: TargetCurve = .harman,
+        bands: [Double] = analysisBands,
+        sampleRate: Double = 48000
+    ) -> [[ParametricBand]?] {
+        let norm = responses.map { $0.flatMap { normalized($0, bands: bands) } }
+        let smooth = norm.map { $0.map { varSmooth($0, bands: bands) } }
+        let ranges = smooth.map { $0.map { usableRange($0, bands: bands) } }
+
+        func plays(_ k: Int, _ b: Int) -> Bool {
+            guard let s = smooth[k], let rg = ranges[k], rg.contains(b), s[b] != nil else { return false }
+            if let x = crossoverHz, let bi = bassIndex, k != bi, bands[b] < x * 0.9 { return false }
+            return true
+        }
+
+        // Build target curve across `bands`.
+        let harman = harmanTarget(bands: bands)
+        let targetVals: [Double] = bands.indices.map { b in
+            switch target {
+            case .harman:
+                return harman[b]
+            case .flat:
+                return 0.0
+            case .matchFront:
+                if !smooth.isEmpty, let f0 = smooth[0]?[b], plays(0, b) {
+                    // Gently bound extreme front defects so we don't clone a +10 dB room mode onto others.
+                    return max(-4.0, min(4.0, f0))
+                }
+                let others = smooth.indices.filter { plays($0, b) }.compactMap { smooth[$0]?[b] }
+                return others.isEmpty ? harman[b] : others.reduce(0, +) / Double(others.count)
+            }
+        }
+
+        let logF = bands.map { log2(max($0, 1.0)) }
+
+        return smooth.indices.map { k -> [ParametricBand]? in
+            guard let s = smooth[k] else { return nil }
+            let bassTHD = (thdBassPct != nil && k < thdBassPct!.count) ? thdBassPct![k] : nil
+            let bandTHD = (thdByBand != nil && k < thdByBand!.count) ? thdByBand![k] : nil
+
+            // Detect narrow non-minimum-phase room cancellation nulls (< 300 Hz):
+            // a band sitting > 3.5 dB below its flanking 0.35–1.0 octave neighborhood.
+            var isNarrowNull = [Bool](repeating: false, count: bands.count)
+            for b in bands.indices where bands[b] < schroederHz {
+                guard let v = s[b] else { continue }
+                var flanks: [Double] = []
+                for j in bands.indices where j != b {
+                    guard let vj = s[j] else { continue }
+                    let d = abs(logF[j] - logF[b])
+                    if d >= 0.30 && d <= 1.0 { flanks.append(vj) }
+                }
+                if flanks.count >= 2 {
+                    flanks.sort()
+                    // Upper-median of flanking neighborhood estimates the non-cancelled baseline.
+                    let localRef = flanks[(flanks.count * 2) / 3]
+                    if v < localRef - 3.5 {
+                        isNarrowNull[b] = true
+                    }
+                }
+            }
+
+            // Build desired correction curve per band.
+            var want = [Double?](repeating: nil, count: bands.count)
+            for b in bands.indices where plays(k, b) {
+                guard let v = s[b] else { continue }
+                var c = targetVals[b] - v
+                let f = bands[b]
+                let highTHD = (bandTHD != nil && b < bandTHD!.count && (bandTHD![b] ?? 0) > 8.0)
+                    || (f < 160.0 && (bassTHD ?? 0) > 10.0)
+
+                if f < schroederHz {
+                    if isNarrowNull[b] && c > 0 {
+                        c = 0.0   // Never boost a narrow room cancellation null.
+                    }
+                    if highTHD && c > 0 {
+                        c = 0.0   // Never boost where driver distortion is elevated.
+                    }
+                    if c > 0 && v < -4.0 {
+                        c = 0.0   // Don't force deep bass out of a rolling-off small driver.
+                    }
+                    if let x = crossoverHz, let bi = bassIndex, k == bi, f < x * 0.9 {
+                        c = max(modalMaxCut, min(0.0, c))   // Below crossover: tame room boom only.
+                    } else {
+                        c = max(modalMaxCut, min(modalMaxBoost, c))
+                    }
+                } else {
+                    if c > 0 && f > 8000.0 && v < -4.0 { c = 0.0 }
+                    if highTHD && c > 0 { c = 0.0 }
+                    c = max(highMaxCut, min(highMaxBoost, c))
+                }
+                want[b] = c
+            }
+
+            return fitParametricFilters(want: want, isNarrowNull: isNarrowNull, bands: bands, sampleRate: sampleRate)
+        }
+    }
+
+    /// Fits up to 9 parametric peaking filters (5 modal <300 Hz + 4 broad >=300 Hz) to `want`
+    /// using greedy peak-seeded initialization followed by bounded coordinate descent.
+    private static func fitParametricFilters(
+        want: [Double?],
+        isNarrowNull: [Bool],
+        bands: [Double],
+        sampleRate: Double
+    ) -> [ParametricBand] {
+        let logF = bands.map { log2(max($0, 1.0)) }
+        let activeIdx = bands.indices.filter { want[$0] != nil }
+        guard !activeIdx.isEmpty else { return [] }
+
+        struct ZoneSpec {
+            let maxCount: Int
+            let fMin: Double, fMax: Double
+            let qMin: Double, qMax: Double
+            let gMin: Double, gMax: Double
+            let minTriggerDB: Double
+            let minOctaveSep: Double
+        }
+        let zones = [
+            ZoneSpec(maxCount: 5, fMin: 40, fMax: schroederHz - 1, qMin: 1.5, qMax: 6.0,
+                     gMin: modalMaxCut, gMax: modalMaxBoost, minTriggerDB: 1.2, minOctaveSep: 0.25),
+            ZoneSpec(maxCount: 4, fMin: schroederHz, fMax: 16000, qMin: 0.5, qMax: 1.5,
+                     gMin: highMaxCut, gMax: highMaxBoost, minTriggerDB: 1.0, minOctaveSep: 0.55),
+        ]
+
+        var filters: [(band: ParametricBand, zone: Int)] = []
+
+        func currentResponse(_ idx: Int) -> Double {
+            responseDB(filters: filters.map(\.band), at: bands[idx], sampleRate: sampleRate)
+        }
+
+        func respectsSpacing(_ freq: Double, zoneIndex zi: Int, in existing: [ParametricBand], zonesOfExisting: [Int], skipIndex: Int? = nil) -> Bool {
+            let minSep = zones[zi].minOctaveSep
+            let logFreq = log2(max(freq, 1.0))
+            for (idx, b) in existing.enumerated() {
+                if idx == skipIndex || zonesOfExisting[idx] != zi { continue }
+                if abs(logFreq - log2(max(b.freq, 1.0))) < minSep { return false }
+            }
+            return true
+        }
+
+        func objective(_ candidate: [ParametricBand]) -> Double {
+            var err = 0.0
+            for b in activeIdx {
+                let target = want[b]!
+                let actual = responseDB(filters: candidate, at: bands[b], sampleRate: sampleRate)
+                let diff = actual - target
+                var w = 1.0
+                // Strongly penalize boosting a protected narrow room null.
+                if isNarrowNull[b] && actual > 0.3 {
+                    err += 12.0 * (actual - 0.3) * (actual - 0.3)
+                }
+                // Strongly penalize cumulative cascade boost exceeding safe headroom (+4.5 dB broad / +3.5 dB modal).
+                let maxBoost = bands[b] >= schroederHz ? 4.4 : 3.4
+                if actual > maxBoost {
+                    let over = actual - maxBoost
+                    err += 80.0 * over * over
+                }
+                // Slightly emphasize modal peak cuts (<300 Hz) for cleaner bass.
+                if bands[b] < schroederHz && target < -2.0 { w = 1.5 }
+                err += w * diff * diff
+            }
+            return err
+        }
+
+        // 1. Greedy seeding per zone.
+        for (zi, z) in zones.enumerated() {
+            let zoneIdx = activeIdx.filter { bands[$0] >= z.fMin && bands[$0] <= z.fMax }
+            guard !zoneIdx.isEmpty else { continue }
+            for _ in 0..<z.maxCount {
+                var bestB = -1
+                var bestScore = 0.0
+                var bestRes = 0.0
+                let existingBands = filters.map(\.band)
+                let existingZones = filters.map(\.zone)
+                for b in zoneIdx {
+                    if isNarrowNull[b] && (want[b] ?? 0) >= 0 { continue }
+                    if !respectsSpacing(bands[b], zoneIndex: zi, in: existingBands, zonesOfExisting: existingZones) { continue }
+                    let r = want[b]! - currentResponse(b)
+                    // Prioritize cutting modal peaks slightly over modest boosts.
+                    let priority = (zi == 0 && r < 0) ? 1.25 : 1.0
+                    let sc = abs(r) * priority
+                    if sc > bestScore {
+                        bestScore = sc
+                        bestB = b
+                        bestRes = r
+                    }
+                }
+                guard bestB >= 0, abs(bestRes) >= z.minTriggerDB else { break }
+
+                // Estimate Q from the half-height width of the residual lobe around `bestB`.
+                let sign = bestRes >= 0 ? 1.0 : -1.0
+                let halfH = abs(bestRes) * 0.5
+                var lo = bestB, hi = bestB
+                while lo > 0 {
+                    let p = lo - 1
+                    guard let wp = want[p] else { break }
+                    let rp = wp - currentResponse(p)
+                    if rp * sign >= halfH { lo = p } else { break }
+                }
+                while hi + 1 < bands.count {
+                    let n = hi + 1
+                    guard let wn = want[n] else { break }
+                    let rn = wn - currentResponse(n)
+                    if rn * sign >= halfH { hi = n } else { break }
+                }
+                let bwOct = max(0.18, (logF[hi] - logF[lo]) + 0.25)
+                let qRaw = pow(2.0, bwOct * 0.5) / max(pow(2.0, bwOct) - 1.0, 0.05)
+                let qEst = max(z.qMin, min(z.qMax, qRaw))
+                let gEst = max(z.gMin, min(z.gMax, bestRes))
+                let fEst = max(z.fMin, min(z.fMax, bands[bestB]))
+                let seed = ParametricBand(freq: fEst, q: qEst, gainDB: gEst)
+
+                let baseErr = objective(filters.map(\.band))
+                var cand = filters.map(\.band) + [seed]
+                if objective(cand) < baseErr - 0.5 {
+                    filters.append((seed, zi))
+                } else {
+                    // Try tighter Q if broad seed spilled onto neighboring null/error.
+                    cand[cand.count - 1].q = min(z.qMax, max(z.qMin, qEst * 1.6))
+                    cand[cand.count - 1].gainDB = gEst * 0.7
+                    if objective(cand) < baseErr - 0.5 {
+                        filters.append((cand.last!, zi))
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+
+        guard !filters.isEmpty else { return [] }
+
+        // 2. Joint bounded coordinate-descent refinement (removes filter-overlap overshoot).
+        let gainSteps = [2.0, 0.8, 0.25]
+        let qFactors = [1.35, 1.15]
+        let fFactors = [1.08, 1.03]
+        var curBands = filters.map(\.band)
+        var curErr = objective(curBands)
+
+        let filterZones = filters.map(\.zone)
+        for pass in 0..<4 {
+            let gStep = gainSteps[min(pass, gainSteps.count - 1)]
+            let qFac = qFactors[min(pass, qFactors.count - 1)]
+            let fFac = fFactors[min(pass, fFactors.count - 1)]
+            for i in filters.indices {
+                let zi = filterZones[i]
+                let z = zones[zi]
+                // Refine gain
+                for dir in [-1.0, 1.0] {
+                    let gTry = max(z.gMin, min(z.gMax, curBands[i].gainDB + dir * gStep))
+                    guard abs(gTry - curBands[i].gainDB) > 1e-4 else { continue }
+                    let old = curBands[i].gainDB
+                    curBands[i].gainDB = gTry
+                    let e = objective(curBands)
+                    if e < curErr { curErr = e } else { curBands[i].gainDB = old }
+                }
+                // Refine Q
+                for mult in [qFac, 1.0 / qFac] {
+                    let qTry = max(z.qMin, min(z.qMax, curBands[i].q * mult))
+                    guard abs(qTry - curBands[i].q) > 1e-4 else { continue }
+                    let old = curBands[i].q
+                    curBands[i].q = qTry
+                    let e = objective(curBands)
+                    if e < curErr { curErr = e } else { curBands[i].q = old }
+                }
+                // Refine center frequency (enforcing minimum octave spacing within zone)
+                for mult in [fFac, 1.0 / fFac] {
+                    let fTry = max(z.fMin, min(z.fMax, curBands[i].freq * mult))
+                    guard abs(fTry - curBands[i].freq) > 1e-3 else { continue }
+                    guard respectsSpacing(fTry, zoneIndex: zi, in: curBands, zonesOfExisting: filterZones, skipIndex: i) else { continue }
+                    let old = curBands[i].freq
+                    curBands[i].freq = fTry
+                    let e = objective(curBands)
+                    if e < curErr { curErr = e } else { curBands[i].freq = old }
+                }
+            }
+        }
+
+        // 3. Preserve headroom: if K-weighted net loudness shift across 500-2000 Hz exceeds +1.5 dB,
+        // smoothly scale down positive-gain filters so Room EQ never acts like a broadband boost.
+        let flatRef = [Double?](repeating: 0.0, count: bands.count)
+        if let netShift = kWeightedLevelDB(response: flatRef, filters: curBands, bands: bands, sampleRate: sampleRate),
+           netShift > 1.5 {
+            var lo = 0.0, hi = 1.0
+            for _ in 0..<10 {
+                let mid = 0.5 * (lo + hi)
+                let scaled = curBands.map { b in
+                    b.gainDB > 0 ? ParametricBand(freq: b.freq, q: b.q, gainDB: b.gainDB * mid) : b
+                }
+                let s = kWeightedLevelDB(response: flatRef, filters: scaled, bands: bands, sampleRate: sampleRate) ?? 0.0
+                if s > 1.5 { hi = mid } else { lo = mid }
+            }
+            curBands = curBands.map { b in
+                b.gainDB > 0 ? ParametricBand(freq: b.freq, q: b.q, gainDB: b.gainDB * lo) : b
+            }
+        }
+
+        // Prune negligible bands and sort by frequency.
+        return curBands
+            .filter { abs($0.gainDB) >= 0.4 }
+            .sorted { $0.freq < $1.freq }
+            .map {
+                ParametricBand(
+                    freq: ($0.freq * 10).rounded() / 10,
+                    q: ($0.q * 100).rounded() / 100,
+                    gainDB: ($0.gainDB * 10).rounded() / 10
+                )
+            }
+    }
+
+    // MARK: Legacy Fixed-Octave Tone Matching (Preserved API)
 
     /// Per-speaker EQ gains (dB, one per `eqBands`) that pull every speaker towards the group's
     /// average sound. `bassIndex`/`crossoverHz`: with a bass speaker, the others don't play below the
@@ -93,18 +543,32 @@ enum ToneMatch {
         return g.map { ($0 * 10).rounded() / 10 }
     }
 
-    /// Response (dB) at `f` of the octave peaking filters with these gains.
+    /// Response (dB) at `f` of the fixed octave peaking filters with these gains.
     static func responseDB(gains: [Double], at f: Double, sampleRate: Double = 48000) -> Double {
         var total = 0.0
         for (i, fc) in eqBands.enumerated() where i < gains.count && abs(gains[i]) >= 0.05 {
             let c = peaking(freq: fc, gainDB: gains[i], sampleRate: sampleRate)
-            let w = 2 * Double.pi * f / sampleRate
-            // |H(e^jw)| for b0 + b1 z^-1 + b2 z^-2 over 1 + a1 z^-1 + a2 z^-2
-            let nr = c[0] + c[1] * cos(w) + c[2] * cos(2 * w), ni = -(c[1] * sin(w) + c[2] * sin(2 * w))
-            let dr = 1 + c[3] * cos(w) + c[4] * cos(2 * w), di = -(c[3] * sin(w) + c[4] * sin(2 * w))
-            total += 10 * log10((nr * nr + ni * ni) / (dr * dr + di * di))
+            total += biquadMagDB(c, at: f, sampleRate: sampleRate)
         }
         return total
+    }
+
+    /// Response (dB) at `f` of an arbitrary cascade of parametric peaking filters.
+    static func responseDB(filters: [ParametricBand], at f: Double, sampleRate: Double = 48000) -> Double {
+        var total = 0.0
+        for band in filters where abs(band.gainDB) >= 0.05 {
+            let c = peaking(freq: band.freq, gainDB: band.gainDB, sampleRate: sampleRate, q: band.q)
+            total += biquadMagDB(c, at: f, sampleRate: sampleRate)
+        }
+        return total
+    }
+
+    /// Magnitude response (dB) of a single normalized biquad `[b0, b1, b2, a1, a2]` at frequency `f`.
+    static func biquadMagDB(_ c: [Double], at f: Double, sampleRate: Double) -> Double {
+        let w = 2 * Double.pi * f / sampleRate
+        let nr = c[0] + c[1] * cos(w) + c[2] * cos(2 * w), ni = -(c[1] * sin(w) + c[2] * sin(2 * w))
+        let dr = 1 + c[3] * cos(w) + c[4] * cos(2 * w), di = -(c[3] * sin(w) + c[4] * sin(2 * w))
+        return 10 * log10(max((nr * nr + ni * ni) / max(dr * dr + di * di, 1e-30), 1e-30))
     }
 
     /// RBJ peaking biquad: [b0, b1, b2, a1, a2].
@@ -112,31 +576,108 @@ enum ToneMatch {
         let f = min(freq, sampleRate * 0.45)
         let A = pow(10, gainDB / 40)
         let w0 = 2 * Double.pi * f / sampleRate
-        let alpha = sin(w0) / (2 * q)
+        let alpha = sin(w0) / (2 * max(q, 0.1))
         let cs = cos(w0)
         let a0 = 1 + alpha / A
         return [(1 + alpha * A) / a0, -2 * cs / a0, (1 - alpha * A) / a0, -2 * cs / a0, (1 - alpha / A) / a0]
     }
 
+    // MARK: ITU-R BS.1770-4 K-Weighted Loudness
+
+    /// Exact ITU-R BS.1770-4 K-weighting squared magnitude response at physical frequency `f` (Hz).
+    /// Evaluated from the standard 48 kHz pre-filter high-shelf + RLB high-pass biquads.
+    static func kWeightMagSq(at f: Double) -> Double {
+        let sr = 48000.0
+        let fClamped = min(max(f, 10.0), 22000.0)
+        // Stage 1: Acoustic head-diffraction high-shelf (+4 dB above ~1.6 kHz)
+        let s1 = [1.53512485958697, -2.69169618940638, 1.19839281085285,
+                  -1.69065929318241, 0.73248077421585]
+        // Stage 2: RLB high-pass (~38 Hz)
+        let s2 = [1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621]
+        let db = biquadMagDB(s1, at: fClamped, sampleRate: sr) + biquadMagDB(s2, at: fClamped, sampleRate: sr)
+        return pow(10.0, db / 10.0)
+    }
+
+    /// Post-EQ ITU-R BS.1770 K-weighted perceived loudness (dB) integrated in linear power over
+    /// the standard 500 Hz–2 kHz band-limited pink-noise calibration band.
+    /// Integrating linear power prevents a single narrow comb-filter null from dragging level down,
+    /// and including `filters` ensures loudness matches *after* Room EQ is applied.
+    static func kWeightedLevelDB(
+        response: [Double?],
+        filters: [ParametricBand]? = nil,
+        bands: [Double] = analysisBands,
+        sampleRate: Double = 48000
+    ) -> Double? {
+        guard response.count == bands.count else { return nil }
+        let idx = bands.indices.filter { bands[$0] >= 500.0 && bands[$0] <= 2000.0 && response[$0] != nil }
+        guard idx.count >= 3 else { return nil }
+        var pSum = 0.0, wSum = 0.0
+        for b in idx {
+            let f = bands[b]
+            // Approximate log-octave width of band `b` so non-uniform grids weight equal energy/octave (pink noise).
+            let loF = b > 0 ? sqrt(bands[b - 1] * f) : f / pow(2.0, 1.0 / 6.0)
+            let hiF = b + 1 < bands.count ? sqrt(f * bands[b + 1]) : f * pow(2.0, 1.0 / 6.0)
+            let octW = max(log2(hiF / loF), 1e-4)
+            let eqDB = filters.map { responseDB(filters: $0, at: f, sampleRate: sampleRate) } ?? 0.0
+            let totalDB = response[b]! + eqDB
+            let w = kWeightMagSq(at: f) * octW
+            pSum += pow(10.0, totalDB / 10.0) * w
+            wSum += w
+        }
+        guard wSum > 0, pSum > 0 else { return nil }
+        return 10.0 * log10(pSum / wSum)
+    }
+
+    // MARK: Automatic Bass Management
+
     /// Automatic bass management from the sweeps: the crossover sits just above where the smallest
-    /// other speaker runs out of bass, and the bass level makes the bass speaker's low end as loud
-    /// as its midrange (so, after level matching, as loud as the rest).
-    static func bassSetup(_ responses: [[Double?]?], bassIndex: Int) -> (crossoverHz: Double, levelDB: Double)? {
-        guard bassIndex < responses.count, let bassN = responses[bassIndex].flatMap(normalized) else { return nil }
+    /// other speaker runs out of bass (or exceeds 8% harmonic distortion, ignoring single-band room nulls),
+    /// capped at 100 Hz so bass routed to the bass speaker stays strictly non-localizable.
+    static func bassSetup(
+        _ responses: [[Double?]?],
+        bassIndex: Int,
+        thdByBand: [[Double?]?]? = nil,
+        bands: [Double] = analysisBands
+    ) -> (crossoverHz: Double, levelDB: Double)? {
+        guard bassIndex < responses.count, let bassN = responses[bassIndex].flatMap({ normalized($0, bands: bands) }) else { return nil }
+        let startIdx = bands.indices.min { abs(bands[$0] - 400) < abs(bands[$1] - 400) } ?? (bands.count / 3)
         var limit = 60.0
         for (k, r) in responses.enumerated() where k != bassIndex {
-            guard let n = r.flatMap(normalized) else { continue }
-            // Lowest band from which everything up to 400 Hz is within 6 dB of the midrange.
-            var b = analysisBands.firstIndex(of: 400)!
-            while b > 0, let v = n[b - 1], v > -6 { b -= 1 }
-            limit = max(limit, analysisBands[b])
+            guard let n = r.flatMap({ normalized($0, bands: bands) }) else { continue }
+            let thd = (thdByBand != nil && k < thdByBand!.count) ? thdByBand![k] : nil
+            var b = startIdx
+            while b > 0 {
+                guard let v = n[b - 1], v > -9 else { break }
+                if let t = thd, b - 1 < t.count, let pct = t[b - 1], pct > 8.0 {
+                    // Driver distorting strongly at this bass band: stop walking lower to protect it.
+                    break
+                }
+                if v > -6 {
+                    b -= 1
+                } else if b >= 2, let v2 = n[b - 2], v2 > -6 {
+                    // Single-band room dip/null: keep walking down if the next band recovers.
+                    b -= 2
+                } else {
+                    break
+                }
+            }
+            limit = max(limit, bands[b])
         }
-        let crossover = max(60, min(200, (limit * 1.15 / 10).rounded() * 10))
-        let low = analysisBands.indices
-            .filter { analysisBands[$0] >= 45 && analysisBands[$0] <= crossover * 0.8 }
+        // Strictly capped at 60...100 Hz so bass sent to the bass speaker remains non-localizable.
+        let crossover = max(60.0, min(100.0, (limit * 1.15 / 10.0).rounded() * 10.0))
+        let primary = bands.indices
+            .filter { bands[$0] >= 50 && bands[$0] <= crossover * 0.9 }
+            .compactMap { bassN[$0] }
+        let low = primary.count >= 2 ? primary : bands.indices
+            .filter { bands[$0] >= 40 && bands[$0] <= crossover * 0.9 }
             .compactMap { bassN[$0] }
         guard low.count >= 2 else { return (crossover, 0) }
         let level = -(low.reduce(0, +) / Double(low.count))
-        return (crossover, max(-6, min(9, (level * 2).rounded() / 2)))
+        return (crossover, max(-4, min(4.5, (level * 2).rounded() / 2)))
+    }
+
+    /// Backwards-compatible overload matching the original 2-argument signature.
+    static func bassSetup(_ responses: [[Double?]?], bassIndex: Int) -> (crossoverHz: Double, levelDB: Double)? {
+        bassSetup(responses, bassIndex: bassIndex, thdByBand: nil, bands: analysisBands)
     }
 }

@@ -3,131 +3,286 @@ import SwiftUI
 struct CalibrationPanel: View {
     @EnvironmentObject var model: AppModel
     @State private var showCheck = false
+    @State private var showInspector = false
+    @State private var showAdvanced = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("Sync & Calibration").font(.title3.weight(.semibold))
+            // 1. Sync & Setup
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Sync & Setup").font(.title3.weight(.semibold))
 
-            Text("Bluetooth speakers lag by 100–300 ms. SpeakerSync delays the faster speakers so everything lands at your ears together — the slowest speaker sets the pace.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                phase
 
-            phase
-
-            // iPhone
-            GroupBox {
-                HStack(alignment: .top, spacing: 10) {
+                // Compact iPhone status
+                HStack(spacing: 8) {
                     Image(systemName: "iphone.radiowaves.left.and.right")
-                        .font(.title2)
                         .foregroundStyle(model.phones.isEmpty ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tint))
-                    VStack(alignment: .leading, spacing: 4) {
-                        if model.phones.isEmpty {
-                            Text("No iPhone connected").font(.headline)
-                            Text("Open SpeakerSync Remote on your iPhone (same Wi-Fi), sit where you listen, and tap Calibrate. Best accuracy.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } else {
-                            Text(model.phones.joined(separator: ", ")).font(.headline)
-                            Text("Connected — calibrate from the phone at your listening spot.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                    if model.phones.isEmpty {
+                        Text("Open iPhone Remote on same Wi-Fi for seat calibration")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("iPhone: \(model.phones.joined(separator: ", "))")
+                            .font(.caption.weight(.medium))
                     }
+                    Spacer()
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(4)
-            }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(RoundedRectangle(cornerRadius: 8).fill(.quaternary.opacity(0.45)))
 
-            // Mac mic
-            GroupBox {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Or use this Mac's microphone").font(.headline)
-                    Text("Put the Mac roughly where you sit. Plays a few chirps and one sweep on each speaker, one at a time, at your volume.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    HStack {
+                HStack(spacing: 8) {
+                    Button {
+                        model.beginCalibration(verify: false, phone: nil)
+                    } label: {
+                        Label("Calibrate", systemImage: "waveform.badge.mic")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Button {
+                        model.quickResyncWithMacMic()
+                    } label: {
+                        Label("Quick 2.5s", systemImage: "bolt.fill")
+                    }
+                    .help("Fast 2.5-second timing re-sync using the Mac mic without disturbing EQ or levels")
+                    .disabled(!model.running)
+                }
+                .disabled(busy || model.activeDevices.isEmpty)
+
+                HStack(spacing: 8) {
+                    Button {
+                        showCheck = true
+                    } label: {
+                        Label("Surround check", systemImage: "dot.radiowaves.left.and.right")
+                    }
+                    .disabled(!model.running || model.activeDevices.count < 2 || busy)
+
+                    Button {
+                        model.setChannelWalk(model.source != .channelWalk)
+                    } label: {
+                        Label(model.source == .channelWalk ? "Stop walk" : "7.1 Walk",
+                              systemImage: "hifispeaker.2.fill")
+                    }
+
+                    if !model.lastResponsesByUID.isEmpty || !model.lastMeasurements.isEmpty {
                         Button {
-                            model.beginCalibration(verify: false, phone: nil)
+                            showInspector = true
                         } label: {
-                            Label("Calibrate", systemImage: "waveform.badge.mic")
+                            Label("Inspect", systemImage: "chart.xyaxis.line")
                         }
-                        .buttonStyle(.borderedProminent)
-                        Button("Verify sync") {
-                            model.beginCalibration(verify: true, phone: nil)
-                        }
-                        .help("Plays chirps with the current delays applied and fine-tunes what's left")
-                        .disabled(!model.isCalibrated)
                     }
-                    .disabled(busy || model.activeDevices.isEmpty)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(4)
-            }
+                .controlSize(.small)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Calibrating also sets").font(.subheadline.weight(.semibold))
-                Toggle("Loudness, so all speakers are equally loud (iPhone only)", isOn: $model.matchLevels)
-                    .help("Turns louder speakers down (max 10 dB) so all of them reach you at the same level. Only used when calibrating from your seat with the iPhone: the Mac's mic sits next to its own speakers.")
-                Toggle("Tone, so the speakers sound alike", isOn: $model.tone.on)
-                    .help("Measures each speaker's bass, mids and treble with a sweep and EQs them towards the group's average sound. Cuts up to 9 dB, boosts up to 4 dB, never boosts what a speaker can't play. Best from your seat with the iPhone.")
-                Toggle("Bass speaker crossover and level", isOn: $model.tone.autoBass)
-                    .help("Sets the crossover just above where the smallest speaker runs out of bass, and the bass level so the bass speaker's low end matches the rest.")
-                    .disabled(!model.bass.on)
-            }
-
-            if !model.lastMeasurements.isEmpty {
-                results
-            }
-
-            ToneSummary()
-
-            HStack {
-                Button {
-                    showCheck = true
-                } label: {
-                    Label("Surround check", systemImage: "dot.radiowaves.left.and.right")
+                if !model.lastMeasurements.isEmpty {
+                    results
                 }
-                .disabled(!model.running || model.activeDevices.count < 2 || busy)
-                Text("Test noise goes around you, one speaker at a time. Trim levels by ear.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
             .sheet(isPresented: $showCheck) {
                 SurroundCheckView().environmentObject(model)
             }
-
-            Divider()
-
-            VideoSyncControls()
-
-            Divider()
-
-            SurroundControls()
-
-            Divider()
-
-            BassControls()
-
-            Divider()
-
-            EqualizerControls()
-
-            Divider()
-
-            Picker("Clock", selection: Binding(get: { model.clockUID ?? "" }, set: { model.clockUID = $0.isEmpty ? nil : $0 })) {
-                Text("Automatic (built-in)").tag("")
-                ForEach(model.activeDevices.filter { !$0.isBluetooth }) { d in Text(d.name).tag(d.uid) }
+            .sheet(isPresented: $showInspector) {
+                CalibrationInspectorSheet().environmentObject(model)
             }
-            .help("The device whose clock the others follow (with drift correction)")
 
-            Button("Reset delays to reported latencies") {
-                model.applyLatencyEstimate()
+            Divider()
+
+            // 2. Sound (Essential Daily Controls)
+            VStack(alignment: .leading, spacing: 14) {
+                if model.source.isSurround || model.source == .channelWalk {
+                    SurroundInputPanel()
+                    Divider()
+                }
+
+                Text("Sound").font(.title3.weight(.semibold))
+
+                Picker("Mode", selection: $model.upmix.mode) {
+                    ForEach(UpmixMode.allCases) { m in Text(m.label).tag(m) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                if model.upmix.mode == .surround {
+                    Picker("Voicing", selection: $model.upmixPreset) {
+                        Text("Music").tag(UpmixPreset.music)
+                        Text("Balanced").tag(UpmixPreset.balanced)
+                        Text("Cinema").tag(UpmixPreset.cinema)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .help("Music: tighter front anchor. Balanced: natural wrap. Cinema: stronger dialogue lock & wider surround.")
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text("Rear surround")
+                            Spacer()
+                            Text("\(Int(model.upmix.surroundLevel * 100))%")
+                                .monospacedDigit().foregroundStyle(.secondary)
+                        }
+                        Slider(value: $model.upmix.surroundLevel, in: 0...2.0, step: 0.05)
+                    }
+                    .help("How loud the side and rear speakers play surround information (up to 200%).")
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle(isOn: $model.bass.on) {
+                        Text("Sub-bass boost")
+                    }
+                    .toggleStyle(.switch)
+                    if model.bass.on {
+                        HStack(spacing: 8) {
+                            Text("Sub power").font(.caption).foregroundStyle(.secondary).frame(width: 68, alignment: .leading)
+                            Slider(value: $model.bass.levelDB, in: -12...12, step: 0.5)
+                            Text(String(format: "%+.1f dB", model.bass.levelDB))
+                                .font(.caption.monospacedDigit()).frame(width: 54, alignment: .trailing)
+                        }
+                        .help("Deep non-localizable sub-bass output level on the bass speaker.")
+                    }
+                }
+
+                HStack {
+                    Toggle("Equalizer", isOn: $model.eq.on)
+                        .toggleStyle(.switch)
+                    Spacer()
+                    Menu(model.eq.preset) {
+                        ForEach(EQSettings.presets) { p in
+                            Button(p.name) { model.eq.apply(p) }
+                        }
+                    }
+                    .fixedSize()
+                    .disabled(!model.eq.on)
+                }
+
+                HStack {
+                    Toggle("Auto-level songs", isOn: $model.autoLevel.on)
+                        .toggleStyle(.switch)
+                    Spacer()
+                    if model.autoLevel.on && model.running {
+                        LiveMeters { m in
+                            Text(String(format: "%+.1f dB", m.autoLevelGainDB))
+                                .font(.caption2.monospacedDigit().weight(.medium))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+                                .foregroundStyle(.secondary)
+                                .help(String(format: "Live loudness: %.1f LUFS (target %.0f LUFS)", m.autoLevelLUFS, model.autoLevel.targetLUFS))
+                        }
+                    }
+                }
+                .help("Automatically matches loudness across quiet and loud songs without squashing dynamics.")
+
+                if model.running {
+                    LiveMeters { m in
+                        if m.limiterGainReductionDB < -1.5 {
+                            HStack(spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.caption2)
+                                Text(String(format: "Limiter %.1f dB", m.limiterGainReductionDB))
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(Color.orange.opacity(0.18)))
+                            .foregroundStyle(.orange)
+                            .help("Headroom protection active — lowering a speaker's Level or Fine-tune Bass restores dynamic punch.")
+                        }
+                    }
+                }
             }
-            .disabled(model.activeDevices.isEmpty)
+
+            Divider()
+
+            // 3. Advanced (Collapsed by Default)
+            DisclosureGroup("Advanced", isExpanded: $showAdvanced) {
+                VStack(alignment: .leading, spacing: 16) {
+                    // Calibration options
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Calibration options").font(.headline)
+                        HStack(spacing: 8) {
+                            Button("Verify sync") {
+                                model.beginCalibration(verify: true, phone: nil)
+                            }
+                            .disabled(busy || !model.isCalibrated)
+                            Button {
+                                model.setOrbit(model.source != .orbit)
+                            } label: {
+                                Label(model.source == .orbit ? "Stop orbit" : "Orbit test",
+                                      systemImage: "arrow.triangle.2.circlepath")
+                            }
+                        }
+                        .controlSize(.small)
+
+                        Toggle("Post-EQ loudness matching (iPhone only)", isOn: $model.matchLevels)
+                        Toggle("Room EQ (Schroeder parametric)", isOn: $model.tone.on)
+                        if model.tone.on {
+                            HStack {
+                                Text("Target curve").font(.caption).foregroundStyle(.secondary)
+                                Spacer()
+                                Picker("Target", selection: $model.tone.targetCurve) {
+                                    ForEach(TargetCurve.allCases) { t in Text(t.label).tag(t) }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .frame(width: 196)
+                            }
+                        }
+                        Toggle("Auto bass crossover & level", isOn: $model.tone.autoBass)
+                            .disabled(!model.bass.on)
+                    }
+
+                    ToneSummary(showInspector: $showInspector)
+
+                    Divider()
+
+                    SurroundAdvancedControls()
+
+                    Divider()
+
+                    BassAdvancedControls()
+
+                    Divider()
+
+                    EqualizerBandsOnly()
+
+                    if model.autoLevel.on {
+                        Divider()
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Target loudness").font(.headline)
+                            Picker("Target loudness", selection: $model.autoLevel.targetLUFS) {
+                                Text("Dynamic −18").tag(-18.0)
+                                Text("Balanced −16").tag(-16.0)
+                                Text("Loud −14").tag(-14.0)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            Text("Matches volume across songs using LUFS loudness without squashing dynamics.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    Divider()
+
+                    VideoSyncControls()
+
+                    Divider()
+
+                    Picker("Clock", selection: Binding(get: { model.clockUID ?? "" }, set: { model.clockUID = $0.isEmpty ? nil : $0 })) {
+                        Text("Automatic (built-in)").tag("")
+                        ForEach(model.activeDevices.filter { !$0.isBluetooth }) { d in Text(d.name).tag(d.uid) }
+                    }
+                    .help("The device whose clock the others follow (with drift correction)")
+
+                    Button("Reset delays to reported latencies") {
+                        model.applyLatencyEstimate()
+                    }
+                    .disabled(model.activeDevices.isEmpty)
+                }
+                .padding(.top, 10)
+            }
+            .font(.headline)
         }
     }
 
@@ -152,11 +307,11 @@ struct CalibrationPanel: View {
                     Label(viaPhone ? "Recording on iPhone — stay quiet" : "Listening — stay quiet",
                           systemImage: "mic.fill")
                         .foregroundStyle(.red)
-                    ProgressView(value: min(1, ctx.date.timeIntervalSince(start) / duration))
+                    ProgressView(value: min(1, ctx.date.timeIntervalSince(start) / max(0.1, duration)))
                 }
             }
         case .analyzing:
-            HStack { ProgressView().controlSize(.small); Text("Analyzing…") }
+            HStack { ProgressView().controlSize(.small); Text("Analyzing RIR & Room EQ…") }
         case .done:
             VStack(alignment: .leading, spacing: 4) {
                 Label("Calibrated — speakers aligned", systemImage: "checkmark.circle.fill")
@@ -179,7 +334,6 @@ struct CalibrationPanel: View {
 
     private var results: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Last measurement").font(.headline)
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 4) {
                 GridRow {
                     Text("Speaker"); Text("Arrives"); Text("Level"); Text("")
@@ -208,65 +362,37 @@ struct CalibrationPanel: View {
     }
 }
 
-/// Receiver-style sound field controls.
-struct SurroundControls: View {
+/// Advanced surround tuning parameters.
+struct SurroundAdvancedControls: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if model.source.isSurround {
-                SurroundInputPanel()
-                Divider()
-            }
-            Text("Sound field").font(.headline)
-            Picker("Mode", selection: $model.upmix.mode) {
-                ForEach(UpmixMode.allCases) { m in Text(m.label).tag(m) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            Text(model.upmix.mode == .surround
-                 ? "Each sound is placed where it sits in the mix, and room ambience wraps around you — like a receiver's upmixer."
-                 : "Left-side speakers play L, right-side play R, a centered pair (MacBook) plays L/R. No processing — cleanest sound.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            slider("Stage width", value: $model.upmix.stageWidth, range: 20...150,
-                   text: "\(Int(model.upmix.stageWidth))°",
-                   help: "Where hard-left/right sounds land. Past 90° the stage wraps around you (\"panorama\").")
-
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Surround tuning").font(.headline)
             if model.upmix.mode == .surround {
-                slider("Surround level", value: $model.upmix.surroundLevel, range: 0...1.5,
-                       text: "\(Int(model.upmix.surroundLevel * 100))%",
-                       help: "How much ambience the side/rear speakers get.")
+                slider("Stage width", value: $model.upmix.stageWidth, range: 20...150,
+                       text: "\(Int(model.upmix.stageWidth))°",
+                       help: "Where hard-left/right sounds land. Past 90° wraps around you.")
                 slider("Rear steering", value: $model.upmix.rearSteering, range: 0...1,
                        text: "\(Int(model.upmix.rearSteering * 100))%",
-                       help: "Sends out-of-phase sounds (surround-encoded movies, very wide effects) behind you.")
+                       help: "Sends out-of-phase surround content behind you.")
                 slider("Rear delay", value: $model.upmix.rearDelayMs, range: 0...30,
                        text: "\(Int(model.upmix.rearDelayMs)) ms",
-                       help: "A little extra delay on speakers behind you keeps voices anchored in front.")
+                       help: "Precedence delay on rear speakers keeps voices anchored in front.")
             }
             if !model.bass.on {
                 Toggle("Bass to all speakers", isOn: $model.upmix.bassToAll)
-                    .help("Like a receiver's bass management: low bass plays from every speaker, so the small ones add up.")
+                    .font(.callout)
             }
-
-            Button {
-                model.setOrbit(model.source != .orbit)
-            } label: {
-                Label(model.source == .orbit ? "Stop circling sound" : "Play circling test sound",
-                      systemImage: "arrow.triangle.2.circlepath")
-            }
-            .help("Noise that travels around you once every 5 seconds — check your speaker placement by ear.")
         }
     }
 
     private func slider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, text: String, help: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
-                Text(title)
+                Text(title).font(.callout)
                 Spacer()
-                Text(text).monospacedDigit().foregroundStyle(.secondary)
+                Text(text).font(.callout).monospacedDigit().foregroundStyle(.secondary)
             }
             Slider(value: value, in: range)
         }
@@ -274,25 +400,29 @@ struct SurroundControls: View {
     }
 }
 
-/// Format picker + live per-channel meters for discrete surround input.
+/// Format picker + live per-channel meters for discrete surround input & built-in Channel Walk.
 struct SurroundInputPanel: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Surround input").font(.headline)
+            Text(model.source == .channelWalk ? "Channel walk format" : "Surround input").font(.headline)
             Picker("Format", selection: $model.surroundFormat) {
                 ForEach(SurroundFormat.allCases) { f in Text(f.rawValue).tag(f) }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .help("The speaker system macOS will think it's playing to. 7.1.4 lets Dolby Atmos send height channels (folded onto your speakers).")
 
-            if model.running {
+            if model.running && model.source.isSurround {
+                let stereo = model.upmix.mode == .stereo
                 LiveMeters { m in
-                    Label(m.discrete ? "Receiving real surround — channels placed around you"
-                                     : "Only stereo arriving — using 3D upmix",
-                          systemImage: m.discrete ? "checkmark.circle.fill" : "waveform")
+                    let label: String = switch (m.discrete, stereo) {
+                    case (true, true): "Receiving surround — folded to clean stereo"
+                    case (true, false): "Receiving real surround — channels placed around you"
+                    case (false, true): "Only stereo arriving — playing clean stereo"
+                    case (false, false): "Only stereo arriving — using 3D upmix"
+                    }
+                    Label(label, systemImage: m.discrete ? "checkmark.circle.fill" : "waveform")
                         .font(.caption)
                         .foregroundStyle(m.discrete ? .green : .secondary)
                 }
@@ -303,9 +433,13 @@ struct SurroundInputPanel: View {
                 ForEach(chans.indices, id: \.self) { i in
                     LiveMeters { m in
                         let level = i < m.inChannels.count ? m.inChannels[i] : 0
+                        let active = m.testChannelIndex == i
                         VStack(spacing: 3) {
                             LevelBar(level: level).frame(height: 5)
-                            Text(chans[i].name).font(.caption2.monospaced()).foregroundStyle(level > 0.001 ? .primary : .secondary)
+                            Text(chans[i].name)
+                                .font(.caption2.monospaced())
+                                .fontWeight(active ? .bold : .regular)
+                                .foregroundStyle(active ? .orange : (level > 0.001 ? .primary : .secondary))
                         }
                     }
                 }
@@ -319,7 +453,7 @@ struct VideoSyncControls: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             Toggle(isOn: $model.lipSyncOn) {
                 Text("Video lip-sync").font(.headline)
             }
@@ -330,18 +464,17 @@ struct VideoSyncControls: View {
                 .fixedSize(horizontal: false, vertical: true)
             if model.lipSyncOn {
                 HStack {
-                    Text("Video delay")
+                    Text("Video delay").font(.callout)
                     Spacer()
                     Text(model.videoDelayMs > 0 ? String(format: "%.0f ms", model.videoDelayMs) : "—")
-                        .monospacedDigit().bold()
+                        .font(.callout).monospacedDigit().bold()
                 }
                 HStack(spacing: 8) {
-                    Text("Adjust").frame(width: 50, alignment: .leading)
+                    Text("Adjust").font(.callout).frame(width: 50, alignment: .leading)
                     Slider(value: $model.videoAdjustMs, in: -200...300, step: 5)
                     Text(String(format: "%+.0f ms", model.videoAdjustMs))
-                        .monospacedDigit().frame(width: 60, alignment: .trailing)
+                        .font(.callout).monospacedDigit().frame(width: 60, alignment: .trailing)
                 }
-                .help("If lips move before you hear the voice, drag right (+). If you hear the voice first, drag left (−).")
                 if model.videoAdjustMs != 0 {
                     Button("Reset adjustment") { model.videoAdjustMs = 0 }
                         .controlSize(.small)
@@ -352,35 +485,21 @@ struct VideoSyncControls: View {
 
     private var caption: String {
         if !model.lipSyncOn { return "Off: videos may run ahead of the sound." }
-        if model.source != .system { return "Works with the System audio source." }
-        if !model.running { return "When playing, the Mac's output becomes \"SpeakerSync\" so video players (Safari, Chrome, TV, QuickTime, IINA) hold the picture back to match. It switches back when you stop." }
-        return "Mac output is set to \"SpeakerSync\" so videos wait for the speakers. Use SpeakerSync's volume; the keyboard volume keys don't control it."
+        if model.source != .system && !model.source.isSurround { return "Works with System audio and Surround (Atmos) sources." }
+        if model.driverInstalled {
+            return "Active via native SpeakerSync.driver — supports Stereo and 7.1.4 Atmos with native volume keys."
+        }
+        return "Active via aggregate lip-sync device."
     }
 }
 
-/// 10-band graphic EQ for everything SpeakerSync plays (all apps, not just Music).
-struct EqualizerControls: View {
+/// 10-band graphic EQ sliders (shown inside Advanced).
+struct EqualizerBandsOnly: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Toggle(isOn: $model.eq.on) { Text("Equalizer").font(.headline) }
-                    .toggleStyle(.switch)
-                Spacer()
-                Menu(model.eq.preset) {
-                    ForEach(EQSettings.presets) { p in
-                        Button(p.name) { model.eq.apply(p) }
-                    }
-                }
-                .fixedSize()
-                .disabled(!model.eq.on)
-            }
-            Text(caption)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
+        VStack(alignment: .leading, spacing: 8) {
+            Text("10-Band EQ Sliders").font(.headline)
             HStack(alignment: .bottom, spacing: 2) {
                 band(label: "Pre", value: Binding(
                     get: { model.eq.preampDB },
@@ -392,16 +511,10 @@ struct EqualizerControls: View {
                         set: { model.eq.gainsDB[i] = $0; model.eq.preset = "Custom" }))
                 }
             }
-            .frame(height: 150)
+            .frame(height: 140)
             .disabled(!model.eq.on)
             .opacity(model.eq.on ? 1 : 0.45)
         }
-    }
-
-    private var caption: String {
-        if !model.eq.on { return "Off: speakers play the source as-is." }
-        if let p = EQSettings.presets.first(where: { $0.name == model.eq.preset }) { return p.help }
-        return "Custom curve. Keep the preamp at about minus your biggest boost to avoid distortion."
     }
 
     private func band(label: String, value: Binding<Double>) -> some View {
@@ -416,11 +529,9 @@ struct EqualizerControls: View {
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
-        .help("\(label): double-click the number to reset")
     }
 }
 
-/// A standard Slider turned upright.
 struct VerticalSlider: View {
     @Binding var value: Double
     var range: ClosedRange<Double>
@@ -437,20 +548,13 @@ struct VerticalSlider: View {
     }
 }
 
-/// Receiver-style bass management: deep bass from every channel goes to one capable speaker.
-struct BassControls: View {
+/// Advanced bass management controls (shown inside Advanced).
+struct BassAdvancedControls: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Toggle(isOn: $model.bass.on) { Text("Bass speaker").font(.headline) }
-                .toggleStyle(.switch)
-            Text(model.bass.on
-                 ? "Deep bass can't be heard from a direction, so it all goes to one speaker and the others skip it. Small speakers sound cleaner and less boomy."
-                 : "Off: every speaker plays its own bass.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            Text("Bass management").font(.headline)
             if model.bass.on {
                 Picker("Plays the bass", selection: Binding(
                     get: { model.bass.speakerUID ?? "" },
@@ -458,12 +562,26 @@ struct BassControls: View {
                     Text("Automatic (\(autoName))").tag("")
                     ForEach(model.activeDevices) { d in Text(d.name).tag(d.uid) }
                 }
-                row("Crossover", value: $model.bass.crossoverHz, range: 60...200, step: 5,
+                .font(.callout)
+                row("Crossover", value: $model.bass.crossoverHz, range: 60...140, step: 5,
                     text: "\(Int(model.bass.crossoverHz)) Hz",
-                    help: "Bass below this goes only to the bass speaker. Lower = more directional sound from the small speakers; higher = less boom from them. 100-150 Hz suits small Bluetooth speakers.")
-                row("Bass level", value: $model.bass.levelDB, range: -12...12, step: 0.5,
-                    text: String(format: "%+.1f dB", model.bass.levelDB),
-                    help: "How loud the bass speaker plays the deep bass.")
+                    help: "Keep ≤95 Hz so sub-bass stays invisible and non-localizable.")
+                Toggle("Keep front bass (Sub assist)", isOn: $model.bass.keepFrontBass)
+                    .font(.callout)
+                    .help("Keeps full-range bass on front speakers while boosting deep non-localizable sub-bass (<crossover) on the bass speaker.")
+                Toggle("LR8 steep crossover (48 dB/oct)", isOn: $model.bass.steepCrossover)
+                    .font(.callout)
+                row("Front punch", value: $model.bass.virtualBass, range: 0...1, step: 0.05,
+                    text: "\(Int(model.bass.virtualBass * 100))%",
+                    help: "MaxxBass missing-fundamental harmonics routed strictly to front speakers.")
+                Toggle("Dynamic loudness (ISO 226 DynEQ)", isOn: $model.bass.dynEQ)
+                    .font(.callout)
+                Toggle("Subwoofer only (isolated bass)", isOn: $model.bass.subOnly)
+                    .font(.callout)
+            } else {
+                Text("Turn on Sub-bass boost above to configure crossover & sub assist.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -476,39 +594,43 @@ struct BassControls: View {
     private func row(_ label: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double,
                      text: String, help: String) -> some View {
         HStack(spacing: 8) {
-            Text(label).frame(width: 74, alignment: .leading)
+            Text(label).font(.callout).frame(width: 74, alignment: .leading)
             Slider(value: value, in: range, step: step)
-            Text(text).monospacedDigit().frame(width: 64, alignment: .trailing)
+            Text(text).font(.callout).monospacedDigit().frame(width: 64, alignment: .trailing)
         }
         .help(help)
     }
 }
 
-/// Each speaker's tone-matching EQ as a small bar chart (cut down, boost up).
+/// Compact Room EQ summary + button to open the Audyssey/REW-style Calibration Inspector sheet.
 struct ToneSummary: View {
     @EnvironmentObject var model: AppModel
+    @Binding var showInspector: Bool
 
     var body: some View {
         let rows = model.activeDevices.compactMap { d in model.configs[d.uid]?.toneDB.map { (d.name, $0) } }
         if !rows.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("Tone matching").font(.headline)
+                    Text("Room EQ").font(.headline)
                     Spacer()
+                    if !model.lastResponsesByUID.isEmpty {
+                        Button("Graph…") { showInspector = true }
+                            .controlSize(.small)
+                    }
                     Button("Reset") { model.resetTone() }
                         .controlSize(.small)
-                        .help("Remove the tone-matching EQ from every speaker")
                 }
                 ForEach(rows, id: \.0) { name, gains in
                     HStack(spacing: 10) {
-                        Text(name).font(.caption).lineLimit(1).frame(width: 120, alignment: .leading)
+                        Text(name).font(.caption).lineLimit(1).frame(width: 110, alignment: .leading)
                         ToneBars(gains: gains)
-                            .frame(height: 30)
+                            .frame(height: 26)
                             .opacity(model.tone.on ? 1 : 0.35)
                     }
                 }
                 HStack(spacing: 0) {
-                    Spacer().frame(width: 130)
+                    Spacer().frame(width: 120)
                     ForEach(["63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"], id: \.self) { l in
                         Text(l).font(.system(size: 8)).foregroundStyle(.tertiary).frame(maxWidth: .infinity)
                     }
@@ -534,9 +656,134 @@ struct ToneBars: View {
                         .fill(gains[i] >= 0 ? Color.accentColor : Color.orange)
                         .frame(width: max(2, w * 0.6), height: max(1, abs(h)))
                         .position(x: w * (CGFloat(i) + 0.5), y: mid - h / 2)
-                        .help(String(format: "%+.1f dB", gains[i]))
                 }
             }
+        }
+    }
+}
+
+/// Audyssey / REW-style Calibration Inspector showing Before/Target/After FR, aligned RIR envelopes, and BT drift.
+struct CalibrationInspectorSheet: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var tab = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("Calibration Inspector", systemImage: "chart.xyaxis.line").font(.title2.weight(.semibold))
+                Spacer()
+                Picker("", selection: $tab) {
+                    Text("Frequency Response").tag(0)
+                    Text("Impulse & Drift").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 280)
+            }
+
+            if tab == 0 {
+                FrequencyChartView(
+                    series: frequencySeries(),
+                    targetDB: targetCurveValues(),
+                    targetLabel: model.tone.targetCurve.label,
+                    crossoverHz: model.bass.on ? model.bass.crossoverHz : nil,
+                    eqEnabled: model.tone.on,
+                    height: 300
+                )
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Aligned Impulse Envelopes (Farina ESS RIR)").font(.headline)
+                            ImpulseEnvelopeChartView(series: impulseSeries(), height: 150)
+                        }
+                        if !driftSeries().isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Chirp Repetition Drift (ms)").font(.headline)
+                                RepetitionDriftChartView(series: driftSeries(), height: 130)
+                            }
+                        }
+                        if !model.lastMeasurements.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Measured Metrics").font(.headline)
+                                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
+                                    GridRow {
+                                        Text("Speaker"); Text("Offset"); Text("SNR"); Text("Spread"); Text("Bass THD")
+                                    }
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    ForEach(model.lastMeasurements) { m in
+                                        GridRow {
+                                            Text(m.name).lineLimit(1)
+                                            Text(String(format: "+%.1f ms", m.offsetMs)).monospacedDigit()
+                                            Text(String(format: "%.0f dB", m.snrDB)).monospacedDigit()
+                                            Text(String(format: "%.1f ms", m.jitterMs)).monospacedDigit()
+                                            Text(m.thdBassPct.map { String(format: "%.1f%%", $0) } ?? "—").monospacedDigit()
+                                        }
+                                        .font(.callout)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 680, height: 470)
+    }
+
+    private func frequencySeries() -> [FrequencyCurveSeries] {
+        model.activeDevices.compactMap { d in
+            guard let resp = model.lastResponsesByUID[d.uid] else { return nil }
+            let cfg = model.configs[d.uid]
+            let delta: [Double]? = cfg?.toneFilters.map { filters in
+                ToneMatch.analysisBands.map { f in ToneMatch.responseDB(filters: filters, at: f, sampleRate: model.engine.sampleRate) }
+            }
+            return FrequencyCurveSeries(
+                id: d.uid,
+                name: d.name,
+                frequencies: ToneMatch.analysisBands,
+                measuredDB: resp,
+                graphicGainsDB: cfg?.toneDB,
+                eqDeltaDB: delta,
+                sampleRate: model.engine.sampleRate
+            )
+        }
+    }
+
+    private func targetCurveValues() -> [Double?]? {
+        switch model.tone.targetCurve {
+        case .harman:
+            return ToneMatch.harmanTarget(bands: ToneMatch.analysisBands).map { Optional($0) }
+        case .flat:
+            return Array(repeating: 0.0, count: ToneMatch.analysisBands.count)
+        case .matchFront:
+            return nil
+        }
+    }
+
+    private func impulseSeries() -> [ImpulseEnvelopeSeries] {
+        model.activeDevices.compactMap { d in
+            guard let etcDB = model.lastImpulsesByUID[d.uid], !etcDB.isEmpty else { return nil }
+            let n = etcDB.count
+            let times = (0..<n).map { i in -2.0 + 32.0 * Double(i) / Double(max(1, n - 1)) }
+            let amps = etcDB.map { Float(pow(10.0, $0 / 20.0)) }
+            return ImpulseEnvelopeSeries(id: d.uid, name: d.name, timesMs: times, amplitudes: amps)
+        }
+    }
+
+    private func driftSeries() -> [RepetitionDriftSeries] {
+        model.activeDevices.compactMap { d in
+            guard let reps = model.lastRepOffsetsByUID[d.uid], reps.count >= 2 else { return nil }
+            let base = reps[0]
+            let drift = model.lastMeasurements.first { $0.id == d.uid }?.driftMsPerSec
+            return RepetitionDriftSeries(id: d.uid, name: d.name, repOffsetsMs: reps.map { $0 - base }, driftMsPerSec: drift)
         }
     }
 }

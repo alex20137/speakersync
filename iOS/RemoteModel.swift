@@ -25,6 +25,12 @@ enum PhoneCalib: Equatable {
     }
 }
 
+/// Separate observable object for 12 Hz live telemetry so high-rate meter/radar redraws
+/// stay scoped strictly to tiny `RemoteLiveMeters` views.
+final class RemoteMeters: ObservableObject {
+    @Published var snapshot: MeterSnapshot?
+}
+
 final class RemoteModel: ObservableObject {
     @Published var found: [FoundMac] = []
     @Published var connectedName: String?
@@ -37,15 +43,21 @@ final class RemoteModel: ObservableObject {
     /// leads straight on to finding the speaker positions.
     private(set) var calibIsFull = false
 
+    let meters = RemoteMeters()
+
     private var browser: NWBrowser?
     private var conn: LineConnection<ServerMessage>?
     private var recorder: MicRecorder?
-    // Direction pass in progress (automatic placement).
+    private var wantsMeters = true
     private var directionOrientation: AVAudioSession.StereoOrientation?
     private var directionDone: ((Result<(planID: UUID, cues: [DirectionCue]), Error>) -> Void)?
     private var lastMac: String? {
         get { UserDefaults.standard.string(forKey: "lastMac") }
         set { UserDefaults.standard.set(newValue, forKey: "lastMac") }
+    }
+
+    var enabledSlots: [SlotInfo] {
+        (state?.slots ?? []).filter(\.isEnabled)
     }
 
     func startBrowsing() {
@@ -91,6 +103,9 @@ final class RemoteModel: ObservableObject {
                 self.connectingTo = nil
                 self.lastMac = mac.id
                 lc.send(ClientMessage.hello(deviceName: UIDevice.current.name))
+                if self.wantsMeters {
+                    lc.send(ClientMessage.setMeterSubscription(true))
+                }
             case .failed(let e):
                 self.banner = "Connection lost: \(e.localizedDescription)"
                 self.reset()
@@ -118,17 +133,33 @@ final class RemoteModel: ObservableObject {
         connectedName = nil
         connectingTo = nil
         state = nil
+        meters.snapshot = nil
         if calib.busy { calib = .idle }
     }
 
     func send(_ m: ClientMessage) { conn?.send(m) }
 
+    func setMeterSubscription(_ active: Bool) {
+        wantsMeters = active
+        send(.setMeterSubscription(active))
+    }
+
+    func setAutoLevel(_ settings: AutoLevelSettings) {
+        send(.setAutoLevel(settings))
+    }
+
     private func handle(_ m: ServerMessage) {
         switch m {
         case .state(let s):
             state = s
+        case .meters(let snap):
+            meters.snapshot = snap
         case .calibrationPlan(let plan):
-            if plan.direction == true { recordDirection(plan) } else { record(plan) }
+            if plan.direction == true {
+                if directionDone != nil { recordDirection(plan) }
+            } else if calib == .requesting {
+                record(plan)
+            }
         case .calibrationApplied(let ms):
             lastResult = ms
             calib = .applied
@@ -158,7 +189,7 @@ final class RemoteModel: ObservableObject {
             }
             self.calib = .requesting
             self.send(.startCalibration(verify: verify))
-            DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 14) {
                 if self.calib == .requesting { self.calib = .failed("The Mac didn't respond. Is SpeakerSync running there?") }
             }
         }
@@ -170,8 +201,6 @@ final class RemoteModel: ObservableObject {
         var errorDescription: String? { message }
     }
 
-    /// Automatic placement: asks the Mac for a short chirp pass and records it in stereo, the phone
-    /// held sideways in `orientation`. Returns what each speaker sounded like on the left vs right mic.
     func measureDirection(orientation: AVAudioSession.StereoOrientation,
                           done: @escaping (Result<(planID: UUID, cues: [DirectionCue]), Error>) -> Void) {
         MicRecorder.requestPermission { [weak self] ok in
@@ -189,6 +218,16 @@ final class RemoteModel: ObservableObject {
         }
     }
 
+    func cancelDirection() {
+        directionDone = nil
+        directionOrientation = nil
+        if let rec = recorder {
+            _ = rec.stop()
+            recorder = nil
+        }
+        UIApplication.shared.isIdleTimerDisabled = false
+    }
+
     private func recordDirection(_ plan: CalibrationPlan) {
         guard let orientation = directionOrientation, let done = directionDone else { return }
         let rec = MicRecorder()
@@ -204,13 +243,15 @@ final class RemoteModel: ObservableObject {
         send(.recordingStarted(planID: plan.id))
         UIApplication.shared.isIdleTimerDisabled = true
         DispatchQueue.main.asyncAfter(deadline: .now() + plan.recordDuration + 0.3) { [weak self] in
-            guard let self else { return }
+            guard let self, self.recorder === rec else { return }
             let (l, r) = rec.stopStereo()
             self.recorder = nil
+            UIApplication.shared.isIdleTimerDisabled = false
             let sr = rec.sampleRate
             DispatchQueue.global(qos: .userInitiated).async {
                 let result = Result { (planID: plan.id, cues: try CalibrationAnalyzer.directionCues(left: l, right: r, sampleRate: sr, plan: plan)) }
                 DispatchQueue.main.async {
+                    guard self.directionDone != nil else { return }
                     self.directionDone = nil
                     if case .failure(let e) = result {
                         self.send(.calibrationFailed(planID: plan.id, reason: e.localizedDescription))
@@ -244,11 +285,25 @@ final class RemoteModel: ObservableObject {
             let sr = rec.sampleRate
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    let result = try CalibrationAnalyzer.analyze(recording: samples, sampleRate: sr, plan: plan)
+                    let full = try CalibrationAnalyzer.analyzeFull(recording: samples, sampleRate: sr, plan: plan)
+                    var enriched = full.result
+                    for k in enriched.measurements.indices {
+                        if k < full.repOffsetsMs.count, !full.repOffsetsMs[k].isEmpty {
+                            enriched.measurements[k].repOffsetsMs = full.repOffsetsMs[k]
+                        }
+                        if k < full.thdBassPct.count {
+                            enriched.measurements[k].thdBassPct = full.thdBassPct[k]
+                        }
+                        if k < full.impulses.count, let imp = full.impulses[k], imp.valid {
+                            enriched.measurements[k].impulseEnvelope = CalibrationAnalyzer.analyzeImpulseEnvelope(
+                                imp.rir, peakIndex: imp.peakIndex, sampleRate: sr, durationMs: 30.0, points: 96
+                            )
+                        }
+                    }
                     DispatchQueue.main.async {
-                        self.lastResult = result.measurements
+                        self.lastResult = enriched.measurements
                         self.calib = .sent
-                        self.send(.calibrationResult(result))
+                        self.send(.calibrationResult(enriched))
                     }
                 } catch {
                     DispatchQueue.main.async {

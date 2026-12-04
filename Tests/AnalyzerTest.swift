@@ -289,6 +289,32 @@ struct AnalyzerTest {
         } else {
             check(false, "tone: no bass setup")
         }
+
+        // Anti-honk spacing & cumulative boost cap: even on a broad -10 dB dip, broad filters (>= 300 Hz)
+        // stay >= 0.55 octaves apart and combined cascade boost across 300-16000 Hz never exceeds +4.6 dB.
+        let fine: [Double] = (0..<60).map { 40.0 * pow(16000.0 / 40.0, Double($0) / 59.0) }
+        let deepDipResp: [Double?] = fine.map { f in
+            guard f >= 80 && f <= 16000 else { return 0.0 }
+            let d = log2(f / 1200.0)
+            return -10.0 * exp(-d * d / (2.0 * 0.65 * 0.65))
+        }
+        let dipEq = (ToneMatch.parametricCorrections(
+            responses: [deepDipResp], target: .flat, bands: fine, sampleRate: sr
+        ).first ?? nil) ?? []
+        let broadEq = dipEq.filter { $0.freq >= 300.0 }.sorted { $0.freq < $1.freq }
+        var minOctSep = 99.0
+        if broadEq.count >= 2 {
+            for i in 1..<broadEq.count {
+                minOctSep = min(minOctSep, log2(broadEq[i].freq / broadEq[i - 1].freq))
+            }
+        }
+        let maxCascadeBoost = fine.filter { $0 >= 300.0 && $0 <= 16000.0 }
+            .map { ToneMatch.responseDB(filters: dipEq, at: $0, sampleRate: sr) }
+            .max() ?? 0.0
+        check(minOctSep >= 0.549 && maxCascadeBoost <= 4.6,
+              String(format: "peq: anti-honk minOctSep=%.2f (>=0.55), maxCascadeBoost=%+.2f dB (<=+4.6 dB)",
+                     minOctSep > 50 ? 9.99 : minOctSep, maxCascadeBoost))
+
         return failures
     }
 }

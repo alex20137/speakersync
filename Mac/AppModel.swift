@@ -16,10 +16,17 @@ struct SpeakerConfig: Codable, Equatable {
     var trimMs: Double = 0
     var alignMs: Double = 0
     var muted = false
-    /// Low-shelf bass EQ (below ~150 Hz), dB.
+    /// Low-shelf bass EQ (below ~250 Hz), dB.
     var bassDB: Double = 0
-    /// Tone-matching EQ from the last calibration: dB per `ToneMatch.eqBands`. nil = none.
+    /// Legacy 9-band tone-matching EQ from calibration: dB per `ToneMatch.eqBands`. nil = none.
     var toneDB: [Double]?
+    /// Schroeder-aware parametric Room EQ filters (up to 9 bands). Preferred over `toneDB` when present.
+    var toneFilters: [ParametricBand]?
+    /// CoreAudio reported latency (ms) at the time this speaker was last calibrated (detects BT shifts).
+    var calibratedReportedLatencyMs: Double?
+    /// Seat-minus-Mac-mic arrival difference (ms) measured during dual-record iPhone calibration,
+    /// enabling 2.5-second no-iPhone Mac-mic Quick Re-Sync after Bluetooth reconnects.
+    var macMicGeomOffsetMs: Double?
 }
 
 extension SpeakerConfig {
@@ -37,6 +44,9 @@ extension SpeakerConfig {
         muted = try c.decodeIfPresent(Bool.self, forKey: .muted) ?? muted
         bassDB = try c.decodeIfPresent(Double.self, forKey: .bassDB) ?? bassDB
         toneDB = try c.decodeIfPresent([Double].self, forKey: .toneDB)
+        toneFilters = try c.decodeIfPresent([ParametricBand].self, forKey: .toneFilters)
+        calibratedReportedLatencyMs = try c.decodeIfPresent(Double.self, forKey: .calibratedReportedLatencyMs)
+        macMicGeomOffsetMs = try c.decodeIfPresent(Double.self, forKey: .macMicGeomOffsetMs)
     }
 }
 
@@ -46,6 +56,7 @@ enum SourceChoice: Hashable {
     case file
     case noise
     case orbit
+    case channelWalk
     /// Discrete 5.1 / 7.1 / 7.1.4 from a virtual surround device (uid, name).
     case surround(String, String)
 
@@ -56,17 +67,31 @@ enum SourceChoice: Hashable {
         case .file: "Audio file"
         case .noise: "Test noise"
         case .orbit: "Circling test sound"
+        case .channelWalk: "Channel walk"
         case .surround(_, let name): "Surround in: \(name)"
         }
     }
 
+    var sourceID: String {
+        switch self {
+        case .system: "system"
+        case .app(let obj, _): "app:\(obj)"
+        case .file: "file"
+        case .noise: "noise"
+        case .orbit: "orbit"
+        case .channelWalk: "channelWalk"
+        case .surround(let uid, _): "surround:\(uid)"
+        }
+    }
+
     var isSurround: Bool { if case .surround = self { return true } else { return false } }
+    var isTestSource: Bool { self == .orbit || self == .channelWalk || self == .noise }
 
     var capture: SyncEngine.Capture {
         switch self {
         case .system: .system
         case .app(let obj, _): .process(obj)
-        case .file, .noise, .orbit: .none
+        case .file, .noise, .orbit, .channelWalk: .none
         case .surround(let uid, _): .device(uid)
         }
     }
@@ -88,6 +113,18 @@ final class Meters: ObservableObject {
     @Published var orbitAzimuth: Double?
     @Published var inChannels: [Float] = []
     @Published var discrete = false
+    /// 36 angular bins (10° each, 0° = front, 90° = right) of real-time spatial energy.
+    @Published var radarDirect: [Float] = Array(repeating: 0, count: RenderState.radarBins)
+    @Published var radarAmbience: Float = 0
+    @Published var radarSub: Float = 0
+    /// Built-in 5.1/7.1/7.1.4 channel walk active target.
+    @Published var testChannelIndex: Int? = nil
+    @Published var testChannelAzimuth: Double? = nil
+    @Published var testChannelIsLFE = false
+    @Published var testChannelIsOverhead = false
+    @Published var autoLevelGainDB: Float = 0
+    @Published var limiterGainReductionDB: Float = 0
+    @Published var autoLevelLUFS: Float = -70
 }
 
 final class AppModel: ObservableObject {
@@ -102,12 +139,28 @@ final class AppModel: ObservableObject {
         didSet { sourceChanged(oldValue) }
     }
     @Published var processes: [AudioProcessInfo] = []
-    @Published var masterDB: Double = -3 { didSet { pushParams(); save(); scheduleBroadcast() } }
+    @Published var masterDB: Double = -3 {
+        didSet {
+            pushParams(); save(); scheduleBroadcast()
+            syncVolumeToDriverIfNeeded()
+        }
+    }
+    @Published var masterMuted = false {
+        didSet {
+            pushParams(); save(); scheduleBroadcast()
+            syncVolumeToDriverIfNeeded()
+        }
+    }
+    @Published var bypassMode: BypassMode = .normal {
+        didSet { pushParams(); scheduleBroadcast() }
+    }
     @Published var upmix = UpmixSettings() { didSet { pushParams(); save(); scheduleBroadcast() } }
-    @Published var eq = EQSettings() { didSet { pushParams(); save() } }
-    @Published var bass = BassSettings() { didSet { pushParams(); save() } }
-    @Published var tone = ToneSettings() { didSet { pushParams(); save() } }
-    /// What the last calibration set besides timing, e.g. "Tone matched 3 speakers · Bass 130 Hz, +2 dB".
+    @Published var upmixPreset: UpmixPreset = .balanced { didSet { pushParams(); save(); scheduleBroadcast() } }
+    @Published var eq = EQSettings() { didSet { pushParams(); save(); scheduleBroadcast() } }
+    @Published var bass = BassSettings() { didSet { pushParams(); save(); scheduleBroadcast() } }
+    @Published var tone = ToneSettings() { didSet { pushParams(); save(); scheduleBroadcast() } }
+    @Published var autoLevel = AutoLevelSettings() { didSet { pushParams(); save(); scheduleBroadcast() } }
+    /// What the last calibration set besides timing, e.g. "Room EQ 3 speakers · Bass 90 Hz, +2 dB".
     @Published var lastSetupSummary: String?
     /// Surround check: the speaker playing test noise right now, and whether it stays on it.
     @Published private(set) var checkUID: String?
@@ -115,36 +168,63 @@ final class AppModel: ObservableObject {
     private var checkTimer: Timer?
     private var lastBass: (BassSettings, Int, Double)?
     private var lastEQ: (EQSettings, Double)?
-    private var lastTone: ([[Double]?], Double)?
+    private var lastToneKey: String?
     @Published var surroundInputs: [InputDeviceInfo] = []
     @Published var surroundFormat: SurroundFormat = .s714 {
-        didSet { save(); if source.isSurround { configureSurroundDevice(); pushParams() } }
+        didSet {
+            save()
+            if source.isSurround { configureSurroundDevice(); pushParams() }
+            if source == .channelWalk { engine.rs.startChannelWalk(format: surroundFormat) }
+            scheduleBroadcast()
+        }
     }
     @Published var showSurroundHelp = false
     private var previousDefaultOutput: AudioObjectID?
     @Published var fileURL: URL?
-    @Published var filePlaying = true { didSet { pushParams() } }
+    @Published var filePlaying = true { didSet { pushParams(); scheduleBroadcast() } }
     @Published var clockUID: String? { didSet { if oldValue != clockUID { save(); if running { start() } } } }
     @Published var calibPhase: CalibPhase = .idle
     @Published var lastMeasurements: [SlotMeasurement] = []
+    @Published var lastResponsesByUID: [String: [Double?]] = [:]
+    @Published var lastImpulsesByUID: [String: [Double]] = [:]
+    @Published var lastRepOffsetsByUID: [String: [Double]] = [:]
+    @Published var lastTHDBassByUID: [String: Double] = [:]
     @Published var matchLevels = true { didSet { save() } }
     @Published var phones: [String] = []
     @Published var calibratedSet: Set<String> = []
     /// Make video players hold the picture back to match the speakers.
-    @Published var lipSyncOn = true { didSet { save(); updateLipSync() } }
+    @Published var lipSyncOn = true { didSet { save(); updateLipSync(); scheduleBroadcast() } }
     /// Manual correction on top of the automatic video delay (ms; + = hold video back more).
-    @Published var videoAdjustMs: Double = 0 { didSet { save(); scheduleLipSync() } }
+    @Published var videoAdjustMs: Double = 0 { didSet { save(); scheduleLipSync(); scheduleBroadcast() } }
     /// Total delay video players are told about (0 when lip-sync is off).
     @Published private(set) var videoDelayMs: Double = 0
+    /// Hide the Dock icon when the main window is closed (menu-bar-only mode).
+    @Published var hideDockIcon = false { didSet { save(); applyActivationPolicy() } }
+    /// Warning when macOS's default mic is one of our active Bluetooth speakers (HFP mono downgrade risk).
+    @Published var hfpMicWarning: String?
+    /// Actionable prompt suggesting a 2.5 s Quick Re-Sync after a Bluetooth reconnect or latency shift.
+    @Published var resyncPrompt: String? { didSet { scheduleBroadcast() } }
+    /// Bluetooth speakers temporarily dropped during playback (uid -> name) that will auto-rejoin on return.
+    @Published private(set) var detachedSpeakers: [String: String] = [:]
+    /// Undoable toast shown when Bluetooth auto-switching activates a `RoomProfile`.
+    @Published var autoSwitchToast: (name: String, previous: RoomProfile)?
+    /// True when the native `SpeakerSync.driver` HAL plugin is installed.
+    @Published private(set) var driverInstalled = SpeakerSyncDriver.isInstalled
+    /// Whether macOS Accessibility trust is granted for the fallback `CGEventTap` volume keys.
+    @Published private(set) var volumeKeysGranted = VolumeKeyTap.hasPermission
+
     let lipSync = LipSyncDevice()
+    let profileStore = RoomProfileStore()
+    private let volumeKeyTap = VolumeKeyTap()
+    private var driverVolumeObserver: SpeakerSyncDriver.VolumeObserver?
+    private var syncingFromDriver = false
     private var lipSyncScheduled = false
     private static let log = Logger(subsystem: "com.speakersync.mac", category: "model")
+
     // Watchdog: CoreAudio can silently stop calling us (a Bluetooth speaker reconnecting, a rate change).
     private var lastFrame: Int64 = -1
     private var lastFrameChange = Date()
     private var stallRestarts: [Date] = []
-    /// macOS is blocking the system-audio tap (it stops the whole engine). Speakers then run without
-    /// it, so calibration and test sounds still work. Cleared when you press Start.
     @Published private(set) var tapBlocked = false
     private static let tapBlockedMessage = "macOS is blocking system-audio capture. Turn SpeakerSync on under Privacy & Security › Screen & System Audio Recording (if it's on, switch it off and on), then press Start. Calibration and test sounds work meanwhile."
 
@@ -154,36 +234,67 @@ final class AppModel: ObservableObject {
     private(set) var activeUIDs: [String] = []
     private var currentPlan: CalibrationPlan?
     private var micRecorder: MicRecorder?
+    private var macDualRecorder: MicRecorder?
+    private var lastMacDualOffsets: [String: Double] = [:]
+    private var quickResyncInProgress = false
     private var pendingCalibration: (verify: Bool, phone: LineConnection<ClientMessage>?)?
     private var fileData: (url: URL, rate: Double)?
     private var lastLayout: ([SlotLayout], UpmixSettings)?
-    private var sourceBeforeOrbit: SourceChoice = .system
+    private var sourceBeforeTest: SourceChoice = .system
     private var meterTimer: Timer?
     private var broadcastScheduled = false
+    private var saveScheduled = false
     private var loading = true
     private let engineQueue = DispatchQueue(label: "speakersync.engine", qos: .userInitiated)
+    private var meterSubscribers = Set<ObjectIdentifier>()
+    private var lastMeterBroadcast = Date.distantPast
+    private var disconnectGraceWorkItem: DispatchWorkItem?
+    private var reconnectWorkItem: DispatchWorkItem?
+    private var autoSwitchWorkItem: DispatchWorkItem?
+    private var lastConnectedUIDSet: Set<String> = []
 
     var activeDevices: [AudioDeviceInfo] { devices.filter { configs[$0.uid]?.enabled == true } }
     var isCalibrated: Bool { !activeUIDs.isEmpty && Set(activeUIDs).isSubset(of: calibratedSet) }
+    var hasMacMicGeometry: Bool {
+        let uids = running ? activeUIDs : activeDevices.map(\.uid)
+        return !uids.isEmpty && uids.allSatisfy { configs[$0]?.macMicGeomOffsetMs != nil }
+    }
 
     init() {
         LipSyncDevice.cleanUpStale()
         load()
         refreshDevices()
         refreshProcesses()
+        lastConnectedUIDSet = Set(devices.map(\.uid))
+
         var a = CA.addr(kAudioHardwarePropertyDevices)
         AudioObjectAddPropertyListenerBlock(CA.system, &a, .main) { [weak self] _, _ in
             self?.refreshDevices()
         }
+        var inAddr = CA.addr(kAudioHardwarePropertyDefaultInputDevice)
+        AudioObjectAddPropertyListenerBlock(CA.system, &inAddr, .main) { [weak self] _, _ in
+            self?.refreshHFPWarning()
+        }
+
         engine.onRateChange = { [weak self] in
             guard let self else { return }
             self.pushParams()
             self.status = "Sample rate changed to \(Int(self.engine.sampleRate / 1000)) kHz — delays updated"
             if self.source == .file { self.prepareFile() }
         }
+        engine.onLatencyChange = { [weak self] uid, newMs in
+            self?.handleBluetoothLatencyChange(uid: uid, reportedMs: newMs)
+        }
+
+        setupVolumeKeys()
+        setupDriverVolumeObserver()
+
         server.onMessage = { [weak self] m, c in self?.handle(m, from: c) }
         server.onClientsChanged = { [weak self] in
-            self?.phones = self?.server.clients.map(\.peerName) ?? []
+            guard let self else { return }
+            let alive = Set(self.server.clients.map { ObjectIdentifier($0) })
+            self.meterSubscribers.formIntersection(alive)
+            self.phones = self.server.clients.map(\.peerName)
         }
         server.onReady = { [weak self] c in
             guard let self else { return }
@@ -194,10 +305,96 @@ final class AppModel: ObservableObject {
         loading = false
     }
 
-    // MARK: Devices
+    // MARK: Volume keys & Native HAL Driver Volume Sync
+
+    private var hudBadge: String {
+        if bypassMode == .originalBuiltIn { return "Original" }
+        if source.isSurround && meters.discrete { return surroundFormat.rawValue }
+        return upmix.mode == .surround ? "3D" : "Stereo"
+    }
+
+    private func setupVolumeKeys() {
+        // Yield automatically when the native SpeakerSync.driver HAL volume control is handling F10/F11/F12 + macOS OSD.
+        volumeKeyTap.isActive = { [weak self] in
+            guard let self else { return false }
+            return self.running && !self.lipSync.usingVirtualDriver
+        }
+        volumeKeyTap.onVolumeStep = { [weak self] step in
+            guard let self else { return }
+            if self.masterMuted && step > 0 { self.masterMuted = false }
+            self.masterDB = VolumeKeyTap.steppedDB(from: self.masterDB, stepDelta: step)
+            Task { @MainActor in
+                VolumeHUD.shared.show(db: self.masterDB, muted: self.masterMuted, badge: self.hudBadge)
+            }
+        }
+        volumeKeyTap.onMuteToggle = { [weak self] in
+            guard let self else { return }
+            self.masterMuted.toggle()
+            Task { @MainActor in
+                VolumeHUD.shared.show(db: self.masterDB, muted: self.masterMuted, badge: self.hudBadge)
+            }
+        }
+        if VolumeKeyTap.hasPermission {
+            volumeKeyTap.start()
+        }
+        volumeKeysGranted = VolumeKeyTap.hasPermission
+    }
+
+    func requestVolumeKeyPermission() {
+        _ = VolumeKeyTap.requestPermissionPrompt()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self else { return }
+            self.volumeKeysGranted = VolumeKeyTap.hasPermission
+            if self.volumeKeysGranted { _ = self.volumeKeyTap.start() }
+        }
+    }
+
+    func refreshVolumeKeyPermission() {
+        volumeKeysGranted = VolumeKeyTap.hasPermission
+        if volumeKeysGranted && !volumeKeyTap.isRunning {
+            _ = volumeKeyTap.start()
+        }
+    }
+
+    private func setupDriverVolumeObserver() {
+        driverVolumeObserver?.invalidate()
+        driverVolumeObserver = nil
+        guard SpeakerSyncDriver.isInstalled else { return }
+        driverVolumeObserver = SpeakerSyncDriver.observeVolume(queue: .main) { [weak self] db, muted in
+            guard let self, self.running, self.lipSync.usingVirtualDriver else { return }
+            self.syncingFromDriver = true
+            let clamped = max(-40.0, min(6.0, Double(db)))
+            if abs(self.masterDB - clamped) > 0.05 { self.masterDB = clamped }
+            if self.masterMuted != muted { self.masterMuted = muted }
+            self.syncingFromDriver = false
+        }
+    }
+
+    private func syncVolumeToDriverIfNeeded() {
+        guard !syncingFromDriver, running, lipSync.usingVirtualDriver else { return }
+        SpeakerSyncDriver.setVolumeDB(Float(max(-40, min(0, masterDB))))
+        SpeakerSyncDriver.setMuted(masterMuted)
+    }
+
+    // MARK: Activation Policy (Menu Bar Mode)
+
+    func applyActivationPolicy() {
+        let hasMainWindow = NSApp.windows.contains { $0.isVisible && $0.canBecomeMain && !($0 is NSPanel) }
+        if hideDockIcon && !hasMainWindow {
+            NSApp.setActivationPolicy(.accessory)
+        } else {
+            NSApp.setActivationPolicy(.regular)
+        }
+    }
+
+    // MARK: Devices, Auto-Reconnect & Profile Auto-Switch
 
     func refreshDevices() {
         let list = CA.outputDevices()
+        let wasDriver = driverInstalled
+        driverInstalled = SpeakerSyncDriver.isInstalled
+        if driverInstalled && !wasDriver { setupDriverVolumeObserver() }
+
         var cfgs = configs
         for d in list where cfgs[d.uid] == nil {
             cfgs[d.uid] = Self.defaultConfig(for: d)
@@ -205,14 +402,99 @@ final class AppModel: ObservableObject {
         devices = list
         surroundInputs = CA.surroundCapableInputs()
         if cfgs != configs { configs = cfgs }
-        if running {
-            let present = Set(list.map(\.uid))
-            if let lost = activeUIDs.first(where: { !present.contains($0) }) {
-                let name = engine.slots.first { $0.uid == lost }?.name ?? "A speaker"
-                stop()
-                status = "\(name) disconnected. Reconnect it and press Start."
+
+        let present = Set(list.map(\.uid))
+        refreshHFPWarning()
+
+        if running && !starting {
+            // 1. Detect dropped active speaker(s) with 1.0 s grace period (degraded mode instead of hard stop).
+            let lostUIDs = activeUIDs.filter { !present.contains($0) }
+            if !lostUIDs.isEmpty {
+                disconnectGraceWorkItem?.cancel()
+                let item = DispatchWorkItem { [weak self] in
+                    self?.handleConfirmedDisconnect(lostUIDs)
+                }
+                disconnectGraceWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: item)
+            } else {
+                disconnectGraceWorkItem?.cancel()
+                disconnectGraceWorkItem = nil
             }
+
+            // 2. Detect returning detached speaker(s) -> auto-rejoin after 1.2 s BT settle + suggest Quick Sync.
+            let returned = detachedSpeakers.keys.filter { present.contains($0) }
+            if !returned.isEmpty {
+                reconnectWorkItem?.cancel()
+                let item = DispatchWorkItem { [weak self] in
+                    self?.handleDetachedRejoin(returned)
+                }
+                reconnectWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: item)
+            }
+        } else {
+            detachedSpeakers.removeAll()
         }
+
+        // 3. Debounced Bluetooth RoomProfile auto-switching (1.5 s).
+        if present != lastConnectedUIDSet {
+            lastConnectedUIDSet = present
+            scheduleAutoProfileSwitch(connected: present)
+        }
+        scheduleBroadcast()
+    }
+
+    private func handleConfirmedDisconnect(_ lostUIDs: [String]) {
+        guard running, !starting else { return }
+        let present = Set(devices.map(\.uid))
+        let stillLost = lostUIDs.filter { !present.contains($0) }
+        guard !stillLost.isEmpty else { return }
+
+        var lostNames: [String] = []
+        for uid in stillLost {
+            let name = engine.slots.first { $0.uid == uid }?.name ?? "Bluetooth speaker"
+            detachedSpeakers[uid] = name
+            lostNames.append(name)
+        }
+
+        let remaining = activeDevices.filter { present.contains($0.uid) }
+        if remaining.isEmpty {
+            stop()
+            status = "\(lostNames.joined(separator: ", ")) disconnected. Reconnect and press Start."
+        } else {
+            status = "\(lostNames.joined(separator: ", ")) disconnected — playing on \(remaining.count) speaker\(remaining.count == 1 ? "" : "s") · Waiting to reconnect…"
+            start()
+        }
+        scheduleBroadcast()
+    }
+
+    private func handleDetachedRejoin(_ returnedUIDs: [String]) {
+        let present = Set(devices.map(\.uid))
+        let ready = returnedUIDs.filter { present.contains($0) && detachedSpeakers[$0] != nil }
+        guard !ready.isEmpty else { return }
+
+        let names = ready.compactMap { detachedSpeakers.removeValue(forKey: $0) }
+        let label = names.joined(separator: ", ")
+        resyncPrompt = "\(label) reconnected — Bluetooth delay may have shifted."
+        if running && !starting {
+            status = "\(label) reconnected — rejoining…"
+            start()
+        }
+        scheduleBroadcast()
+    }
+
+    private func handleBluetoothLatencyChange(uid: String, reportedMs: Double) {
+        let name = devices.first { $0.uid == uid }?.name ?? "Bluetooth speaker"
+        if let calMs = configs[uid]?.calibratedReportedLatencyMs, abs(reportedMs - calMs) > 2.0 {
+            let delta = reportedMs - calMs
+            resyncPrompt = String(format: "%@ latency shifted by %+.0f ms — run Quick Sync.", name, delta)
+        }
+    }
+
+    private func refreshHFPWarning() {
+        let uids = running ? activeUIDs : activeDevices.map(\.uid)
+        let prev = hfpMicWarning
+        hfpMicWarning = SyncEngine.defaultInputIsBluetoothOutput(uids)
+        if prev != hfpMicWarning { scheduleBroadcast() }
     }
 
     /// Your setup by default: JBL on the left, MacBook in the middle (stereo), Spark on the right.
@@ -233,6 +515,128 @@ final class AppModel: ObservableObject {
         processes = CA.audioProcesses()
     }
 
+    // MARK: Room Profiles
+
+    func snapshotCurrentProfile(name: String, icon: String = "hifispeaker.2.fill", autoSwitch: Bool = false) -> RoomProfile {
+        RoomProfile(
+            name: name,
+            icon: icon,
+            speakerUIDs: Set(activeDevices.map(\.uid)),
+            autoSwitch: autoSwitch,
+            configs: configs,
+            upmix: upmix,
+            eq: eq,
+            bass: bass,
+            tone: tone,
+            lipSyncOn: lipSyncOn,
+            videoAdjustMs: videoAdjustMs,
+            surroundFormat: surroundFormat,
+            lastUsed: Date()
+        )
+    }
+
+    @discardableResult
+    func saveCurrentAsProfile(name: String, icon: String = "hifispeaker.2.fill", autoSwitch: Bool = false) -> RoomProfile {
+        let p = profileStore.save(snapshotCurrentProfile(name: name, icon: icon, autoSwitch: autoSwitch))
+        profileStore.markUsed(p.id)
+        scheduleBroadcast()
+        return p
+    }
+
+    func seedStarterProfilesIfEmpty() {
+        guard profileStore.profiles.isEmpty else { return }
+        let presets = RoomProfileStore.starterPresets(
+            configs: configs,
+            speakerUIDs: Set(activeDevices.map(\.uid)),
+            baseBass: bass,
+            baseTone: tone
+        )
+        for p in presets { _ = profileStore.save(p) }
+        scheduleBroadcast()
+    }
+
+    func applyProfile(_ id: UUID, fromAutoSwitch: Bool = false) {
+        guard let profile = profileStore.profile(for: id) else { return }
+        let previous = fromAutoSwitch ? snapshotCurrentProfile(name: "Previous") : nil
+        loading = true
+        // Preserve per-device entries not in the profile, and update those stored in the profile.
+        var merged = configs
+        for (uid, cfg) in profile.configs {
+            merged[uid] = cfg
+        }
+        // Only enable speakers that were enabled in the profile (if profile saved speaker configs).
+        if !profile.speakerUIDs.isEmpty {
+            for uid in merged.keys {
+                if !profile.speakerUIDs.contains(uid) && profile.configs[uid] == nil {
+                    merged[uid]?.enabled = false
+                }
+            }
+        }
+        configs = merged
+        upmix = profile.upmix
+        eq = profile.eq
+        bass = profile.bass
+        tone = profile.tone
+        lipSyncOn = profile.lipSyncOn
+        videoAdjustMs = profile.videoAdjustMs
+        surroundFormat = profile.surroundFormat
+        loading = false
+
+        profileStore.markUsed(id)
+        save()
+        if running && !starting {
+            let enabledNow = Set(activeDevices.map(\.uid))
+            if enabledNow != Set(activeUIDs) {
+                start()
+            } else {
+                pushParams()
+            }
+        } else {
+            pushParams()
+        }
+        if let prev = previous {
+            autoSwitchToast = (profile.name, prev)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+                if self?.autoSwitchToast?.name == profile.name {
+                    self?.autoSwitchToast = nil
+                }
+            }
+        }
+        scheduleBroadcast()
+    }
+
+    func undoAutoProfileSwitch() {
+        guard let toast = autoSwitchToast else { return }
+        autoSwitchToast = nil
+        let prev = toast.previous
+        loading = true
+        configs = prev.configs
+        upmix = prev.upmix
+        eq = prev.eq
+        bass = prev.bass
+        tone = prev.tone
+        lipSyncOn = prev.lipSyncOn
+        videoAdjustMs = prev.videoAdjustMs
+        surroundFormat = prev.surroundFormat
+        loading = false
+        profileStore.activeProfileID = nil
+        save()
+        if running { start() } else { pushParams() }
+        scheduleBroadcast()
+    }
+
+    private func scheduleAutoProfileSwitch(connected: Set<String>) {
+        autoSwitchWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard let match = self.profileStore.bestAutoMatch(forConnectedUIDs: connected),
+                  match.id != self.profileStore.activeProfileID else { return }
+            self.applyProfile(match.id, fromAutoSwitch: true)
+        }
+        autoSwitchWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
+    }
+
     // MARK: Engine control
 
     func start() {
@@ -244,6 +648,7 @@ final class AppModel: ObservableObject {
         if devs.count > RenderState.maxSlots {
             status = "Max \(RenderState.maxSlots) speakers."
         }
+        refreshVolumeKeyPermission()
         let capture = tapBlocked ? SyncEngine.Capture.none : source.capture
         let clock = clockUID
         if source.isSurround { configureSurroundDevice() } else { restoreDefaultOutput() }
@@ -268,7 +673,7 @@ final class AppModel: ObservableObject {
         lastLayout = nil
         lastEQ = nil
         lastBass = nil
-        lastTone = nil
+        lastToneKey = nil
         starting = false
         running = true
         activeUIDs = engine.slots.map(\.uid)
@@ -277,9 +682,13 @@ final class AppModel: ObservableObject {
         lastFrame = -1
         lastFrameChange = Date()
         if source == .file { prepareFile() }
+        if source == .channelWalk { engine.rs.startChannelWalk(format: surroundFormat) }
         pushParams()
+        refreshHFPWarning()
         let rate = Int(engine.sampleRate / 1000)
-        status = "Playing on \(activeUIDs.count) speaker\(activeUIDs.count == 1 ? "" : "s") · \(rate) kHz · clock: \(engine.clockName)"
+        if detachedSpeakers.isEmpty {
+            status = "Playing on \(activeUIDs.count) speaker\(activeUIDs.count == 1 ? "" : "s") · \(rate) kHz · clock: \(engine.clockName)"
+        }
         if tapBlocked {
             status = Self.tapBlockedMessage
             privacyHint = .systemAudio
@@ -293,11 +702,16 @@ final class AppModel: ObservableObject {
     }
 
     func stop() {
+        disconnectGraceWorkItem?.cancel()
+        reconnectWorkItem?.cancel()
+        detachedSpeakers.removeAll()
         stopSurroundCheck()
         restoreDefaultOutput()
-        lipSync.deactivate()
         videoDelayMs = 0
-        engineQueue.async { [engine] in engine.stop() }
+        engineQueue.async { [engine, lipSync] in
+            lipSync.deactivate()
+            engine.stop()
+        }
         running = false
         starting = false
         activeUIDs = []
@@ -308,16 +722,30 @@ final class AppModel: ObservableObject {
 
     /// Called at quit: put the Mac's output back and tear everything down synchronously.
     func shutdown() {
+        volumeKeyTap.stop()
+        driverVolumeObserver?.invalidate()
+        saveNow()
         restoreDefaultOutput()
-        lipSync.deactivate()
-        engine.stop()
+        engineQueue.sync {
+            lipSync.deactivate()
+            engine.stop()
+        }
     }
 
     /// Makes the virtual device a 5.1/7.1/7.1.4 "speaker system" and routes the Mac's audio into it.
     private func configureSurroundDevice() {
         guard case .surround(let uid, _) = source, let dev = CA.device(forUID: uid) else { return }
-        // Take the lip-sync device out first so it isn't remembered as the output to go back to.
-        lipSync.deactivate()
+        if uid == SpeakerSyncDriver.uid && SpeakerSyncDriver.isInstalled {
+            SpeakerSyncDriver.setLayout(surroundFormat)
+            let current = CA.defaultOutput()
+            if current != dev {
+                if previousDefaultOutput == nil { previousDefaultOutput = current }
+                CA.setDefaultOutput(dev)
+            }
+            return
+        }
+        // Take any non-surround lip-sync device out first so it isn't remembered as the output to go back to.
+        engineQueue.sync { lipSync.deactivate() }
         videoDelayMs = 0
         let chans = CA.channelCount(dev, scope: kAudioObjectPropertyScopeOutput)
         let err = CA.setPreferredLayout(dev, format: surroundFormat, totalChannels: chans)
@@ -370,6 +798,7 @@ final class AppModel: ObservableObject {
             start()
         } else {
             if source == .file { prepareFile() }
+            if source == .channelWalk { engine.rs.startChannelWalk(format: surroundFormat) }
             pushParams()
         }
         scheduleBroadcast()
@@ -380,11 +809,17 @@ final class AppModel: ObservableObject {
         let rate = engine.sampleRate
         var layout: [SlotLayout] = []
         let eff = effectiveDelays()
+        let bi = bassSlotIndex ?? -1
+        var builtInSlot: Int32 = -1
         for (i, uid) in activeUIDs.enumerated() where i < RenderState.maxSlots {
             let c = configs[uid] ?? SpeakerConfig()
-            let chs = engine.slots.first { $0.uid == uid }?.outputChannels ?? 2
-            layout.append(SlotLayout(azimuth: c.azimuth, stereoPair: c.stereoPair, spread: c.spread, channels: chs))
+            let slotDev = engine.slots.first { $0.uid == uid }
+            let chs = slotDev?.outputChannels ?? 2
+            let isSubOnly = bass.on && bass.subOnly && i == bi
+            layout.append(SlotLayout(azimuth: c.azimuth, stereoPair: c.stereoPair, spread: c.spread, channels: chs, subOnly: isSubOnly))
             rs.targetGain[i] = c.muted ? 0 : Float(pow(10, c.gainDB / 20))
+            rs.slotIsBluetooth[i] = slotDev?.isBluetooth ?? false
+            if slotDev?.isBuiltIn == true && builtInSlot < 0 { builtInSlot = Int32(i) }
             rs.setBass(slot: i, db: c.bassDB)
             let frames = Int((eff[uid] ?? 0) / 1000 * rate)
             rs.targetDelay[i] = Int32(min(frames, RenderState.maxDelayFrames))
@@ -396,18 +831,59 @@ final class AppModel: ObservableObject {
             rs.setLayout(layout, settings: up)
             lastLayout = (layout, up)
         }
-        let bi = bassSlotIndex ?? -1
         if lastBass == nil || lastBass!.0 != bass || lastBass!.1 != bi || lastBass!.2 != engine.sampleRate {
-            rs.setBassManagement(on: bass.on && bi >= 0, slot: bi, crossoverHz: bass.crossoverHz,
-                                 levelDB: bass.levelDB, sampleRate: engine.sampleRate)
+            rs.setBassManagement(
+                on: bass.on && bi >= 0,
+                slot: bi,
+                crossoverHz: bass.crossoverHz,
+                levelDB: bass.levelDB,
+                subOnly: bass.subOnly,
+                steep: bass.steepCrossover,
+                virtualBass: bass.virtualBass,
+                keepFrontBass: bass.keepFrontBass,
+                sampleRate: engine.sampleRate
+            )
             lastBass = (bass, bi, engine.sampleRate)
         }
+        rs.dynEQ = bass.dynEQ
+        rs.upmixPreset = upmixPreset
+        rs.setAutoLevel(on: autoLevel.on, targetLUFS: autoLevel.targetLUFS)
         rs.masterTarget = Float(pow(10, masterDB / 20))
-        let toneGains = activeUIDs.prefix(RenderState.maxSlots).map { tone.on ? configs[$0]?.toneDB : nil }
-        if lastTone == nil || lastTone!.0 != toneGains || lastTone!.1 != engine.sampleRate {
-            for (i, g) in toneGains.enumerated() { rs.setTone(slot: i, gainsDB: g, sampleRate: engine.sampleRate) }
-            lastTone = (toneGains, engine.sampleRate)
+        rs.masterMuted = masterMuted
+        if bypassMode == .originalBuiltIn {
+            rs.bypassToBuiltInSlot = builtInSlot >= 0 ? builtInSlot : (activeUIDs.isEmpty ? -1 : 0)
+        } else {
+            rs.bypassToBuiltInSlot = -1
         }
+
+        // Push parametric Room EQ filters when available, falling back to legacy 9-band graphic toneDB.
+        let toneKey = activeUIDs.prefix(RenderState.maxSlots).map { uid -> String in
+            guard tone.on else { return "off" }
+            if let f = configs[uid]?.toneFilters, !f.isEmpty {
+                return "p:" + f.map { "\($0.freq),\($0.q),\($0.gainDB)" }.joined(separator: ";")
+            }
+            if let g = configs[uid]?.toneDB {
+                return "g:" + g.map { String(format: "%.1f", $0) }.joined(separator: ",")
+            }
+            return "none"
+        }.joined(separator: "|") + "@\(Int(engine.sampleRate))"
+        if lastToneKey != toneKey {
+            for (i, uid) in activeUIDs.prefix(RenderState.maxSlots).enumerated() {
+                if !tone.on {
+                    rs.setTone(slot: i, gainsDB: nil, sampleRate: engine.sampleRate)
+                } else if let filters = configs[uid]?.toneFilters, !filters.isEmpty {
+                    rs.setToneFilters(
+                        slot: i,
+                        bands: filters.map { ($0.freq, $0.q, $0.gainDB) },
+                        sampleRate: engine.sampleRate
+                    )
+                } else {
+                    rs.setTone(slot: i, gainsDB: configs[uid]?.toneDB, sampleRate: engine.sampleRate)
+                }
+            }
+            lastToneKey = toneKey
+        }
+
         if lastEQ == nil || lastEQ!.0 != eq || lastEQ!.1 != engine.sampleRate {
             rs.setMasterEQ(eq, sampleRate: engine.sampleRate)
             lastEQ = (eq, engine.sampleRate)
@@ -418,9 +894,13 @@ final class AppModel: ObservableObject {
         case .file: rs.source = fileData == nil ? .silence : .file
         case .noise: rs.source = .noise
         case .orbit: rs.source = .orbit
+        case .channelWalk:
+            if rs.source != .channelWalk { rs.startChannelWalk(format: surroundFormat) }
         case .surround: rs.source = .multichannel
         }
-        rs.setDiscreteChannels(surroundFormat.channels.map { ($0.azimuth, $0.kind, $0.gain) })
+        if source != .channelWalk {
+            rs.setDiscreteChannels(surroundFormat.channels.map { ($0.azimuth, $0.kind, $0.gain) })
+        }
         scheduleLipSync()
     }
 
@@ -475,37 +955,106 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// How long after a player hands audio to the Mac it is actually heard, minus what the
-    /// built-in speakers already report. All speakers are aligned, so the built-in speakers'
-    /// arrival time (their own latency + the delay we add) is everyone's arrival time.
-    func autoVideoDelayMs(builtIn: AudioDeviceInfo) -> Double {
+    /// Total acoustic arrival time relative to macOS output handoff (including 5 ms lookahead limiter).
+    func autoVideoDelayMs(builtIn: AudioDeviceInfo?) -> Double {
         let eff = effectiveDelays()
         let arrival: Double
-        if activeUIDs.contains(builtIn.uid), let d = eff[builtIn.uid] {
+        if let builtIn, activeUIDs.contains(builtIn.uid), let d = eff[builtIn.uid] {
             arrival = builtIn.latencyMs + d
         } else {
             arrival = activeUIDs.compactMap { uid in
                 devices.first { $0.uid == uid }.map { $0.latencyMs + (eff[uid] ?? 0) }
-            }.max() ?? builtIn.latencyMs
+            }.max() ?? (builtIn?.latencyMs ?? 0)
         }
         let rate = max(engine.sampleRate, 1)
-        // Tap -> engine -> speaker costs about two IO cycles; 3D mode adds the STFT window.
-        var pipeline = 2 * Double(engine.ioBufferFrames) / rate * 1000 + 5
-        if upmix.mode == .surround { pipeline += Double(RenderState.processingLatency) / rate * 1000 }
-        return arrival + pipeline - builtIn.latencyMs
+        // Tap -> engine -> speaker costs ~2 IO cycles + 5 ms brickwall lookahead limiter; 3D mode adds STFT window.
+        var pipeline = 2 * Double(engine.ioBufferFrames) / rate * 1000 + RenderState.limiterLookaheadMs + 5
+        if upmix.mode == .surround && !source.isSurround {
+            pipeline += Double(RenderState.processingLatency) / rate * 1000
+        }
+        return arrival + pipeline
     }
 
     func updateLipSync() {
-        guard running, !starting, lipSyncOn, source == .system, !tapBlocked,
-              let builtIn = devices.first(where: \.isBuiltIn) else {
-            lipSync.deactivate()
+        guard running, !starting, lipSyncOn, !tapBlocked else {
             videoDelayMs = 0
+            engineQueue.async { [lipSync] in lipSync.deactivate() }
             return
         }
-        let extra = max(0, autoVideoDelayMs(builtIn: builtIn) + videoAdjustMs)
-        let rate = CA.nominalRate(builtIn.objectID)
-        lipSync.activate(subUID: builtIn.uid, extraMs: extra, sampleRate: rate > 0 ? rate : engine.sampleRate)
-        videoDelayMs = lipSync.isActive ? builtIn.latencyMs + lipSync.appliedMs : 0
+        let builtIn = devices.first(where: \.isBuiltIn)
+        let totalArrival = autoVideoDelayMs(builtIn: builtIn) + videoAdjustMs
+        let fallbackRate = engine.sampleRate
+
+        // Case 1: Surround input (SpeakerSync.driver OR BlackHole 16ch wrapped with extra output latency).
+        if case .surround(let uid, _) = source {
+            let fmt = surroundFormat
+            let extra = max(0, totalArrival)
+            if uid == SpeakerSyncDriver.uid && SpeakerSyncDriver.isInstalled {
+                engineQueue.async { [weak self, lipSync] in
+                    lipSync.activate(extraMs: extra, sampleRate: fallbackRate, layout: fmt.rawValue)
+                    let applied = lipSync.isActive ? lipSync.appliedMs : 0
+                    DispatchQueue.main.async {
+                        guard let self, self.running, self.lipSyncOn else { return }
+                        self.videoDelayMs = applied
+                        self.syncVolumeToDriverIfNeeded()
+                        self.scheduleBroadcast()
+                    }
+                }
+            } else {
+                engineQueue.async { [weak self, lipSync] in
+                    lipSync.activateSurround(surroundSubUID: uid, format: fmt, extraMs: extra, sampleRate: fallbackRate)
+                    let applied = lipSync.isActive ? lipSync.appliedMs : 0
+                    DispatchQueue.main.async {
+                        guard let self, self.running, self.lipSyncOn else { return }
+                        self.videoDelayMs = applied
+                        self.scheduleBroadcast()
+                    }
+                }
+            }
+            return
+        }
+
+        // Case 2: System audio source.
+        guard source == .system else {
+            videoDelayMs = 0
+            engineQueue.async { [lipSync] in lipSync.deactivate() }
+            return
+        }
+
+        if SpeakerSyncDriver.isInstalled {
+            let extra = max(0, totalArrival)
+            engineQueue.async { [weak self, lipSync] in
+                lipSync.activate(extraMs: extra, sampleRate: fallbackRate, layout: "2.0")
+                let applied = lipSync.isActive ? lipSync.appliedMs : 0
+                DispatchQueue.main.async {
+                    guard let self, self.running, self.lipSyncOn else { return }
+                    self.videoDelayMs = applied
+                    self.syncVolumeToDriverIfNeeded()
+                    self.scheduleBroadcast()
+                }
+            }
+            return
+        }
+
+        guard let builtIn else {
+            videoDelayMs = 0
+            engineQueue.async { [lipSync] in lipSync.deactivate() }
+            return
+        }
+        let extra = max(0, totalArrival - builtIn.latencyMs)
+        let builtInLatency = builtIn.latencyMs
+        let builtInID = builtIn.objectID
+        let builtInUID = builtIn.uid
+        engineQueue.async { [weak self, lipSync] in
+            let rate = CA.nominalRate(builtInID)
+            lipSync.activate(subUID: builtInUID, extraMs: extra, sampleRate: rate > 0 ? rate : fallbackRate)
+            let total = lipSync.isActive ? builtInLatency + lipSync.appliedMs : 0
+            DispatchQueue.main.async {
+                guard let self, self.running, self.lipSyncOn else { return }
+                self.videoDelayMs = total
+                self.scheduleBroadcast()
+            }
+        }
     }
 
     // MARK: Watchdog
@@ -528,7 +1077,6 @@ final class AppModel: ObservableObject {
             status = "Audio stopped flowing and restarting didn't help. Check the speakers are on and connected, then press Start."
             return
         }
-        // A tap macOS won't allow keeps the aggregate from ever running (frame 0). Run without it.
         if f == 0, !tapBlocked, source.capture != .none {
             Self.log.error("no IO with the system-audio tap; restarting without it (permission?)")
             tapBlocked = true
@@ -568,10 +1116,8 @@ final class AppModel: ObservableObject {
         rs.identifySlot = Int32(i)
     }
 
-    // MARK: Surround check
+    // MARK: Surround check & Built-in Test Suite
 
-    /// Receiver-style test: noise plays on each speaker in turn (through its level and EQ), so you
-    /// can hear that they're equally loud and come from where the map says, and trim by ear.
     func startSurroundCheck() {
         guard running, let first = activeUIDs.first else { return }
         checkHold = false
@@ -590,7 +1136,6 @@ final class AppModel: ObservableObject {
         engine.rs.identifySlot = -1
     }
 
-    /// Jump to the previous/next speaker (and restart the 2 s rhythm from there).
     func stepSurroundCheck(_ step: Int) {
         guard let cur = checkUID else { return }
         playCheck(neighbour(of: cur, step: step))
@@ -623,9 +1168,37 @@ final class AppModel: ObservableObject {
 
     func resetTone() {
         var cfgs = configs
-        for k in cfgs.keys { cfgs[k]?.toneDB = nil }
+        for k in cfgs.keys {
+            cfgs[k]?.toneDB = nil
+            cfgs[k]?.toneFilters = nil
+        }
         configs = cfgs
         lastSetupSummary = nil
+    }
+
+    func setOrbit(_ on: Bool) {
+        if on {
+            if !source.isTestSource { sourceBeforeTest = source }
+            source = .orbit
+            if !running && !starting { start() }
+        } else if source == .orbit {
+            source = sourceBeforeTest.isTestSource ? .system : sourceBeforeTest
+        }
+    }
+
+    func setChannelWalk(_ on: Bool, format: SurroundFormat? = nil) {
+        if let format { surroundFormat = format }
+        if on {
+            if !source.isTestSource { sourceBeforeTest = source }
+            source = .channelWalk
+            if !running && !starting {
+                start()
+            } else {
+                engine.rs.startChannelWalk(format: surroundFormat)
+            }
+        } else if source == .channelWalk {
+            source = sourceBeforeTest.isTestSource ? .system : sourceBeforeTest
+        }
     }
 
     // MARK: File source
@@ -666,7 +1239,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    // MARK: Calibration
+    // MARK: Calibration & 2.5s Mac-Mic Quick Re-Sync
 
     func beginCalibration(verify: Bool, phone: LineConnection<ClientMessage>?, direction: Bool = false) {
         if direction && !running {
@@ -688,16 +1261,18 @@ final class AppModel: ObservableObject {
         let names = activeUIDs.map { uid in engine.slots.first { $0.uid == uid }?.name ?? uid }
         var plan = CalibrationPlan(id: UUID(), slotIDs: activeUIDs, slotNames: names, useCurrentDelays: verify)
         if direction {
-            // Short pass the phone records in stereo to hear which way each speaker is.
             plan.direction = true
             plan.reps = 3
-        } else if !verify && (tone.on || tone.autoBass) {
-            // Full setup: a sweep per speaker for tone matching and the bass crossover/level.
+        } else if verify {
+            plan.reps = 3
+            plan.spacing = 0.95
+        } else if tone.on || tone.autoBass {
             plan.sweepDuration = 1.5
         }
         stopSurroundCheck()
         currentPlan = plan
         planFromPhone = phone != nil
+        lastMacDualOffsets = [:]
         if let phone {
             calibPhase = .waitingForPhone
             phone.send(ServerMessage.calibrationPlan(plan))
@@ -730,9 +1305,132 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// 2.5-second No-iPhone Mac-Mic Quick Re-Sync: catches Bluetooth reconnect latency shifts using
+    /// 2 rapid chirps per speaker + stored seat-to-Mac geometric offsets (`macMicGeomOffsetMs`).
+    /// Never overwrites loudness or Room EQ.
+    func quickResyncWithMacMic() {
+        guard running, !starting, !quickResyncInProgress else { return }
+        // Refuse to open mic if default input is one of our active Bluetooth speakers (HFP trap!).
+        if let hfp = SyncEngine.defaultInputIsBluetoothOutput(activeUIDs) {
+            calibPhase = .failed("Your Mac's input mic is set to \(hfp). Switch System Settings › Sound › Input to MacBook Microphone before Quick Re-Sync.")
+            return
+        }
+        let ids = activeUIDs
+        let names = ids.map { uid in engine.slots.first { $0.uid == uid }?.name ?? uid }
+        var plan = CalibrationPlan(id: UUID(), slotIDs: ids, slotNames: names)
+        plan.reps = 2
+        plan.spacing = 0.40
+        plan.chirpDuration = 0.08
+        plan.preroll = 0.25
+        plan.useCurrentDelays = false
+        plan.sweepDuration = nil
+
+        let geomOffsets: [String: Double] = Dictionary(uniqueKeysWithValues: ids.compactMap { uid in
+            configs[uid]?.macMicGeomOffsetMs.map { (uid, $0) }
+        })
+
+        MicRecorder.requestPermission { [weak self] ok in
+            guard let self else { return }
+            guard ok else {
+                self.calibPhase = .failed(MicRecorder.RecorderError.denied.localizedDescription)
+                return
+            }
+            let rec = MicRecorder()
+            do {
+                try rec.start()
+            } catch {
+                self.calibPhase = .failed(error.localizedDescription)
+                return
+            }
+            self.stopSurroundCheck()
+            self.quickResyncInProgress = true
+            self.micRecorder = rec
+            self.engine.startCalibration(plan)
+            let dur = plan.preroll + Double(ids.count * plan.reps) * plan.spacing + 0.65
+            self.calibPhase = .recording(start: Date(), duration: dur, viaPhone: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + dur) { [weak self] in
+                guard let self, self.micRecorder === rec else { return }
+                let samples = rec.stop()
+                self.micRecorder = nil
+                self.calibPhase = .analyzing
+                let sr = rec.sampleRate
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        let offsets = try CalibrationAnalyzer.quickTimingOffsets(
+                            recording: samples,
+                            sampleRate: sr,
+                            slotIDs: ids,
+                            slotNames: names,
+                            spacing: plan.spacing,
+                            reps: plan.reps,
+                            chirpDuration: plan.chirpDuration,
+                            f0: plan.f0,
+                            f1: plan.f1,
+                            preroll: plan.preroll,
+                            geometricOffsetsMs: geomOffsets
+                        )
+                        DispatchQueue.main.async {
+                            self.quickResyncInProgress = false
+                            let maxO = offsets.values.max() ?? 0
+                            var cfgs = self.configs
+                            for (uid, off) in offsets {
+                                cfgs[uid]?.alignMs = ((maxO - off) * 10).rounded() / 10
+                                cfgs[uid]?.trimMs = 0
+                                if let dev = self.devices.first(where: { $0.uid == uid }) {
+                                    cfgs[uid]?.calibratedReportedLatencyMs = dev.latencyMs
+                                }
+                            }
+                            self.configs = cfgs
+                            self.calibratedSet.formUnion(offsets.keys)
+                            self.resyncPrompt = nil
+                            let geomNote = geomOffsets.count == ids.count ? " (seat-compensated)" : ""
+                            self.status = "Quick re-synced \(offsets.count) speakers in 2.5 s\(geomNote)"
+                            self.calibPhase = .done
+                            self.save()
+                            self.scheduleBroadcast()
+                        }
+                    } catch {
+                        DispatchQueue.main.async {
+                            self.quickResyncInProgress = false
+                            self.calibPhase = .failed(error.localizedDescription)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Dual-records on the Mac's built-in mic alongside an iPhone full calibration to learn
+    /// the physical seat-to-Mac geometric timing offset (`macMicGeomOffsetMs`) per speaker.
+    private func startMacDualRecordIfSafe(plan: CalibrationPlan) {
+        guard !plan.useCurrentDelays, plan.direction != true else { return }
+        guard SyncEngine.defaultInputIsBluetoothOutput(activeUIDs) == nil else { return }
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        let rec = MicRecorder()
+        guard (try? rec.start()) != nil else { return }
+        macDualRecorder = rec
+        let chirpDuration = plan.preroll + Double(plan.slotIDs.count * plan.reps) * plan.spacing + 0.8
+        DispatchQueue.main.asyncAfter(deadline: .now() + chirpDuration) { [weak self] in
+            guard let self, self.macDualRecorder === rec else { return }
+            let samples = rec.stop()
+            self.macDualRecorder = nil
+            let sr = rec.sampleRate
+            var timingOnly = plan
+            timingOnly.sweepDuration = nil
+            DispatchQueue.global(qos: .utility).async {
+                if let res = try? CalibrationAnalyzer.analyze(recording: samples, sampleRate: sr, plan: timingOnly) {
+                    var map: [String: Double] = [:]
+                    for m in res.measurements where m.ok { map[m.id] = m.offsetMs }
+                    DispatchQueue.main.async { self.lastMacDualOffsets = map }
+                }
+            }
+        }
+    }
+
     enum PrivacyPane: String {
         case microphone = "Privacy_Microphone"
         case systemAudio = "Privacy_ScreenCapture"
+        case accessibility = "Privacy_Accessibility"
     }
     @Published var privacyHint: PrivacyPane?
     private var silentTapSince: Date?
@@ -747,7 +1445,6 @@ final class AppModel: ObservableObject {
         let peak = samples.lazy.map { abs($0) }.max() ?? 0
         Self.log.notice("calibration recording: \(samples.count) samples @ \(sampleRate), peak \(peak), engine frame \(self.engine.rs.frameCounter)")
         DispatchQueue.global(qos: .utility).async { Self.saveDebugRecording(samples, sampleRate: sampleRate) }
-        // A permission problem shows up as perfect digital silence, not as quiet sound.
         if (samples.lazy.map { abs($0) }.max() ?? 0) < 1e-5 {
             privacyHint = .microphone
             calibPhase = .failed("The microphone recorded pure silence — macOS is blocking it. Allow SpeakerSync under Privacy & Security › Microphone, then calibrate again.")
@@ -756,11 +1453,27 @@ final class AppModel: ObservableObject {
         calibPhase = .analyzing
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
-                let result = try CalibrationAnalyzer.analyze(recording: samples, sampleRate: sampleRate, plan: plan)
-                for m in result.measurements {
-                    Self.log.notice("measured \(m.name, privacy: .public): \(m.offsetMs) ms, \(m.levelDB) dB, snr \(m.snrDB), jitter \(m.jitterMs), ok \(m.ok)")
+                let full = try CalibrationAnalyzer.analyzeFull(recording: samples, sampleRate: sampleRate, plan: plan)
+                var enriched = full.result
+                for k in enriched.measurements.indices {
+                    if k < full.repOffsetsMs.count, !full.repOffsetsMs[k].isEmpty {
+                        enriched.measurements[k].repOffsetsMs = full.repOffsetsMs[k]
+                    }
+                    if k < full.thdBassPct.count {
+                        enriched.measurements[k].thdBassPct = full.thdBassPct[k]
+                    }
+                    if k < full.impulses.count, let imp = full.impulses[k], imp.valid {
+                        enriched.measurements[k].impulseEnvelope = CalibrationAnalyzer.analyzeImpulseEnvelope(
+                            imp.rir, peakIndex: imp.peakIndex, sampleRate: sampleRate, durationMs: 30.0, points: 96
+                        )
+                    }
                 }
-                DispatchQueue.main.async { self?.applyCalibration(result) }
+                for m in enriched.measurements {
+                    Self.log.notice("measured \(m.name, privacy: .public): \(m.offsetMs) ms, \(m.levelDB) dB, snr \(m.snrDB), jitter \(m.jitterMs), thd \(m.thdBassPct ?? -1), ok \(m.ok)")
+                }
+                DispatchQueue.main.async {
+                    self?.applyCalibration(enriched, thdByBand: full.thdByBand)
+                }
             } catch {
                 DispatchQueue.main.async { self?.calibPhase = .failed(error.localizedDescription) }
             }
@@ -782,23 +1495,29 @@ final class AppModel: ObservableObject {
         if let f = try? AVAudioFile(forWriting: url, settings: fmt.settings) { try? f.write(from: buf) }
     }
 
-    /// Delay every speaker so its sound arrives at the mic at the same moment as the slowest one.
-    /// Whether the plan being measured is recorded on the iPhone (at the listening spot).
     private var planFromPhone = false
 
-    func applyCalibration(_ result: CalibrationResult) {
+    /// Delay every speaker so its sound arrives at the mic at the same moment as the slowest one,
+    /// fit Schroeder-aware parametric Room EQ, then finalize post-EQ K-weighted level matching.
+    func applyCalibration(_ result: CalibrationResult, thdByBand: [[Double?]?]? = nil) {
         guard let plan = currentPlan, plan.id == result.planID else { return }
         lastMeasurements = result.measurements
+        for m in result.measurements where m.ok {
+            if let r = m.responseDB { lastResponsesByUID[m.id] = r }
+            if let imp = m.impulseEnvelope { lastImpulsesByUID[m.id] = imp }
+            if let reps = m.repOffsetsMs { lastRepOffsetsByUID[m.id] = reps }
+            if let thd = m.thdBassPct { lastTHDBassByUID[m.id] = thd }
+        }
+
         let bad = result.measurements.filter { !$0.ok }
         let good = result.measurements.filter(\.ok)
-        // Apply whatever was measured well; only give up if fewer than two speakers were heard.
         guard good.count >= 2 || (good.count == 1 && result.measurements.count == 1) else {
             calibPhase = .failed(CalibrationError.speakersNotHeard(bad.map(\.name)).localizedDescription)
             server.broadcast(.error(CalibrationError.speakersNotHeard(bad.map(\.name)).localizedDescription))
             return
         }
+
         let maxO = good.map(\.offsetMs).max() ?? 0
-        let minLevel = good.map(\.levelDB).min() ?? 0
         var newDelay: [String: Double] = [:]
         let eff = effectiveDelays()
         for m in good {
@@ -810,15 +1529,43 @@ final class AppModel: ObservableObject {
         for m in good {
             cfgs[m.id]?.alignMs = (((newDelay[m.id] ?? 0) - minD) * 10).rounded() / 10
             cfgs[m.id]?.trimMs = 0
-            // Only trust levels measured at the listening spot (iPhone). The Mac's mic sits next to
-            // the MacBook speakers and would wildly overestimate them. Cap the correction too.
-            if matchLevels && planFromPhone {
-                cfgs[m.id]?.gainDB = max(-10, min(0, ((minLevel - m.levelDB) * 10).rounded() / 10))
+            if let dev = devices.first(where: { $0.uid == m.id }) {
+                cfgs[m.id]?.calibratedReportedLatencyMs = dev.latencyMs
+            }
+            if planFromPhone, !plan.useCurrentDelays, let macOff = lastMacDualOffsets[m.id] {
+                cfgs[m.id]?.macMicGeomOffsetMs = ((m.offsetMs - macOff) * 10).rounded() / 10
             }
         }
-        let summary = applyToneAndBass(result, into: &cfgs)
+
+        // 1. Run Schroeder-aware parametric Room EQ & automatic bass setup BEFORE finalizing loudness.
+        let summary = applyToneAndBass(result, thdByBand: thdByBand, into: &cfgs)
+
+        // 2. Post-EQ ITU-R BS.1770 K-weighted loudness matching (iPhone full calibration only; never on Verify).
+        if matchLevels && planFromPhone && !plan.useCurrentDelays {
+            var postLevels: [String: Double] = [:]
+            for m in good {
+                if let resp = m.responseDB,
+                   let kw = ToneMatch.kWeightedLevelDB(
+                       response: resp,
+                       filters: tone.on ? cfgs[m.id]?.toneFilters : nil,
+                       sampleRate: engine.sampleRate
+                   ) {
+                    postLevels[m.id] = kw
+                } else {
+                    postLevels[m.id] = m.levelDB
+                }
+            }
+            if let minLevel = postLevels.values.min() {
+                for m in good {
+                    let lvl = postLevels[m.id] ?? m.levelDB
+                    cfgs[m.id]?.gainDB = max(-14, min(0, ((minLevel - lvl) * 10).rounded() / 10))
+                }
+            }
+        }
+
         configs = cfgs
         calibratedSet = Set(good.map(\.id))
+        resyncPrompt = nil
         if plan.sweepDuration != nil { lastSetupSummary = summary }
         save()
         calibPhase = bad.isEmpty ? .done
@@ -827,31 +1574,44 @@ final class AppModel: ObservableObject {
         scheduleBroadcast()
     }
 
-    /// Tone matching and automatic bass setup from the sweeps. Returns a one-line summary.
-    private func applyToneAndBass(_ result: CalibrationResult, into cfgs: inout [String: SpeakerConfig]) -> String? {
+    /// Schroeder-aware parametric Room EQ and automatic THD-protected bass setup from the sweeps.
+    private func applyToneAndBass(_ result: CalibrationResult, thdByBand: [[Double?]?]?, into cfgs: inout [String: SpeakerConfig]) -> String? {
         let ms = result.measurements
         let responses = ms.map { $0.ok ? $0.responseDB : nil }
         guard responses.contains(where: { $0 != nil }) else { return nil }
+        let thdBass = ms.map(\.thdBassPct)
         var parts: [String] = []
         let bi = bassSpeakerUID.flatMap { uid in ms.firstIndex { $0.id == uid } }
-        if tone.autoBass, bass.on, let bi, let setup = ToneMatch.bassSetup(responses, bassIndex: bi) {
+        if tone.autoBass, bass.on, let bi,
+           let setup = ToneMatch.bassSetup(responses, bassIndex: bi, thdByBand: thdByBand) {
             var b = bass
             b.crossoverHz = setup.crossoverHz
             b.levelDB = setup.levelDB
             bass = b
-            parts.append(String(format: "Bass: %@ below %.0f Hz, %+.1f dB", ms[bi].name, setup.crossoverHz, setup.levelDB))
+            parts.append(String(format: "Bass: %@ ≤ %.0f Hz, %+.1f dB", ms[bi].name, setup.crossoverHz, setup.levelDB))
         }
         if tone.on {
-            let corr = ToneMatch.corrections(responses, bassIndex: bass.on ? bi : nil,
-                                             crossoverHz: bass.on && bi != nil ? bass.crossoverHz : nil)
+            let filters = ToneMatch.parametricCorrections(
+                responses: responses,
+                thdBassPct: thdBass,
+                thdByBand: thdByBand,
+                bassIndex: bass.on ? bi : nil,
+                crossoverHz: bass.on && bi != nil ? bass.crossoverHz : nil,
+                target: tone.targetCurve,
+                sampleRate: engine.sampleRate
+            )
             var n = 0
             for (k, m) in ms.enumerated() {
-                guard let c = corr[k] else { continue }
-                cfgs[m.id]?.toneDB = c
+                guard let f = filters[k] else { continue }
+                cfgs[m.id]?.toneFilters = f
+                // Populate legacy 9-band summary for quick bar charts / older remote clients.
+                cfgs[m.id]?.toneDB = ToneMatch.eqBands.map { fc in
+                    (ToneMatch.responseDB(filters: f, at: fc, sampleRate: engine.sampleRate) * 10).rounded() / 10
+                }
                 n += 1
-                Self.log.notice("tone \(m.name, privacy: .public): \(c.map { String(format: "%+.1f", $0) }.joined(separator: " "), privacy: .public)")
+                Self.log.notice("peq \(m.name, privacy: .public) [\(self.tone.targetCurve.rawValue, privacy: .public)]: \(f.count) bands")
             }
-            if n > 0 { parts.insert("Tone matched \(n) speaker\(n == 1 ? "" : "s")", at: 0) }
+            if n > 0 { parts.insert("Room EQ (\(tone.targetCurve.label)) \(n) speaker\(n == 1 ? "" : "s")", at: 0) }
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
@@ -868,6 +1628,7 @@ final class AppModel: ObservableObject {
             beginCalibration(verify: verify, phone: conn)
         case .recordingStarted(let id):
             guard let plan = currentPlan, plan.id == id else { return }
+            startMacDualRecordIfSafe(plan: plan)
             engine.startCalibration(plan)
             calibPhase = .recording(start: Date(), duration: plan.recordDuration, viaPhone: true)
         case .calibrationResult(let r):
@@ -889,11 +1650,61 @@ final class AppModel: ObservableObject {
         case .setMuted(let id, let muted):
             configs[id]?.muted = muted
         case .identify(let id):
-            identify(id)
+            if id.isEmpty { engine.rs.identifySlot = -1 } else { identify(id) }
         case .setAzimuth(let id, let az):
             configs[id]?.azimuth = Placement.normalize(az.rounded())
         case .setMaster(let db):
             masterDB = db
+        case .setMasterMuted(let muted):
+            masterMuted = muted
+        case .setBypass(let mode):
+            bypassMode = mode
+        case .setSlotEnabled(let id, let enabled):
+            configs[id]?.enabled = enabled
+        case .setSlotBass(let id, let db):
+            configs[id]?.bassDB = max(-12, min(12, db))
+        case .setEQ(let newEQ):
+            eq = newEQ
+        case .setBass(let newBass):
+            bass = newBass
+        case .setTone(let newTone):
+            tone = newTone
+        case .resetTone:
+            resetTone()
+        case .setUpmixPreset(let preset):
+            upmixPreset = preset
+        case .setLipSync(let on, let adjustMs):
+            lipSyncOn = on
+            videoAdjustMs = max(-200, min(300, adjustMs))
+        case .setSource(let id):
+            selectSource(id: id)
+        case .setSurroundFormat(let raw):
+            if let f = SurroundFormat(rawValue: raw) { surroundFormat = f }
+        case .setFilePlaying(let playing):
+            filePlaying = playing
+        case .selectProfile(let id):
+            applyProfile(id)
+        case .setTestMode(let mode):
+            switch mode {
+            case .none:
+                setOrbit(false)
+                setChannelWalk(false)
+            case .orbit:
+                setOrbit(true)
+            case .channelWalk(let raw):
+                setChannelWalk(true, format: SurroundFormat(rawValue: raw))
+            }
+        case .quickResync:
+            if hasMacMicGeometry {
+                quickResyncWithMacMic()
+            } else {
+                beginCalibration(verify: true, phone: conn)
+            }
+        case .setMeterSubscription(let on):
+            let key = ObjectIdentifier(conn)
+            if on { meterSubscribers.insert(key) } else { meterSubscribers.remove(key) }
+        case .setAutoLevel(let a):
+            autoLevel = a
         case .setRunning(let on):
             if on && !running { start() } else if !on && running { stop() }
         case .setUpmix(let u):
@@ -903,26 +1714,107 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func setOrbit(_ on: Bool) {
-        if on {
-            if source != .orbit { sourceBeforeOrbit = source }
-            source = .orbit
-            if !running && !starting { start() }
-        } else if source == .orbit {
-            source = sourceBeforeOrbit == .orbit ? .system : sourceBeforeOrbit
+    func selectSource(id: String) {
+        if id == "system" {
+            source = .system
+        } else if id == "file" {
+            source = .file
+        } else if id == "noise" {
+            source = .noise
+        } else if id == "orbit" {
+            setOrbit(true)
+        } else if id == "channelWalk" {
+            setChannelWalk(true)
+        } else if id.hasPrefix("surround:") {
+            let uid = String(id.dropFirst("surround:".count))
+            if let d = surroundInputs.first(where: { $0.uid == uid }) {
+                source = .surround(d.uid, d.name)
+            }
+        } else if id.hasPrefix("app:"), let raw = UInt32(id.dropFirst("app:".count)) {
+            if let p = processes.first(where: { $0.objectID == raw }) {
+                source = .app(p.objectID, p.name)
+            }
+        }
+    }
+
+    func availableSourceOptions() -> [SourceOption] {
+        var opts: [SourceOption] = [
+            SourceOption(id: "system", label: "System audio", kind: .system)
+        ]
+        for d in surroundInputs {
+            opts.append(SourceOption(id: "surround:\(d.uid)", label: "Surround: \(d.name)", kind: .surround))
+        }
+        for p in processes.prefix(12) {
+            opts.append(SourceOption(id: "app:\(p.objectID)", label: p.name, kind: .app, isPlaying: p.isPlaying))
+        }
+        if let url = fileURL {
+            opts.append(SourceOption(id: "file", label: url.lastPathComponent, kind: .file, isPlaying: filePlaying))
+        }
+        return opts
+    }
+
+    var activeTestMode: TestMode {
+        switch source {
+        case .orbit: .orbit
+        case .channelWalk: .channelWalk(formatRaw: surroundFormat.rawValue)
+        default: .none
         }
     }
 
     func sessionState() -> SessionState {
-        let slots = activeDevices.map { d -> SlotInfo in
+        let eff = effectiveDelays()
+        let slots = devices.map { d -> SlotInfo in
             let c = configs[d.uid] ?? SpeakerConfig()
-            return SlotInfo(id: d.uid, name: d.name, azimuth: c.azimuth, stereoPair: c.stereoPair, isBluetooth: d.isBluetooth,
-                            alignMs: c.alignMs, trimMs: c.trimMs, gainDB: c.gainDB, muted: c.muted,
-                            reportedLatencyMs: d.latencyMs)
+            return SlotInfo(
+                id: d.uid,
+                name: d.name,
+                azimuth: c.azimuth,
+                stereoPair: c.stereoPair,
+                isBluetooth: d.isBluetooth,
+                alignMs: c.alignMs,
+                trimMs: c.trimMs,
+                gainDB: c.gainDB,
+                muted: c.muted,
+                reportedLatencyMs: d.latencyMs,
+                effectiveDelayMs: eff[d.uid],
+                enabled: c.enabled,
+                bassDB: c.bassDB,
+                toneDB: c.toneDB,
+                toneFilters: c.toneFilters,
+                responseDB: lastResponsesByUID[d.uid],
+                detached: detachedSpeakers[d.uid] != nil
+            )
         }
-        return SessionState(macName: Host.current().localizedName ?? "Mac", running: running,
-                            sampleRate: engine.sampleRate, masterDB: masterDB, sourceName: source.label,
-                            calibrated: isCalibrated, upmix: upmix, orbitTest: source == .orbit, slots: slots)
+        return SessionState(
+            macName: Host.current().localizedName ?? "Mac",
+            running: running,
+            sampleRate: engine.sampleRate,
+            masterDB: masterDB,
+            sourceName: source.label,
+            calibrated: isCalibrated,
+            upmix: upmix,
+            orbitTest: source == .orbit,
+            slots: slots,
+            masterMuted: masterMuted,
+            bypassMode: bypassMode,
+            eq: eq,
+            bass: bass,
+            tone: tone,
+            upmixPreset: upmixPreset,
+            lipSyncOn: lipSyncOn,
+            videoDelayMs: videoDelayMs,
+            videoAdjustMs: videoAdjustMs,
+            sourceID: source.sourceID,
+            availableSources: availableSourceOptions(),
+            surroundFormatRaw: surroundFormat.rawValue,
+            profiles: profileStore.summaries,
+            activeProfileID: profileStore.activeProfileID,
+            resyncPrompt: resyncPrompt,
+            activeTest: activeTestMode,
+            filePlaying: filePlaying,
+            hfpMicWarning: hfpMicWarning,
+            autoLevel: autoLevel
+        )
     }
 
     private func scheduleBroadcast() {
@@ -935,24 +1827,83 @@ final class AppModel: ObservableObject {
         }
     }
 
-    // MARK: Meters
+    // MARK: Meters & 12 Hz iOS Telemetry
 
     private func tickMeters() {
         guard running else {
-            if meters.input != 0 { meters.input = 0; meters.slot = [:] }
+            if meters.input != 0 || !meters.slot.isEmpty {
+                meters.input = 0
+                meters.slot = [:]
+                meters.radarAmbience = 0
+                meters.radarSub = 0
+                meters.testChannelIndex = nil
+                meters.autoLevelGainDB = 0
+                meters.limiterGainReductionDB = 0
+                meters.autoLevelLUFS = -70
+            }
             return
         }
         checkEngineAlive()
         let rs = engine.rs
-        // Meters only drive the window. When it's hidden, minimised or covered, skip them:
-        // redrawing them is most of the app's CPU while it plays.
         let visible = NSApp.windows.contains { $0.isVisible && $0.occlusionState.contains(.visible) }
-        if visible {
-            var m: [String: Float] = [:]
-            for (i, uid) in activeUIDs.enumerated() where i < RenderState.maxSlots { m[uid] = rs.slotPeak[i] }
-            setIfChanged(\.slot, m)
-            setIfChanged(\.input, rs.inputPeak)
+        let needTelemetry = visible || !meterSubscribers.isEmpty
+
+        if needTelemetry {
+            var slotMap: [String: Float] = [:]
+            for (i, uid) in activeUIDs.enumerated() where i < RenderState.maxSlots {
+                slotMap[uid] = rs.slotPeak[i]
+            }
+            let bins = (0..<RenderState.radarBins).map { rs.radarDirect[$0] }
+            let walkIdx: Int? = source == .channelWalk ? Int(rs.testChannelIndex) : nil
+            let walkAz: Double? = source == .channelWalk ? Double(rs.testChannelAzimuth) : nil
+            let inCh: [Float] = (source.isSurround || source == .channelWalk)
+                ? (0..<surroundFormat.channels.count).map { rs.inChPeak[$0] }
+                : []
+
+            if visible {
+                setIfChanged(\.slot, slotMap)
+                setIfChanged(\.input, rs.inputPeak)
+                setIfChanged(\.fileProgress, rs.fileProgress)
+                setIfChanged(\.orbitAzimuth, source == .orbit ? Double(rs.orbitAzimuth) : nil)
+                setIfChanged(\.radarDirect, bins)
+                setIfChanged(\.radarAmbience, rs.radarAmbience)
+                setIfChanged(\.radarSub, rs.radarSub)
+                setIfChanged(\.testChannelIndex, walkIdx)
+                setIfChanged(\.testChannelAzimuth, walkAz)
+                setIfChanged(\.testChannelIsLFE, source == .channelWalk && rs.testChannelIsLFE)
+                setIfChanged(\.testChannelIsOverhead, source == .channelWalk && rs.testChannelIsOverhead)
+                setIfChanged(\.autoLevelGainDB, rs.autoLevelGainDB)
+                setIfChanged(\.limiterGainReductionDB, rs.limiterGainReductionDB)
+                setIfChanged(\.autoLevelLUFS, rs.autoLevelLUFS)
+                if source.isSurround || source == .channelWalk {
+                    setIfChanged(\.inChannels, inCh)
+                    setIfChanged(\.discrete, source == .channelWalk ? true : rs.discreteActive)
+                }
+            }
+
+            if !meterSubscribers.isEmpty, Date().timeIntervalSince(lastMeterBroadcast) >= 1.0 / 12.0 {
+                lastMeterBroadcast = Date()
+                let snap = MeterSnapshot(
+                    input: rs.inputPeak,
+                    slots: slotMap,
+                    inChannels: inCh.isEmpty ? nil : inCh,
+                    discrete: source == .channelWalk ? true : rs.discreteActive,
+                    orbitAzimuth: source == .orbit ? rs.orbitAzimuth : nil,
+                    testChannelIndex: walkIdx,
+                    testChannelAzimuth: walkAz.map { Float($0) },
+                    radarDirect: bins.map { UInt8(max(0, min(255, ($0 * 255).rounded()))) },
+                    radarAmbience: UInt8(max(0, min(255, (rs.radarAmbience * 255).rounded()))),
+                    radarSub: UInt8(max(0, min(255, (rs.radarSub * 255).rounded()))),
+                    autoLevelGainDB: rs.autoLevelGainDB,
+                    limiterGainReductionDB: rs.limiterGainReductionDB,
+                    autoLevelLUFS: rs.autoLevelLUFS
+                )
+                for client in server.clients where meterSubscribers.contains(ObjectIdentifier(client)) {
+                    client.send(ServerMessage.meters(snap))
+                }
+            }
         }
+
         // System audio capture that stays at exact zero usually means the permission is missing.
         if case .system = source, rs.inputPeak == 0 {
             if silentTapSince == nil { silentTapSince = Date() }
@@ -964,16 +1915,8 @@ final class AppModel: ObservableObject {
             silentTapSince = nil
             if privacyHint == .systemAudio { privacyHint = nil }
         }
-        guard visible else { return }
-        setIfChanged(\.fileProgress, rs.fileProgress)
-        setIfChanged(\.orbitAzimuth, source == .orbit ? Double(rs.orbitAzimuth) : nil)
-        if source.isSurround {
-            setIfChanged(\.inChannels, (0..<surroundFormat.channels.count).map { rs.inChPeak[$0] })
-            setIfChanged(\.discrete, rs.discreteActive)
-        }
     }
 
-    /// Publishing an unchanged value still makes every meter view redraw.
     private func setIfChanged<T: Equatable>(_ key: ReferenceWritableKeyPath<Meters, T>, _ value: T) {
         if meters[keyPath: key] != value { meters[keyPath: key] = value }
     }
@@ -981,35 +1924,50 @@ final class AppModel: ObservableObject {
     // MARK: Persistence
 
     private func save() {
+        guard !loading, !saveScheduled else { return }
+        saveScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.saveNow()
+        }
+    }
+
+    private func saveNow() {
+        saveScheduled = false
         guard !loading else { return }
         let d = UserDefaults.standard
         if let data = try? JSONEncoder().encode(configs) { d.set(data, forKey: "configs.v2") }
         if let data = try? JSONEncoder().encode(upmix) { d.set(data, forKey: "upmix.v2") }
+        d.set(upmixPreset.rawValue, forKey: "upmixPreset")
         d.set(masterDB, forKey: "masterDB")
+        d.set(masterMuted, forKey: "masterMuted")
         d.set(surroundFormat.rawValue, forKey: "surroundFormat")
         d.set(clockUID, forKey: "clockUID")
         d.set(matchLevels, forKey: "matchLevels")
         d.set(Array(calibratedSet), forKey: "calibratedSet")
         d.set(lipSyncOn, forKey: "lipSyncOn")
+        d.set(hideDockIcon, forKey: "hideDockIcon")
         if let data = try? JSONEncoder().encode(eq) { d.set(data, forKey: "eq.v1") }
         if let data = try? JSONEncoder().encode(bass) { d.set(data, forKey: "bass.v1") }
         if let data = try? JSONEncoder().encode(tone) { d.set(data, forKey: "tone.v1") }
+        if let data = try? JSONEncoder().encode(autoLevel) { d.set(data, forKey: "autolevel.v1") }
         d.set(videoAdjustMs, forKey: "videoAdjustMs")
     }
 
     private func load() {
         let d = UserDefaults.standard
         if let data = d.data(forKey: "configs.v2"), var c = try? JSONDecoder().decode([String: SpeakerConfig].self, from: data) {
-            // Undo the bad Mac-mic level matching from earlier versions.
             for k in c.keys where c[k]!.gainDB <= -20 { c[k]!.gainDB = 0 }
-            // Drop settings saved for macOS-internal helper devices by older versions.
             for k in c.keys where CA.isInternalDevice(k) { c[k] = nil }
             configs = c
         }
         if let data = d.data(forKey: "upmix.v2"), let u = try? JSONDecoder().decode(UpmixSettings.self, from: data) {
             upmix = u
         }
+        if d.object(forKey: "upmixPreset") != nil, let p = UpmixPreset(rawValue: Int32(d.integer(forKey: "upmixPreset"))) {
+            upmixPreset = p
+        }
         if d.object(forKey: "masterDB") != nil { masterDB = d.double(forKey: "masterDB") }
+        masterMuted = d.bool(forKey: "masterMuted")
         if let f = d.string(forKey: "surroundFormat").flatMap(SurroundFormat.init(rawValue:)) { surroundFormat = f }
         if d.object(forKey: "matchLevels") != nil { matchLevels = d.bool(forKey: "matchLevels") }
         clockUID = d.string(forKey: "clockUID")
@@ -1017,7 +1975,9 @@ final class AppModel: ObservableObject {
         if let data = d.data(forKey: "eq.v1"), let e = try? JSONDecoder().decode(EQSettings.self, from: data) { eq = e }
         if let data = d.data(forKey: "bass.v1"), let b = try? JSONDecoder().decode(BassSettings.self, from: data) { bass = b }
         if let data = d.data(forKey: "tone.v1"), let t = try? JSONDecoder().decode(ToneSettings.self, from: data) { tone = t }
+        if let data = d.data(forKey: "autolevel.v1"), let a = try? JSONDecoder().decode(AutoLevelSettings.self, from: data) { autoLevel = a }
         if d.object(forKey: "lipSyncOn") != nil { lipSyncOn = d.bool(forKey: "lipSyncOn") }
+        hideDockIcon = d.bool(forKey: "hideDockIcon")
         videoAdjustMs = d.double(forKey: "videoAdjustMs")
     }
 }
