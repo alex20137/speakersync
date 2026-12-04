@@ -1,6 +1,7 @@
 import SwiftUI
 import Network
 import UIKit
+import AVFoundation
 
 struct FoundMac: Identifiable, Hashable {
     let id: String
@@ -38,6 +39,8 @@ final class RemoteModel: ObservableObject {
     @Published var calib: PhoneCalib = .idle
     @Published var lastResult: [SlotMeasurement] = []
     @Published var banner: String?
+    @Published var browseError: String?
+    @Published var localNetworkDenied = false
     /// Whether the calibration in progress is a full one (not a quick check): only a full one
     /// leads straight on to finding the speaker positions.
     private(set) var calibIsFull = false
@@ -46,17 +49,18 @@ final class RemoteModel: ObservableObject {
 
     private var browser: NWBrowser?
     private var conn: LineConnection<ServerMessage>?
+    private var connectTimeoutWorkItem: DispatchWorkItem?
     private var recorder: MicRecorder?
     private var wantsMeters = true
-    /// Bumped whenever a calibration run is abandoned (reconnect, timeout, new run), so late
-    /// timers and analysis results from an old run can tell they're stale.
-    private var calibToken = UUID()
-    /// Set while a quick re-sync request waits to learn whether the Mac wants the phone's mic.
-    private var quickResyncWait: (token: UUID, promptBefore: String?, stateSeen: Bool)?
-    @Published private var direction: DirectionPass?
+    private var directionOrientation: AVAudioSession.StereoOrientation?
+    private var directionDone: ((Result<(planID: UUID, cues: [DirectionCue]), Error>) -> Void)?
     private var lastMac: String? {
         get { UserDefaults.standard.string(forKey: "lastMac") }
         set { UserDefaults.standard.set(newValue, forKey: "lastMac") }
+    }
+    private var lastManualHost: String? {
+        get { UserDefaults.standard.string(forKey: "lastManualHost") }
+        set { UserDefaults.standard.set(newValue, forKey: "lastManualHost") }
     }
 
     var enabledSlots: [SlotInfo] {
@@ -81,10 +85,24 @@ final class RemoteModel: ObservableObject {
             }
         }
         b.stateUpdateHandler = { [weak self] s in
-            if case .failed = s {
+            switch s {
+            case .ready:
+                self?.browseError = nil
+                self?.localNetworkDenied = false
+            case .waiting(let e):
+                if Self.isLocalNetworkPolicyDenied(e) {
+                    self?.localNetworkDenied = true
+                    self?.browseError = "Local Network access is off for SpeakerSync."
+                } else {
+                    self?.browseError = e.localizedDescription
+                }
+            case .failed(let e):
+                self?.browseError = e.localizedDescription
                 self?.browser?.cancel()
                 self?.browser = nil
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.startBrowsing() }
+            default:
+                break
             }
         }
         b.start(queue: .main)
@@ -92,37 +110,99 @@ final class RemoteModel: ObservableObject {
         MicRecorder.requestPermission { _ in }
     }
 
+    func restartBrowsing() {
+        browser?.cancel()
+        browser = nil
+        browseError = nil
+        startBrowsing()
+    }
+
     func connect(_ mac: FoundMac) {
+        connectEndpoint(id: mac.id, endpoint: mac.endpoint, saveLastMac: true)
+    }
+
+    func connectManual(address: String) {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let parts = trimmed.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        let host = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let port: UInt16
+        if parts.count == 2 {
+            let portStr = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let parsed = UInt16(portStr), parsed > 0 else {
+                banner = "Invalid port in \"\(trimmed)\". Use IP or IP:port (default 52525)."
+                return
+            }
+            port = parsed
+        } else {
+            port = 52525
+        }
+        guard !host.isEmpty, let nwPort = NWEndpoint.Port(rawValue: port) else {
+            banner = "Enter a valid Mac IP address (e.g. 10.20.72.78)."
+            return
+        }
+        lastManualHost = trimmed
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
+        connectEndpoint(id: "\(host):\(port)", endpoint: endpoint, saveLastMac: false)
+    }
+
+    private func connectEndpoint(id: String, endpoint: NWEndpoint, saveLastMac: Bool) {
+        connectTimeoutWorkItem?.cancel()
+        connectTimeoutWorkItem = nil
         conn?.cancel()
         let params = NWParameters.tcp
         params.includePeerToPeer = true
-        let lc = LineConnection<ServerMessage>(NWConnection(to: mac.endpoint, using: params))
+        let lc = LineConnection<ServerMessage>(NWConnection(to: endpoint, using: params))
         lc.onMessage = { [weak self] m in self?.handle(m) }
         lc.onStateChange = { [weak self, weak lc] s in
             guard let self, let lc, self.conn === lc else { return }
             switch s {
             case .ready:
-                self.connectedName = mac.id
+                self.connectTimeoutWorkItem?.cancel()
+                self.connectTimeoutWorkItem = nil
+                self.localNetworkDenied = false
+                self.connectedName = id
                 self.connectingTo = nil
-                self.lastMac = mac.id
+                if saveLastMac { self.lastMac = id }
                 lc.send(ClientMessage.hello(deviceName: UIDevice.current.name))
                 if self.wantsMeters {
                     lc.send(ClientMessage.setMeterSubscription(true))
                 }
             case .failed(let e):
+                self.connectTimeoutWorkItem?.cancel()
+                self.connectTimeoutWorkItem = nil
                 self.banner = "Connection lost: \(e.localizedDescription)"
                 self.reset()
             case .cancelled:
+                self.connectTimeoutWorkItem?.cancel()
+                self.connectTimeoutWorkItem = nil
                 self.reset()
             case .waiting(let e):
-                self.banner = "Waiting for network: \(e.localizedDescription)"
+                if Self.isLocalNetworkPolicyDenied(e) {
+                    self.localNetworkDenied = true
+                    self.browseError = "Local Network access is off for SpeakerSync."
+                }
             default:
                 break
             }
         }
         conn = lc
-        connectingTo = mac.id
+        connectingTo = id
+        let timeout = DispatchWorkItem { [weak self, weak lc] in
+            guard let self, let lc, self.conn === lc, self.connectingTo == id else { return }
+            lc.cancel()
+            self.reset()
+            self.banner = "Couldn't reach Mac at \(id). Check Wi-Fi and Local Network permission."
+        }
+        connectTimeoutWorkItem = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timeout)
         lc.start()
+    }
+
+    private static func isLocalNetworkPolicyDenied(_ error: NWError) -> Bool {
+        if case .dns(let code) = error, code == -65570 { return true }
+        let msg = error.localizedDescription
+        return msg.contains("-65570") || msg.localizedCaseInsensitiveContains("policy")
     }
 
     func disconnect() {
@@ -132,24 +212,14 @@ final class RemoteModel: ObservableObject {
     }
 
     private func reset() {
+        connectTimeoutWorkItem?.cancel()
+        connectTimeoutWorkItem = nil
         conn = nil
         connectedName = nil
         connectingTo = nil
         state = nil
         meters.snapshot = nil
-        if let rec = recorder {
-            _ = rec.stop()
-            recorder = nil
-            UIApplication.shared.isIdleTimerDisabled = false
-        }
-        calibToken = UUID()
-        quickResyncWait = nil
         if calib.busy { calib = .idle }
-        if let pass = direction {
-            direction = nil
-            if let rec = pass.recorder { _ = rec.stop(); pass.recorder = nil }
-            pass.done(.failure(RemoteError("Lost the connection to the Mac.")))
-        }
     }
 
     func send(_ m: ClientMessage) { conn?.send(m) }
@@ -167,42 +237,24 @@ final class RemoteModel: ObservableObject {
         switch m {
         case .state(let s):
             state = s
-            if var wait = quickResyncWait, wait.token == calibToken, calib == .requesting {
-                wait.stateSeen = true
-                quickResyncWait = wait
-                // The Mac re-synced with its own mic and cleared its re-sync prompt.
-                if wait.promptBefore != nil, s.resyncPrompt == nil { finishQuickResyncOnMac() }
-            }
         case .meters(let snap):
             meters.snapshot = snap
         case .calibrationPlan(let plan):
             if plan.direction == true {
-                if let pass = direction, pass.plan == nil {
-                    recordDirection(plan, pass: pass)
-                } else {
-                    // Nobody is waiting for it (the pass was cancelled): tell the Mac to stop.
-                    send(.calibrationFailed(planID: plan.id, reason: "Cancelled on the iPhone."))
-                }
+                if directionDone != nil { recordDirection(plan) }
             } else if calib == .requesting {
-                quickResyncWait = nil
                 record(plan)
-            } else {
-                send(.calibrationFailed(planID: plan.id, reason: "The iPhone wasn't ready to record."))
             }
         case .calibrationApplied(let ms):
             lastResult = ms
             calib = .applied
-            calibToken = UUID()
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         case .error(let msg):
-            if let pass = direction, pass.plan == nil {
-                // Arrived before the direction plan: the Mac refused to start the pass.
-                direction = nil
-                pass.done(.failure(RemoteError(msg)))
-            } else if calib.busy, direction == nil {
+            if let done = directionDone {
+                directionDone = nil
+                done(.failure(RemoteError(msg)))
+            } else if calib.busy {
                 calib = .failed(msg)
-                calibToken = UUID()
-                quickResyncWait = nil
                 UINotificationFeedbackGenerator().notificationOccurred(.error)
             } else {
                 banner = msg
@@ -213,7 +265,6 @@ final class RemoteModel: ObservableObject {
     // MARK: Calibration
 
     func calibrate(verify: Bool) {
-        guard !calib.busy, direction == nil else { return }
         calibIsFull = !verify
         MicRecorder.requestPermission { [weak self] ok in
             guard let self else { return }
@@ -221,66 +272,11 @@ final class RemoteModel: ObservableObject {
                 self.calib = .failed(MicRecorder.RecorderError.denied.localizedDescription)
                 return
             }
-            guard !self.calib.busy, self.direction == nil else { return }
-            self.beginRequest()
+            self.calib = .requesting
             self.send(.startCalibration(verify: verify))
-        }
-    }
-
-    /// Quick re-sync: the Mac either does it with its own mic (and just sends new state), or —
-    /// without seat geometry — answers with a calibration plan for the phone to record.
-    func quickResync() {
-        guard !calib.busy, direction == nil else { return }
-        calibIsFull = false
-        // Without mic permission a returned plan fails to record and says so; the Mac may not need it.
-        MicRecorder.requestPermission { [weak self] _ in
-            guard let self, !self.calib.busy, self.direction == nil else { return }
-            let token = self.beginRequest(failOnTimeout: false)
-            self.quickResyncWait = (token, self.state?.resyncPrompt, false)
-            self.send(.quickResync)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
-                guard let self, self.calibToken == token, self.calib == .requesting,
-                      let wait = self.quickResyncWait, wait.token == token else { return }
-                if wait.stateSeen {
-                    // No plan came back but the Mac is alive: it re-synced with its own mic.
-                    self.finishQuickResyncOnMac()
-                } else {
-                    self.quickResyncWait = nil
-                    self.calib = .failed("The Mac didn't respond. Is SpeakerSync running there?")
-                }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 14) {
+                if self.calib == .requesting { self.calib = .failed("The Mac didn't respond. Is SpeakerSync running there?") }
             }
-        }
-    }
-
-    private func finishQuickResyncOnMac() {
-        quickResyncWait = nil
-        calibToken = UUID()
-        calib = .idle
-        banner = "Quick sync ran on the Mac's microphone."
-    }
-
-    /// Puts the phone in the requesting state so a returned plan is recorded; times out after 10 s.
-    @discardableResult
-    private func beginRequest(failOnTimeout: Bool = true) -> UUID {
-        let token = UUID()
-        calibToken = token
-        calib = .requesting
-        if failOnTimeout {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
-                guard let self, self.calibToken == token, self.calib == .requesting else { return }
-                self.calib = .failed("The Mac didn't respond. Is SpeakerSync running there?")
-            }
-        }
-        return token
-    }
-
-    /// Fails the current run if it's still in `phase` after `seconds` (and nothing newer started).
-    private func failIfStuck(_ phase: PhoneCalib, token: UUID, after seconds: Double, _ message: String) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
-            guard let self, self.calibToken == token, self.calib == phase else { return }
-            self.calibToken = UUID()
-            self.calib = .failed(message)
-            UINotificationFeedbackGenerator().notificationOccurred(.error)
         }
     }
 
@@ -290,10 +286,68 @@ final class RemoteModel: ObservableObject {
         var errorDescription: String? { message }
     }
 
+    func measureDirection(orientation: AVAudioSession.StereoOrientation,
+                          done: @escaping (Result<(planID: UUID, cues: [DirectionCue]), Error>) -> Void) {
+        MicRecorder.requestPermission { [weak self] ok in
+            guard let self else { return }
+            guard ok else { done(.failure(MicRecorder.RecorderError.denied)); return }
+            self.directionOrientation = orientation
+            self.directionDone = done
+            self.send(.startDirectionPass)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+                if self.directionDone != nil && self.recorder == nil {
+                    self.directionDone = nil
+                    done(.failure(RemoteError("The Mac didn't respond. Is SpeakerSync playing there?")))
+                }
+            }
+        }
+    }
+
+    func cancelDirection() {
+        directionDone = nil
+        directionOrientation = nil
+        if let rec = recorder {
+            _ = rec.stop()
+            recorder = nil
+        }
+        UIApplication.shared.isIdleTimerDisabled = false
+    }
+
+    private func recordDirection(_ plan: CalibrationPlan) {
+        guard let orientation = directionOrientation, let done = directionDone else { return }
+        let rec = MicRecorder()
+        do {
+            try rec.start(stereoOrientation: orientation)
+        } catch {
+            directionDone = nil
+            send(.calibrationFailed(planID: plan.id, reason: error.localizedDescription))
+            done(.failure(error))
+            return
+        }
+        recorder = rec
+        send(.recordingStarted(planID: plan.id))
+        UIApplication.shared.isIdleTimerDisabled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + plan.recordDuration + 0.3) { [weak self] in
+            guard let self, self.recorder === rec else { return }
+            let (l, r) = rec.stopStereo()
+            self.recorder = nil
+            UIApplication.shared.isIdleTimerDisabled = false
+            let sr = rec.sampleRate
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = Result { (planID: plan.id, cues: try CalibrationAnalyzer.directionCues(left: l, right: r, sampleRate: sr, plan: plan)) }
+                DispatchQueue.main.async {
+                    guard self.directionDone != nil else { return }
+                    self.directionDone = nil
+                    if case .failure(let e) = result {
+                        self.send(.calibrationFailed(planID: plan.id, reason: e.localizedDescription))
+                    }
+                    done(result)
+                }
+            }
+        }
+    }
+
     private func record(_ plan: CalibrationPlan) {
-        let token = UUID()
-        calibToken = token
-        if let old = recorder { _ = old.stop(); recorder = nil }
         let rec = MicRecorder()
         do {
             try rec.start()
@@ -308,13 +362,11 @@ final class RemoteModel: ObservableObject {
         calib = .recording(start: Date(), duration: plan.recordDuration)
         UIApplication.shared.isIdleTimerDisabled = true
         DispatchQueue.main.asyncAfter(deadline: .now() + plan.recordDuration + 0.3) { [weak self] in
-            // A reconnect or newer run may have stopped this recorder already.
-            guard let self, self.recorder === rec, self.calibToken == token else { return }
+            guard let self else { return }
             let samples = rec.stop()
             self.recorder = nil
             UIApplication.shared.isIdleTimerDisabled = false
             self.calib = .analyzing
-            self.failIfStuck(.analyzing, token: token, after: 45, "Analyzing took too long. Try again.")
             let sr = rec.sampleRate
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
@@ -327,9 +379,6 @@ final class RemoteModel: ObservableObject {
                         if k < full.thdBassPct.count {
                             enriched.measurements[k].thdBassPct = full.thdBassPct[k]
                         }
-                        if k < full.fineResponsesDB.count {
-                            enriched.measurements[k].fineResponseDB = full.fineResponsesDB[k]
-                        }
                         if k < full.impulses.count, let imp = full.impulses[k], imp.valid {
                             enriched.measurements[k].impulseEnvelope = CalibrationAnalyzer.analyzeImpulseEnvelope(
                                 imp.rir, peakIndex: imp.peakIndex, sampleRate: sr, durationMs: 30.0, points: 96
@@ -337,137 +386,15 @@ final class RemoteModel: ObservableObject {
                         }
                     }
                     DispatchQueue.main.async {
-                        guard self.calibToken == token, self.calib == .analyzing else { return }
                         self.lastResult = enriched.measurements
                         self.calib = .sent
                         self.send(.calibrationResult(enriched))
-                        self.failIfStuck(.sent, token: token, after: 20, "No answer from the Mac.")
                     }
                 } catch {
                     DispatchQueue.main.async {
-                        guard self.calibToken == token, self.calib == .analyzing else { return }
-                        self.calibToken = UUID()
                         self.calib = .failed(error.localizedDescription)
                         self.send(.calibrationFailed(planID: plan.id, reason: error.localizedDescription))
                         UINotificationFeedbackGenerator().notificationOccurred(.error)
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: Turn-around direction pass
-
-    /// One "turn around once" placement pass: the phone records mono while the user turns a full
-    /// circle; the heading timeline tells the analyzer which way the phone faced at each chirp.
-    final class DirectionPass {
-        let id = UUID()
-        var plan: CalibrationPlan?
-        var recorder: MicRecorder?
-        let started: (CalibrationPlan) -> Void
-        let headings: () -> [HeadingSample]
-        let done: (Result<DirectionOutcome, Error>) -> Void
-        init(started: @escaping (CalibrationPlan) -> Void,
-             headings: @escaping () -> [HeadingSample],
-             done: @escaping (Result<DirectionOutcome, Error>) -> Void) {
-            self.started = started
-            self.headings = headings
-            self.done = done
-        }
-    }
-
-    struct DirectionOutcome {
-        var planID: UUID
-        var cues: [DirectionCue]
-        /// Azimuths sent to the Mac (rounded to 5°), by slot ID.
-        var placed: [String: Double]
-    }
-
-    var directionActive: Bool { direction != nil }
-
-    /// Asks the Mac for a direction pass and records it. `started` runs on the main thread right
-    /// after the mic starts (t = 0 of the heading timeline); `headings` is read when it stops.
-    func startTurnAround(started: @escaping (CalibrationPlan) -> Void,
-                         headings: @escaping () -> [HeadingSample],
-                         done: @escaping (Result<DirectionOutcome, Error>) -> Void) {
-        guard direction == nil, !calib.busy, recorder == nil else {
-            done(.failure(RemoteError("A calibration is still running. Wait for it to finish.")))
-            return
-        }
-        let pass = DirectionPass(started: started, headings: headings, done: done)
-        direction = pass
-        MicRecorder.requestPermission { [weak self] ok in
-            guard let self, self.direction === pass else { return }
-            guard ok else {
-                self.direction = nil
-                done(.failure(MicRecorder.RecorderError.denied))
-                return
-            }
-            self.send(.startDirectionPass)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
-                guard let self, self.direction === pass, pass.plan == nil else { return }
-                self.direction = nil
-                done(.failure(RemoteError("The Mac didn't respond. Is SpeakerSync playing there?")))
-            }
-        }
-    }
-
-    /// Cancels the direction pass (only its own recording) and tells the Mac to stop waiting.
-    func cancelDirection() {
-        guard let pass = direction else { return }
-        direction = nil
-        if let rec = pass.recorder {
-            _ = rec.stop()
-            pass.recorder = nil
-        }
-        if let plan = pass.plan {
-            send(.calibrationFailed(planID: plan.id, reason: "Cancelled on the iPhone."))
-        }
-    }
-
-    private func recordDirection(_ plan: CalibrationPlan, pass: DirectionPass) {
-        pass.plan = plan
-        let rec = MicRecorder()
-        do {
-            try rec.start()
-        } catch {
-            direction = nil
-            send(.calibrationFailed(planID: plan.id, reason: error.localizedDescription))
-            pass.done(.failure(error))
-            return
-        }
-        pass.recorder = rec
-        pass.started(plan)
-        send(.recordingStarted(planID: plan.id))
-        DispatchQueue.main.asyncAfter(deadline: .now() + plan.recordDuration + 0.3) { [weak self] in
-            guard let self, self.direction === pass, pass.recorder === rec else { return }
-            let samples = rec.stop()
-            pass.recorder = nil
-            let headings = pass.headings()
-            let sr = rec.sampleRate
-            DispatchQueue.global(qos: .userInitiated).async {
-                let result = Result {
-                    try CalibrationAnalyzer.turnAroundDirections(recording: samples, sampleRate: sr,
-                                                                 plan: plan, headings: headings)
-                }
-                DispatchQueue.main.async {
-                    guard self.direction === pass else { return }
-                    self.direction = nil
-                    switch result {
-                    case .failure(let e):
-                        self.send(.calibrationFailed(planID: plan.id, reason: e.localizedDescription))
-                        pass.done(.failure(e))
-                    case .success(let cues):
-                        var placed: [String: Double] = [:]
-                        for c in cues {
-                            guard let az = c.azimuthDeg, az.isFinite else { continue }
-                            let rounded = Placement.normalize((az / 5).rounded() * 5)
-                            placed[c.slotID] = rounded
-                            self.send(.setAzimuth(slotID: c.slotID, azimuth: rounded))
-                        }
-                        let turned = headings.last?.turnDeg ?? 0
-                        self.send(.directionPassDone(planID: plan.id, headingDeg: turned, cues: cues))
-                        pass.done(.success(DirectionOutcome(planID: plan.id, cues: cues, placed: placed)))
                     }
                 }
             }

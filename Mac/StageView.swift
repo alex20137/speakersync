@@ -45,10 +45,6 @@ struct StageView: View {
 
                 // GPU-accelerated Live Sound-Field Radar Canvas (36-bin polar lobe + ambience halo + sub pulse)
                 LiveMeters { m in
-                    // Read every value once, here: the lobe and the orbit dot are drawn from the same snapshot,
-                    // so they can't point different ways.
-                    let bins = m.radarDirect
-                    let orbitAz = m.orbitAzimuth
                     Canvas { ctx, _ in
                         guard model.running && !bypassed else { return }
 
@@ -75,6 +71,7 @@ struct StageView: View {
                         }
 
                         // 3. 36-bin polar direct energy lobe
+                        let bins = m.radarDirect
                         if bins.count == RenderState.radarBins, bins.contains(where: { $0 > 0.015 }) {
                             let minR = R * 0.20
                             let maxExtra = R * 0.62
@@ -110,15 +107,6 @@ struct StageView: View {
                                 )
                             )
                             ctx.stroke(path, with: .color(Color.cyan.opacity(0.75)), lineWidth: 1.6)
-                        }
-
-                        // Orbit test sound: where the circling sound is now.
-                        if let oa = orbitAz {
-                            let p = point(oa, R * 0.66, c)
-                            let dot = Path(ellipseIn: CGRect(x: p.x - 8, y: p.y - 8, width: 16, height: 16))
-                            var glow = ctx
-                            glow.addFilter(.shadow(color: .orange, radius: 10))
-                            glow.fill(dot, with: .color(.orange))
                         }
 
                         // 4. Discrete / Channel Walk active beam
@@ -191,6 +179,17 @@ struct StageView: View {
                                     .position(pos)
                             }
                         }
+                    }
+                }
+
+                // Orbit test sound
+                LiveMeters { m in
+                    if let oa = m.orbitAzimuth {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 16, height: 16)
+                            .shadow(color: .orange, radius: 10)
+                            .position(point(oa, R * 0.66, c))
                     }
                 }
 

@@ -198,158 +198,9 @@ static void FillChannelLayout(AudioChannelLayout* layout, UInt32 mode) {
         if (mode == kLayoutMode_7_1_4) {
             layout->mChannelDescriptions[8].mChannelLabel  = kAudioChannelLabel_VerticalHeightLeft;
             layout->mChannelDescriptions[9].mChannelLabel  = kAudioChannelLabel_VerticalHeightRight;
-            /* Rear heights use the same labels as kAudioChannelLayoutTag_Atmos_7_1_4
-             * ([L R C LFE Ls Rs Rls Rrs Vhl Vhr Ltr Rtr] = 1,2,3,4,5,6,33,34,13,15,52,54),
-             * i.e. LeftTopRear/RightTopRear, not TopBackLeft/TopBackRight (16/18). We keep
-             * UseChannelDescriptions rather than reporting the 12-channel Atmos tag because
-             * the device has 16 channels (12..15 are Unused). */
-            layout->mChannelDescriptions[10].mChannelLabel = kAudioChannelLabel_LeftTopRear;
-            layout->mChannelDescriptions[11].mChannelLabel = kAudioChannelLabel_RightTopRear;
+            layout->mChannelDescriptions[10].mChannelLabel = kAudioChannelLabel_TopBackLeft;
+            layout->mChannelDescriptions[11].mChannelLabel = kAudioChannelLabel_TopBackRight;
         }
-    }
-}
-
-/* MARK: - Preferred-layout setter: match labels to a mode
- *
- * Audio MIDI Setup (or any client) hands us a layout. We pick the mode by WHICH speakers it
- * names, not by how many: any height speaker -> 7.1.4, rear surrounds -> 7.1, centre/LFE/
- * surrounds -> 5.1, only L/R/mono -> 2.0. Only when no label is recognised (e.g. all
- * Discrete_N) do we fall back to counting the non-Unused channels. */
-static Boolean LabelIsHeight(AudioChannelLabel l) {
-    switch (l) {
-        /* VerticalHeight* == Left/Center/RightTopFront (13-15); TopCenterSurround == CenterTopMiddle (12) */
-        case kAudioChannelLabel_VerticalHeightLeft:
-        case kAudioChannelLabel_VerticalHeightCenter:
-        case kAudioChannelLabel_VerticalHeightRight:
-        case kAudioChannelLabel_TopCenterSurround:
-        case kAudioChannelLabel_TopBackLeft:
-        case kAudioChannelLabel_TopBackCenter:
-        case kAudioChannelLabel_TopBackRight:
-        case kAudioChannelLabel_LeftTopMiddle:
-        case kAudioChannelLabel_RightTopMiddle:
-        case kAudioChannelLabel_LeftTopRear:
-        case kAudioChannelLabel_CenterTopRear:
-        case kAudioChannelLabel_RightTopRear:
-            return true;
-        default:
-            return false;
-    }
-}
-
-static Boolean LabelIsRearSurround(AudioChannelLabel l) {
-    switch (l) {
-        case kAudioChannelLabel_RearSurroundLeft:
-        case kAudioChannelLabel_RearSurroundRight:
-        case kAudioChannelLabel_LeftSurroundDirect:
-        case kAudioChannelLabel_RightSurroundDirect:
-        case kAudioChannelLabel_CenterSurround:
-        case kAudioChannelLabel_LeftBackSurround:
-        case kAudioChannelLabel_RightBackSurround:
-            return true;
-        default:
-            return false;
-    }
-}
-
-static Boolean LabelIsFiveOne(AudioChannelLabel l) {
-    switch (l) {
-        case kAudioChannelLabel_Center:
-        case kAudioChannelLabel_LFEScreen:
-        case kAudioChannelLabel_LFE2:
-        case kAudioChannelLabel_LeftSurround:
-        case kAudioChannelLabel_RightSurround:
-        case kAudioChannelLabel_LeftCenter:
-        case kAudioChannelLabel_RightCenter:
-        case kAudioChannelLabel_LeftWide:
-        case kAudioChannelLabel_RightWide:
-            return true;
-        default:
-            return false;
-    }
-}
-
-static Boolean LabelIsStereo(AudioChannelLabel l) {
-    return l == kAudioChannelLabel_Left || l == kAudioChannelLabel_Right ||
-           l == kAudioChannelLabel_Mono || l == kAudioChannelLabel_HeadphonesLeft ||
-           l == kAudioChannelLabel_HeadphonesRight;
-}
-
-static UInt32 LayoutModeForCount(UInt32 active) {
-    if (active <= 2)  return kLayoutMode_2_0;
-    if (active <= 6)  return kLayoutMode_5_1;
-    if (active <= 8)  return kLayoutMode_7_1;
-    return kLayoutMode_7_1_4;
-}
-
-static UInt32 LayoutModeForLabels(const AudioChannelDescription* d, UInt32 count) {
-    Boolean height = false, rear = false, five = false, stereo = false;
-    UInt32 active = 0;
-    for (UInt32 i = 0; i < count; ++i) {
-        AudioChannelLabel l = d[i].mChannelLabel;
-        if (l == kAudioChannelLabel_Unused || l == kAudioChannelLabel_Unknown) continue;
-        active += 1;
-        if (LabelIsHeight(l))            height = true;
-        else if (LabelIsRearSurround(l)) rear = true;
-        else if (LabelIsFiveOne(l))      five = true;
-        else if (LabelIsStereo(l))       stereo = true;
-    }
-    if (height) return kLayoutMode_7_1_4;
-    if (rear)   return kLayoutMode_7_1;
-    if (five)   return kLayoutMode_5_1;
-    if (stereo) return kLayoutMode_2_0;
-    return LayoutModeForCount(active);   /* nothing recognised (Discrete_N, ...) */
-}
-
-static UInt32 LayoutModeForBitmap(AudioChannelBitmap b) {
-    if (b & (kAudioChannelBit_VerticalHeightLeft | kAudioChannelBit_VerticalHeightCenter |
-             kAudioChannelBit_VerticalHeightRight | kAudioChannelBit_TopCenterSurround |
-             kAudioChannelBit_TopBackLeft | kAudioChannelBit_TopBackCenter |
-             kAudioChannelBit_TopBackRight | kAudioChannelBit_LeftTopFront |
-             kAudioChannelBit_CenterTopFront | kAudioChannelBit_RightTopFront |
-             kAudioChannelBit_LeftTopMiddle | kAudioChannelBit_CenterTopMiddle |
-             kAudioChannelBit_RightTopMiddle | kAudioChannelBit_LeftTopRear |
-             kAudioChannelBit_CenterTopRear | kAudioChannelBit_RightTopRear)) {
-        return kLayoutMode_7_1_4;
-    }
-    if (b & (kAudioChannelBit_LeftSurroundDirect | kAudioChannelBit_RightSurroundDirect |
-             kAudioChannelBit_CenterSurround)) {
-        return kLayoutMode_7_1;
-    }
-    if (b & (kAudioChannelBit_Center | kAudioChannelBit_LFEScreen | kAudioChannelBit_LeftSurround |
-             kAudioChannelBit_RightSurround | kAudioChannelBit_LeftCenter | kAudioChannelBit_RightCenter)) {
-        return kLayoutMode_5_1;
-    }
-    if (b & (kAudioChannelBit_Left | kAudioChannelBit_Right)) return kLayoutMode_2_0;
-    return kLayoutMode_7_1_4;
-}
-
-static UInt32 LayoutModeForTag(AudioChannelLayoutTag tag) {
-    switch (tag) {
-        case kAudioChannelLayoutTag_Mono:
-        case kAudioChannelLayoutTag_Stereo:
-        case kAudioChannelLayoutTag_StereoHeadphones:
-            return kLayoutMode_2_0;
-        /* MPEG_5_1_A == AudioUnit_5_1 == ITU_3_2_1; MPEG_7_1_C == AudioUnit_7_1 == ITU_3_4_1;
-         * MPEG_7_1_A == AudioUnit_7_1_Front */
-        case kAudioChannelLayoutTag_MPEG_5_1_A:
-        case kAudioChannelLayoutTag_MPEG_5_1_B:
-        case kAudioChannelLayoutTag_MPEG_5_1_C:
-        case kAudioChannelLayoutTag_MPEG_5_1_D:
-            return kLayoutMode_5_1;
-        case kAudioChannelLayoutTag_MPEG_7_1_A:
-        case kAudioChannelLayoutTag_MPEG_7_1_B:
-        case kAudioChannelLayoutTag_MPEG_7_1_C:
-        case kAudioChannelLayoutTag_EAC3_7_1_A:
-            return kLayoutMode_7_1;
-        case kAudioChannelLayoutTag_Atmos_5_1_2:
-        case kAudioChannelLayoutTag_Atmos_5_1_4:
-        case kAudioChannelLayoutTag_Atmos_7_1_2:
-        case kAudioChannelLayoutTag_Atmos_7_1_4:
-        case kAudioChannelLayoutTag_Atmos_9_1_6:
-            return kLayoutMode_7_1_4;
-        default:
-            /* Unknown tag: fall back to its channel count. */
-            return LayoutModeForCount(AudioChannelLayoutTag_GetNumberOfChannels(tag));
     }
 }
 
@@ -985,17 +836,17 @@ static OSStatus Device_SetPropertyData(const AudioObjectPropertyAddress* addr,
             const AudioChannelLayout* lay = (const AudioChannelLayout*)inData;
             UInt32 newMode = kLayoutMode_7_1_4;
             if (lay->mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelDescriptions) {
-                /* Only read descriptions that are really in the client's buffer. */
-                UInt32 avail = (UInt32)((inDataSize - offsetof(AudioChannelLayout, mChannelDescriptions))
-                                        / sizeof(AudioChannelDescription));
-                UInt32 count = lay->mNumberChannelDescriptions;
-                if (count > avail) count = avail;
-                if (count > kNumChannels) count = kNumChannels;
-                newMode = LayoutModeForLabels(lay->mChannelDescriptions, count);
-            } else if (lay->mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelBitmap) {
-                newMode = LayoutModeForBitmap(lay->mChannelBitmap);
-            } else {
-                newMode = LayoutModeForTag(lay->mChannelLayoutTag);
+                UInt32 active = 0;
+                for (UInt32 i = 0; i < lay->mNumberChannelDescriptions && i < kNumChannels; ++i) {
+                    AudioChannelLabel lbl = lay->mChannelDescriptions[i].mChannelLabel;
+                    if (lbl != kAudioChannelLabel_Unused && lbl != kAudioChannelLabel_Unknown) {
+                        active += 1;
+                    }
+                }
+                if (active <= 2)      newMode = kLayoutMode_2_0;
+                else if (active <= 6) newMode = kLayoutMode_5_1;
+                else if (active <= 8) newMode = kLayoutMode_7_1;
+                else                  newMode = kLayoutMode_7_1_4;
             }
             pthread_mutex_lock(&gStateMutex);
             Boolean changed = (newMode != gLayoutMode);

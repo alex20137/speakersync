@@ -12,29 +12,32 @@ struct CalibrationPanel: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Sync & Setup").font(.title3.weight(.semibold))
 
-                // Seat picker: profile = seat, one tap applies that seat's calibration.
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Seat").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                    SeatPicker()
-                }
-
                 phase
-
-                SpeakerHintBanner()
 
                 // Compact iPhone status
                 HStack(spacing: 8) {
                     Image(systemName: "iphone.radiowaves.left.and.right")
                         .foregroundStyle(model.phones.isEmpty ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tint))
                     if model.phones.isEmpty {
-                        Text("Open iPhone Remote on same Wi-Fi for seat calibration")
+                        Text("Open iPhone Remote on same Wi-Fi")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        Spacer()
+                        if let addr = model.remoteAddress {
+                            Text(addr)
+                                .font(.caption2.monospacedDigit())
+                                .textSelection(.enabled)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(.quaternary.opacity(0.6)))
+                                .foregroundStyle(.secondary)
+                                .help("Enter this address under Connect by IP on iPhone if Wi-Fi blocks automatic discovery.")
+                        }
                     } else {
                         Text("iPhone: \(model.phones.joined(separator: ", "))")
                             .font(.caption.weight(.medium))
+                        Spacer()
                     }
-                    Spacer()
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
@@ -353,18 +356,12 @@ struct CalibrationPanel: View {
                         Text(m.name).lineLimit(1)
                         Text(String(format: "+%.1f ms", m.offsetMs)).monospacedDigit()
                         Text(String(format: "%.1f dB", m.levelDB)).monospacedDigit()
-                        Image(systemName: m.ok && m.timingWandered ? "exclamationmark.triangle.fill" : m.statusSymbol)
-                            .foregroundStyle(!m.ok ? .red : (m.driftMsPerSec != nil || m.timingWandered) ? .yellow : .green)
+                        Image(systemName: m.statusSymbol)
+                            .foregroundStyle(!m.ok ? .red : m.driftMsPerSec != nil ? .yellow : .green)
                             .help(m.driftNote ?? String(format: "SNR %.0f dB, spread %.1f ms", m.snrDB, m.jitterMs))
                     }
                     .font(.callout)
                 }
-            }
-            ForEach(model.lastMeasurements.compactMap(\.jitterNote), id: \.self) { note in
-                Label(note, systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
             ForEach(model.lastMeasurements.compactMap(\.driftNote), id: \.self) { note in
                 Label(note, systemImage: "exclamationmark.triangle")
@@ -393,15 +390,6 @@ struct SurroundAdvancedControls: View {
                 slider("Rear delay", value: $model.upmix.rearDelayMs, range: 0...30,
                        text: "\(Int(model.upmix.rearDelayMs)) ms",
                        help: "Precedence delay on rear speakers keeps voices anchored in front.")
-                Toggle(isOn: Binding(get: { model.upmix.widerSides ?? false },
-                                     set: { model.upmix.widerSides = $0 ? true : nil })) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Wider sides").font(.callout)
-                        Text("Wide sounds also play softly from the speaker behind that side. More spread at the seat you calibrated at; if you sit somewhere else, left and right can drift behind you.")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
             }
             if !model.bass.on {
                 Toggle("Bass to all speakers", isOn: $model.upmix.bassToAll)
@@ -485,12 +473,6 @@ struct VideoSyncControls: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            if let bt = model.bluetoothAddedMs {
-                Text(String(format: "Bluetooth adds ~%.0f ms: the Mac's speakers wait for the Bluetooth ones. Turn the Bluetooth speakers off when you need low latency (playing along, games).", bt))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
             if model.lipSyncOn {
                 HStack {
                     Text("Video delay").font(.callout)
@@ -825,16 +807,9 @@ struct SurroundCheckView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Surround check").font(.title2.weight(.semibold))
-            Text("Sit in your listening spot. A few soft notes play on each speaker in turn. They should all sound **equally loud** and come from **where the map shows**. Use − and + to even them out.")
+            Text("Sit in your listening spot. Noise plays on each speaker in turn. They should all sound **equally loud** and come from **where the map shows**. Use − and + to even them out.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Picker("Test sound", selection: $model.testSoundBirds) {
-                Text("Chimes").tag(false)
-                Text("Birdsong").tag(true)
-            }
-            .pickerStyle(.segmented)
-            .frame(maxWidth: 260)
-            .help("Chimes are best for matching levels; birdsong is high and chirpy, good for hearing direction")
 
             VStack(spacing: 6) {
                 ForEach(model.activeDevices) { d in
@@ -875,15 +850,5 @@ struct SurroundCheckView: View {
         .frame(width: 520)
         .onAppear { model.startSurroundCheck() }
         .onDisappear { model.stopSurroundCheck() }
-    }
-}
-
-private extension SlotMeasurement {
-    /// Timing spread above the normal fit's 6 ms limit: the speaker passed on the median of its
-    /// chirps, but its timing wandered while measuring (often a Bluetooth speaker still waking up).
-    var timingWandered: Bool { ok && driftMsPerSec == nil && jitterMs > 6 }
-    var jitterNote: String? {
-        guard timingWandered else { return nil }
-        return String(format: "%@'s timing wandered ±%.0f ms while measuring — run Quick Sync again (it may still have been waking up).", name, jitterMs / 2)
     }
 }

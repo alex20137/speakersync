@@ -86,17 +86,6 @@ struct ContentView: View {
             .background(RoundedRectangle(cornerRadius: 10).fill(Color.red.opacity(0.12)))
         }
 
-        if let layoutWarning = model.surroundLayoutWarning {
-            HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                Text(layoutWarning + ". Check Audio MIDI Setup › Configure Speakers.")
-                    .font(.caption)
-                Spacer()
-            }
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.14)))
-        }
-
         if let toast = model.autoSwitchToast {
             HStack(spacing: 10) {
                 Image(systemName: "sparkles").foregroundStyle(.tint)
@@ -268,7 +257,7 @@ struct TransportBar: ToolbarContent {
             }
             .pickerStyle(.segmented)
             .frame(width: 184)
-            .help("Compare 3D Surround, Stereo, and Original (the Mac's own speakers alone, without the upmix, Room EQ or the other speakers). All modes are level-matched, so the comparison is fair.")
+            .help("Instantly compare 3D Surround, Clean Stereo, and Original raw built-in speakers")
 
             // Profile switcher
             Menu {
@@ -281,7 +270,7 @@ struct TransportBar: ToolbarContent {
                         Button {
                             model.applyProfile(p.id)
                         } label: {
-                            Label(p.name + (p.calibratedHere ? " · Calibrated here" : "") + (p.autoSwitch ? " · Auto" : ""),
+                            Label(p.name + (p.autoSwitch ? " · Auto" : ""),
                                   systemImage: p.id == profileStore.activeProfileID ? "checkmark" : p.icon)
                         }
                     }
@@ -294,7 +283,7 @@ struct TransportBar: ToolbarContent {
                                     set: { profileStore.setAutoSwitch(p.id, enabled: $0) }
                                 ))
                                 Button("Delete \"\(p.name)\"", role: .destructive) {
-                                    model.confirmDeleteProfile(p.id)
+                                    profileStore.delete(p.id)
                                 }
                             }
                         }
@@ -479,7 +468,7 @@ struct SpeakerRow: View {
                 } label: {
                     Image(systemName: "dot.radiowaves.left.and.right")
                 }
-                .help("Play a few soft chimes on this speaker only")
+                .help("Play a short noise burst on this speaker only")
                 .accessibilityLabel("Identify speaker")
                 .disabled(!model.running || !c.enabled)
             }
@@ -504,21 +493,11 @@ struct SpeakerRow: View {
                                     .help("Fine-tune 1 ms at a time")
                                 Text(String(format: "%+.0f ms", c.trimMs)).monospacedDigit().frame(width: 56, alignment: .trailing)
                             }
-                            if model.isBassSpeaker(device.uid) {
-                                labeled("Bass") {
-                                    Slider(value: Binding(get: { model.bass.levelDB },
-                                                          set: { model.setSlotBass(device.uid, $0) }),
-                                           in: -12...12, step: 0.5)
-                                    Text(String(format: "%+.1f dB", model.bass.levelDB)).monospacedDigit().frame(width: 48, alignment: .trailing)
-                                }
-                                .help("This is the bass speaker: this sets the level of the deep bass it plays for everyone (the same control as Bass level in Calibration).")
-                            } else {
-                                labeled("Bass") {
-                                    Slider(value: config.bassDB, in: AppModel.slotBassRange, step: 0.5)
-                                    Text(String(format: "%+.0f dB", c.bassDB)).monospacedDigit().frame(width: 48, alignment: .trailing)
-                                }
-                                .help("This speaker's low end below ~250 Hz (±6 dB). Turn it down if the speaker sounds boomy or boxy, up if it sounds thin.")
+                            labeled("Bass") {
+                                Slider(value: config.bassDB, in: -12...12, step: 0.5)
+                                Text(String(format: "%+.0f dB", c.bassDB)).monospacedDigit().frame(width: 48, alignment: .trailing)
                             }
+                            .help("This speaker's low end below ~250 Hz. Turn it down if the speaker sounds boomy or boxy, up if it sounds thin.")
                         }
                         HStack(spacing: 12) {
                             Text("Delay applied: ")
@@ -613,7 +592,7 @@ struct SurroundSetupSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            Text("Real surround comes from the TV app (5.1, sometimes 7.1.4), Apple Music Dolby Atmos (set Music › Settings › Playback › Dolby Atmos to Automatic), QuickTime and players like IINA or Infuse. Netflix, Disney+, Prime Video, Max and YouTube send only stereo on a Mac; SpeakerSync's 3D upmix spreads that around you. Press Start before you press play: apps choose stereo or surround when playback starts. Try Source › Channel Walk anytime to check the speakers.")
+            Text("Works best with Apple TV and Apple Music (Dolby Atmos). Try Source › Channel Walk anytime to verify 7.1.4 imaging right away.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -634,175 +613,5 @@ struct SurroundSetupSheet: View {
         }
         .padding(24)
         .frame(width: 560)
-    }
-}
-
-// MARK: - Seat picker (room profile = seat)
-
-/// One-tap seat picker: each room profile is a seat ("Sofa", "At the Mac"…). Tapping one applies its
-/// delays, levels and positions in one go and tells the renderer whether this seat was calibrated
-/// where you sit (`UpmixSettings.seatCalibrated`). Right-click a seat to rename or delete it.
-struct SeatPicker: View {
-    @EnvironmentObject var model: AppModel
-    @EnvironmentObject var profileStore: RoomProfileStore
-    /// Menu bar popover: smaller controls, no footnote.
-    var compact = false
-
-    @State private var adding = false
-    @State private var renamingID: UUID?
-    @State private var draftName = ""
-    @State private var draftIcon = "sofa.fill"
-    @FocusState private var nameFocused: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(profileStore.profiles) { p in seatButton(p) }
-                    Button {
-                        startAdding()
-                    } label: {
-                        Label("New seat", systemImage: "plus")
-                            .labelStyle(.iconOnly)
-                            .padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(Capsule().fill(Color.secondary.opacity(0.12)))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Save the current setup as a new seat (e.g. after calibrating there)")
-                }
-                .padding(.vertical, 1)
-            }
-            if adding || renamingID != nil { nameEditor }
-            if !compact {
-                Text(statusText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .controlSize(compact ? .small : .regular)
-    }
-
-    private var statusText: String {
-        let calibrated = model.upmix.seatCalibrated ?? false
-        let seat = profileStore.activeProfile?.name
-        let head: String
-        if let seat {
-            head = calibrated ? "\(seat): calibrated at this seat. If you move, pick your new seat here so sound stays placed around you." : "\(seat): not calibrated at this seat yet — sit there and calibrate with the iPhone (or turn around once) for the full effect."
-        } else {
-            head = calibrated ? "Calibrated where you sit. Tap + to save it as a seat." : "Pick your seat, or tap + to save one after calibrating there."
-        }
-        return head + " Quick 2.5s uses the Mac's mic: most accurate when you're sitting at the Mac."
-    }
-
-    private func seatButton(_ p: RoomProfile) -> some View {
-        let active = p.id == profileStore.activeProfileID
-        return Button {
-            model.applyProfile(p.id)
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: p.icon)
-                Text(p.name).lineLimit(1)
-                if p.calibratedHere {
-                    Image(systemName: "checkmark.seal.fill")
-                        .foregroundStyle(active ? AnyShapeStyle(.white) : AnyShapeStyle(.green))
-                        .help("Calibrated at this seat")
-                }
-            }
-            .font(compact ? .caption.weight(active ? .semibold : .regular) : .callout.weight(active ? .semibold : .regular))
-            .padding(.horizontal, 9).padding(.vertical, 4)
-            .background(Capsule().fill(active ? Color.accentColor : Color.secondary.opacity(0.12)))
-            .foregroundStyle(active ? .white : .primary)
-        }
-        .buttonStyle(.plain)
-        .contextMenu {
-            Button("Rename…") {
-                adding = false
-                renamingID = p.id
-                draftName = p.name
-                nameFocused = true
-            }
-            Button("Delete \"\(p.name)\"", role: .destructive) {
-                model.confirmDeleteProfile(p.id)
-            }
-        }
-    }
-
-    private var nameEditor: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                TextField(adding ? "Seat name (Sofa, At the Mac…)" : "New name", text: $draftName)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($nameFocused)
-                    .onSubmit(commit)
-                Button("Cancel") { adding = false; renamingID = nil }
-                Button(adding ? "Save" : "Rename", action: commit)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(draftName.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
-            if adding {
-                HStack(spacing: 6) {
-                    ForEach(RoomProfileStore.seatSuggestions, id: \.name) { s in
-                        Button {
-                            draftName = s.name
-                            draftIcon = s.symbol
-                        } label: {
-                            Label(s.name, systemImage: s.symbol)
-                                .font(.caption)
-                                .padding(.horizontal, 7).padding(.vertical, 3)
-                                .background(Capsule().fill(draftIcon == s.symbol ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.10)))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-        }
-    }
-
-    private func startAdding() {
-        renamingID = nil
-        adding = true
-        draftName = ""
-        draftIcon = "sofa.fill"
-        nameFocused = true
-    }
-
-    private func commit() {
-        let name = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
-        if let id = renamingID {
-            model.renameProfile(id, to: name)
-        } else if adding {
-            model.saveSeat(name: name, icon: draftIcon)
-        }
-        adding = false
-        renamingID = nil
-    }
-}
-
-/// Dismissible placement tip after the turn-around pass (e.g. a wide gap across your left side).
-struct SpeakerHintBanner: View {
-    @EnvironmentObject var model: AppModel
-
-    var body: some View {
-        if let hint = model.speakerHint {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "lightbulb.fill").foregroundStyle(.yellow)
-                Text(hint)
-                    .font(.caption)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 4)
-                Button {
-                    model.dismissSpeakerHint()
-                } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("Hide this tip")
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Color.yellow.opacity(0.12)))
-        }
     }
 }

@@ -30,15 +30,17 @@ enum Placement {
         normalize(-(yaw - frontYaw) * 180 / .pi)
     }
 
-    /// Clockwise turn about the vertical (degrees) during `dt`, from the gyro rate and gravity, both in
-    /// device axes as CoreMotion reports them (rotationRate in rad/s, right-handed about the device axes;
-    /// gravity pointing down). ω·ĝ is the clockwise-from-above rate whatever way the phone is held, so
-    /// tilting it can't flip the heading. nil while gravity is unreliable (free fall, bad sample).
-    static func turnStepDeg(rotationRate w: (x: Double, y: Double, z: Double),
-                            gravity g: (x: Double, y: Double, z: Double), dt: Double) -> Double? {
-        let gLen = (g.x * g.x + g.y * g.y + g.z * g.z).squareRoot()
-        guard gLen > 0.5, dt > 0, dt < 0.25 else { return nil }
-        return (w.x * g.x + w.y * g.y + w.z * g.z) / gLen * dt * 180 / .pi
+    /// Automatic placement from two stereo recordings (Sony D.C.A.C.-style): the phone, held
+    /// sideways, hears each speaker `itdFront` ms earlier on its right mic than its left while facing
+    /// the front, and `itdTurned` ms after turning `turnDeg` degrees clockwise. With ITD = K·sin(θ − turn)
+    /// for some K > 0 (mic spacing / speed of sound), two turns pin θ down with no front/back ambiguity.
+    static func azimuth(itdFront: Double, itdTurned: Double, turnDeg: Double) -> Double? {
+        let a = turnDeg * .pi / 180
+        guard abs(sin(a)) > 0.5 else { return nil }
+        let kSin = itdFront
+        let kCos = (itdFront * cos(a) - itdTurned) / sin(a)
+        guard (kSin * kSin + kCos * kCos).squareRoot() > 0.02 else { return nil }
+        return normalize(atan2(kSin, kCos) * 180 / .pi)
     }
 
     static func shortName(for az: Double) -> String {
@@ -77,13 +79,6 @@ struct UpmixSettings: Codable, Equatable {
     var bassToAll: Bool = true
     /// Extra delay for speakers behind you so the front stays the anchor (ms).
     var rearDelayMs: Double = 12
-    /// True when the active room profile was calibrated at the seat the listener is in now (set by the
-    /// Mac from the seat picker). Enables seat-dependent rendering such as front widening. nil = false.
-    var seatCalibrated: Bool? = nil
-    /// Opt-in "wider sides": wide front sounds also play softly (-5.5 dB) from that side's rear speaker,
-    /// and only a rear speaker close to your side (<= 125°) takes over that side. Wider and more separated
-    /// at the seat you calibrated at; off-seat it can pull left/right sounds behind you. nil = off.
-    var widerSides: Bool? = nil
 }
 
 struct SlotInfo: Codable, Identifiable, Equatable {
@@ -149,11 +144,6 @@ struct SessionState: Codable, Equatable {
     var filePlaying: Bool? = nil
     var hfpMicWarning: String? = nil
     var autoLevel: AutoLevelSettings? = nil
-    /// Seat picker: IDs of the room profiles ("seats") calibrated at their seat (nil from older Macs).
-    var seatCalibratedProfileIDs: [UUID]? = nil
-    /// Optional, dismissible placement tip after the turn-around pass, e.g. "A small speaker at your
-    /// left (about 90°) would give you a real left side." nil = no tip.
-    var speakerHint: String? = nil
 }
 
 /// Lightweight 12 Hz live telemetry pushed to subscribed iOS remotes while in foreground.
@@ -175,7 +165,7 @@ struct MeterSnapshot: Codable, Equatable {
 }
 
 extension MeterSnapshot {
-    /// Older Macs don't send `discrete`; without this every meter tick from one failed to decode.
+    /// Older Macs don't send `discrete`; without this, meter ticks from them fail to decode.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         input = try c.decode(Float.self, forKey: .input)
@@ -194,14 +184,6 @@ extension MeterSnapshot {
     }
 }
 
-/// Shape of the short timing chirp.
-enum ChirpShape: String, Codable {
-    /// Original linear sweep (700 Hz–7 kHz by default). Shrill: most of its time is above 2 kHz.
-    case linear
-    /// Exponential (log) sweep, equal time per octave, gentle treble taper: a warm "whoop".
-    case log
-}
-
 /// The chirp sequence the Mac will play. The phone (or Mac mic) records it and
 /// works out each speaker's arrival time relative to the first one.
 struct CalibrationPlan: Codable, Equatable {
@@ -211,21 +193,16 @@ struct CalibrationPlan: Codable, Equatable {
     var spacing: Double = 1.2         // seconds between chirps
     var reps: Int = 4
     var chirpDuration: Double = 0.12   // longer chirp = more energy = quiet/far speakers still detected
-    var f0: Double = 150
-    var f1: Double = 12000
+    var f0: Double = 700
+    var f1: Double = 7000
     var preroll: Double = 0.5
     var useCurrentDelays: Bool = false // "verify" mode: chirps are delayed by each speaker's alignment
     /// Tone matching: after the timing chirps, each speaker plays one log sweep (40 Hz–16 kHz)
     /// this long, in the same order. nil = timing only (and what older versions send).
     var sweepDuration: Double? = nil
 
-    /// Direction pass ("turn around once"): the phone records in mono while the user slowly turns
-    /// 360° in their seat holding it in front of their chest; CoreMotion headings come along.
+    /// Direction pass: the phone records in stereo, held sideways, to find where speakers are.
     var direction: Bool? = nil
-
-    /// Chirp shape (nil = `.log`, the warm exponential sweep). Use `Chirp.forPlan` to render it.
-    /// nil = a plan from an older version, which always meant the linear chirp. New plans say `.log`.
-    var chirpShape: ChirpShape? = .log
 
     /// Silence after each sweep, for the speaker's delay and the room's decay.
     static let sweepGap = 0.7
@@ -240,41 +217,15 @@ struct CalibrationPlan: Codable, Equatable {
         let sweeps = sweepDuration.map { Double(slotIDs.count) * ($0 + Self.sweepGap) } ?? 0
         return preroll + Double(slotIDs.count * reps) * spacing + sweeps + 1.2
     }
-
-    /// Plan for the "turn around once" direction pass: every speaker chirps in turn, over and over,
-    /// for ~22 s (at least 10 chirps per speaker) while the user turns 360° holding the phone.
-    static func turnAround(slotIDs: [String], names: [String]) -> CalibrationPlan {
-        let n = max(1, slotIDs.count)
-        var p = CalibrationPlan(id: UUID(), slotIDs: slotIDs, slotNames: names)
-        p.direction = true
-        // By now each speaker's delay is calibrated: chirp them aligned, so every arrival lands near
-        // its scheduled time (raw Bluetooth latency could exceed the ±0.45·spacing search window).
-        p.useCurrentDelays = true
-        p.spacing = max(0.5, min(0.75, 22.0 / Double(n * 12)))
-        p.reps = max(10, Int((22.0 / (Double(n) * p.spacing)).rounded()))
-        p.preroll = 0.5
-        p.sweepDuration = nil
-        return p
-    }
-}
-
-/// One CoreMotion heading sample recorded during the turn-around direction pass.
-struct HeadingSample: Codable, Equatable {
-    /// Seconds since the recording's first sample.
-    var t: Double
-    /// Unwrapped clockwise turn (degrees) since the start; the user faces the front at t = 0.
-    var turnDeg: Double
 }
 
 struct SlotMeasurement: Codable, Identifiable, Equatable {
     var id: String
     var name: String
     var offsetMs: Double   // arrival time relative to expected, relative to the first speaker
-    /// Received level, dB relative to the loudest speaker: K-weighted 500 Hz–2 kHz transfer level of the
-    /// direct sound (+ early reflections), same estimator for every speaker. See `ToneMatch.levelMatchGains`.
-    var levelDB: Double
+    var levelDB: Double    // received chirp level (dB, relative)
     var snrDB: Double
-    var jitterMs: Double   // spread of the repetitions around the fitted timing (ms)
+    var jitterMs: Double   // spread across repetitions
     var ok: Bool
     /// Set when the speaker's delay slid steadily during calibration (its own clock runs off).
     /// `offsetMs` is then its average delay. Optional so older remotes still decode.
@@ -288,8 +239,6 @@ struct SlotMeasurement: Codable, Identifiable, Equatable {
     var repOffsetsMs: [Double]? = nil
     /// Summary bass harmonic distortion (%) across 50–160 Hz from Farina ESS deconvolution.
     var thdBassPct: Double? = nil
-    /// 1/12-octave windowed response (finer than `responseDB`), for narrow room-mode EQ. Optional.
-    var fineResponseDB: [Double?]? = nil
 
     var statusSymbol: String { !ok ? "xmark.octagon.fill" : driftMsPerSec != nil ? "exclamationmark.triangle.fill" : "checkmark.circle.fill" }
     var driftNote: String? {
@@ -297,13 +246,13 @@ struct SlotMeasurement: Codable, Identifiable, Equatable {
     }
 }
 
-/// Where the turn-around direction pass placed one speaker.
+/// What a stereo direction pass heard from one speaker.
 struct DirectionCue: Codable, Equatable {
     var slotID: String
-    /// Clockwise from the front (−180…180). nil = couldn't tell (turned < 270°, too quiet, poor fit).
-    var azimuthDeg: Double?
-    /// 0…1: how well the timing and level cues fit and agree.
-    var confidence: Double?
+    /// Left-mic arrival minus right-mic arrival (ms): positive = the speaker is to the right.
+    var itdMs: Double?
+    /// Left minus right level (dB).
+    var ildDB: Double?
 }
 
 struct CalibrationResult: Codable, Equatable {
@@ -323,16 +272,13 @@ enum ClientMessage: Codable {
     case setGain(slotID: String, gainDB: Double)
     case setMuted(slotID: String, muted: Bool)
     case identify(slotID: String)
-    /// Like `identify`, with the brighter test sound made for placing a speaker by ear (point-to-place).
-    /// Only sent to Macs that report `seatCalibratedProfileIDs` (same release); older Macs ignore it.
-    case identifyToLocate(slotID: String)
     case setMaster(db: Double)
     case setRunning(Bool)
     case setUpmix(UpmixSettings)
     case orbitTest(Bool)
     /// Point-to-place result: where the speaker sits around the listener (degrees, + = right).
     case setAzimuth(slotID: String, azimuth: Double)
-    /// Automatic placement: play the turn-around chirp pass (`CalibrationPlan.turnAround`).
+    /// Automatic placement: play a short chirp pass the phone records in stereo.
     case startDirectionPass
     /// The phone finished a direction pass (cues are logged on the Mac).
     case directionPassDone(planID: UUID, headingDeg: Double, cues: [DirectionCue])
@@ -355,12 +301,6 @@ enum ClientMessage: Codable {
     case quickResync
     case setMeterSubscription(Bool)
     case setAutoLevel(AutoLevelSettings)
-    /// Seat picker: save the current speaker setup as a new named seat (room profile) and make it active.
-    case saveSeat(name: String, icon: String)
-    /// Seat picker: rename a seat (room profile).
-    case renameProfile(id: UUID, name: String)
-    /// Hide the current `SessionState.speakerHint`.
-    case dismissSpeakerHint
 }
 
 /// Mac -> iPhone

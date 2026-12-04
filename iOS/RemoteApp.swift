@@ -26,16 +26,38 @@ struct SpeakerSyncRemoteApp: App {
 
 struct DiscoveryView: View {
     @EnvironmentObject var model: RemoteModel
+    @State private var manualAddress: String = UserDefaults.standard.string(forKey: "lastManualHost") ?? ""
 
     var body: some View {
         NavigationStack {
             List {
+                if model.localNetworkDenied {
+                    Section {
+                        Label("Local Network permission is off for SpeakerSync.", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Button("Open iPhone Settings") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        }
+                    } footer: {
+                        Text("Turn on Settings › Privacy & Security › Local Network › SpeakerSync, then tap Refresh.")
+                    }
+                }
+
                 Section {
                     if model.found.isEmpty {
-                        HStack(spacing: 12) {
-                            ProgressView()
-                            Text("Looking for your Mac…")
-                                .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 12) {
+                                ProgressView()
+                                Text("Looking for your Mac…")
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let err = model.browseError, !model.localNetworkDenied {
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                     ForEach(model.found) { mac in
@@ -61,8 +83,34 @@ struct DiscoveryView: View {
                 } footer: {
                     Text("Open SpeakerSync on your Mac. Both devices need to be on the same Wi-Fi network.")
                 }
+
+                Section {
+                    HStack(spacing: 10) {
+                        TextField("Mac IP (e.g. 10.20.72.78)", text: $manualAddress)
+                            .keyboardType(.numbersAndPunctuation)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        Button("Connect") {
+                            model.connectManual(address: manualAddress)
+                        }
+                        .disabled(manualAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.connectingTo != nil)
+                    }
+                } header: {
+                    Text("Connect by IP")
+                } footer: {
+                    Text("If campus or guest Wi-Fi blocks automatic discovery, enter the address shown under Sync & Setup on your Mac.")
+                }
             }
             .navigationTitle("SpeakerSync")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        model.restartBrowsing()
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                }
+            }
         }
     }
 }

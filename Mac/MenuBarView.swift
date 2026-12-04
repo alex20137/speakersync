@@ -77,15 +77,6 @@ struct MenuBarView: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.red.opacity(0.12)))
             }
 
-            if let layoutWarning = model.surroundLayoutWarning {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    Text(layoutWarning).font(.caption).lineLimit(2)
-                }
-                .padding(8)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.14)))
-            }
-
             Divider()
 
             // Master volume + Mute
@@ -114,15 +105,31 @@ struct MenuBarView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .help("Original: the Mac's own speakers alone, without the upmix, Room EQ or the other speakers. All modes are level-matched, so louder never wins by default.")
 
-            // Seat (room profile) + Source
-            HStack(alignment: .firstTextBaseline) {
-                Text("Seat").font(.caption).foregroundStyle(.secondary).frame(width: 48, alignment: .leading)
-                SeatPicker(compact: true)
+            // Profile + Source
+            HStack {
+                Text("Profile").font(.caption).foregroundStyle(.secondary).frame(width: 48, alignment: .leading)
+                Menu {
+                    if profileStore.profiles.isEmpty {
+                        Button("Create starter presets") { model.seedStarterProfilesIfEmpty() }
+                    } else {
+                        ForEach(profileStore.profiles) { p in
+                            Button {
+                                model.applyProfile(p.id)
+                            } label: {
+                                Label(p.name, systemImage: p.id == profileStore.activeProfileID ? "checkmark" : p.icon)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack {
+                        Text(profileStore.activeProfile?.name ?? "Custom")
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                }
+                .controlSize(.small)
             }
-
-            SpeakerHintBanner()
 
             HStack {
                 Text("Source").font(.caption).foregroundStyle(.secondary).frame(width: 48, alignment: .leading)
@@ -211,7 +218,6 @@ struct MenuBarView: View {
     private var headerSubtitle: String {
         if !model.running { return "\(model.activeDevices.count) speaker\(model.activeDevices.count == 1 ? "" : "s") ready" }
         let delay = model.videoDelayMs > 0 ? String(format: " · lip-sync %.0f ms", model.videoDelayMs) : ""
-        let bt = model.bluetoothAddedMs.map { String(format: " · Bluetooth adds ~%.0f ms", $0) } ?? ""
-        return "\(model.activeUIDs.count) speakers · \(Int(model.engine.sampleRate / 1000)) kHz\(delay)\(bt)"
+        return "\(model.activeUIDs.count) speakers · \(Int(model.engine.sampleRate / 1000)) kHz\(delay)"
     }
 }

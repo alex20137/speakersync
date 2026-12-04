@@ -188,25 +188,11 @@ final class SyncEngine {
     private(set) var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
-    /// Written on the engine queue, read on main: guarded so a read never sees a half-written array.
-    private let stateLock = NSLock()
-    private var _sampleRate: Double = 48000
-    private var _slots: [AudioDeviceInfo] = []
-    private var _ioBufferFrames = 512
-    private(set) var sampleRate: Double {
-        get { stateLock.withLock { _sampleRate } }
-        set { stateLock.withLock { _sampleRate = newValue } }
-    }
-    private(set) var slots: [AudioDeviceInfo] {
-        get { stateLock.withLock { _slots } }
-        set { stateLock.withLock { _slots = newValue } }
-    }
+    private(set) var sampleRate: Double = 48000
+    private(set) var slots: [AudioDeviceInfo] = []
     private(set) var clockName = ""
     /// Frames per IO cycle of the running aggregate (for the lip-sync latency estimate).
-    private(set) var ioBufferFrames: Int {
-        get { stateLock.withLock { _ioBufferFrames } }
-        set { stateLock.withLock { _ioBufferFrames = newValue } }
-    }
+    private(set) var ioBufferFrames = 512
     /// Called on the main queue if the clock device's sample rate changes while running.
     var onRateChange: (() -> Void)?
     /// Called on the main queue if an active Bluetooth speaker's CoreAudio-reported output latency changes
@@ -214,9 +200,7 @@ final class SyncEngine {
     var onLatencyChange: ((String, Double) -> Void)?
     private var rateListener: (AudioObjectID, AudioObjectPropertyListenerBlock)?
     private var latencyListeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
-    private var _lastReportedLatencyMs: [String: Double] = [:]
-    private func reportedLatency(_ uid: String) -> Double? { stateLock.withLock { _lastReportedLatencyMs[uid] } }
-    private func setReportedLatency(_ uid: String, _ ms: Double?) { stateLock.withLock { _lastReportedLatencyMs[uid] = ms } }
+    private var lastReportedLatencyMs: [String: Double] = [:]
     var isRunning: Bool { procID != nil }
 
     deinit { stop() }
@@ -448,7 +432,7 @@ final class SyncEngine {
             AudioObjectRemovePropertyListenerBlock(obj, &addr, .main, block)
         }
         latencyListeners.removeAll()
-        stateLock.withLock { _lastReportedLatencyMs.removeAll() }
+        lastReportedLatencyMs.removeAll()
         if let p = procID {
             AudioDeviceStop(aggregateID, p)
             AudioDeviceDestroyIOProcID(aggregateID, p)
@@ -464,14 +448,9 @@ final class SyncEngine {
         }
     }
 
-    /// Returns false (and plays nothing) if a planned speaker isn't in the running engine: dropping
-    /// it would shift every later chirp and sweep one slot early while the analyzer expects the plan.
-    @discardableResult
-    func startCalibration(_ plan: CalibrationPlan) -> Bool {
+    func startCalibration(_ plan: CalibrationPlan) {
         let order = plan.slotIDs.compactMap { id in slots.firstIndex { $0.uid == id } }
-        guard order.count == plan.slotIDs.count else { return false }
         rs.startCalibration(slotOrder: order, plan: plan, leadFrames: Int(plan.preroll * sampleRate))
-        return true
     }
 
     // MARK: Listeners & Diagnostics
@@ -499,7 +478,7 @@ final class SyncEngine {
             let name = d.name
             let initialRate = CA.nominalRate(devID)
             let initialMs = initialRate > 0 ? Double(CA.outputLatencyFrames(devID)) / initialRate * 1000 : d.latencyMs
-            setReportedLatency(uid, initialMs)
+            lastReportedLatencyMs[uid] = initialMs
 
             func makeBlock() -> AudioObjectPropertyListenerBlock {
                 { [weak self] _, _ in
@@ -508,9 +487,9 @@ final class SyncEngine {
                     let rate = r > 0 ? r : self.sampleRate
                     guard rate > 0 else { return }
                     let ms = Double(CA.outputLatencyFrames(devID)) / rate * 1000
-                    let prev = self.reportedLatency(uid) ?? ms
+                    let prev = self.lastReportedLatencyMs[uid] ?? ms
                     guard abs(ms - prev) > 0.1 else { return }
-                    self.setReportedLatency(uid, ms)
+                    self.lastReportedLatencyMs[uid] = ms
                     Self.log.notice("BT latency change on \(name, privacy: .public): \(prev, format: .fixed(precision: 1)) -> \(ms, format: .fixed(precision: 1)) ms")
                     self.onLatencyChange?(uid, ms)
                 }
