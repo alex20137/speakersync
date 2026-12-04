@@ -812,6 +812,7 @@ final class AppModel: ObservableObject {
         // "calibrated at this seat" flag together.
         var seatUpmix = profile.upmix
         seatUpmix.seatCalibrated = profile.calibratedHere
+        seatUpmix.widerSides = upmix.widerSides   // a listening preference, not part of the seat
         lastDelayCalFromPhone = profile.calibratedHere
         upmix = seatUpmix
         eq = profile.eq
@@ -2139,6 +2140,7 @@ final class AppModel: ObservableObject {
         case .setUpmix(var u):
             // The seat flag is the Mac's (seat picker); older remotes don't send it.
             u.seatCalibrated = upmix.seatCalibrated
+            u.widerSides = upmix.widerSides     // Mac-only option; the iPhone doesn't show or send it
             upmix = u
         case .orbitTest(let on):
             setOrbit(on)

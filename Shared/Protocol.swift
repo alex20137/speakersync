@@ -80,6 +80,10 @@ struct UpmixSettings: Codable, Equatable {
     /// True when the active room profile was calibrated at the seat the listener is in now (set by the
     /// Mac from the seat picker). Enables seat-dependent rendering such as front widening. nil = false.
     var seatCalibrated: Bool? = nil
+    /// Opt-in "wider sides": wide front sounds also play softly (-5.5 dB) from that side's rear speaker,
+    /// and only a rear speaker close to your side (<= 125°) takes over that side. Wider and more separated
+    /// at the seat you calibrated at; off-seat it can pull left/right sounds behind you. nil = off.
+    var widerSides: Bool? = nil
 }
 
 struct SlotInfo: Codable, Identifiable, Equatable {

@@ -393,6 +393,15 @@ struct SurroundAdvancedControls: View {
                 slider("Rear delay", value: $model.upmix.rearDelayMs, range: 0...30,
                        text: "\(Int(model.upmix.rearDelayMs)) ms",
                        help: "Precedence delay on rear speakers keeps voices anchored in front.")
+                Toggle(isOn: Binding(get: { model.upmix.widerSides ?? false },
+                                     set: { model.upmix.widerSides = $0 ? true : nil })) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Wider sides").font(.callout)
+                        Text("Wide sounds also play softly from the speaker behind that side. More spread at the seat you calibrated at; if you sit somewhere else, left and right can drift behind you.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
             if !model.bass.on {
                 Toggle("Bass to all speakers", isOn: $model.upmix.bassToAll)

@@ -1993,8 +1993,8 @@ struct RenderTest {
         //     rear speaker, the rear gap favours the nearer speaker, power is constant, and symmetric layouts
         //     (all gaps <= 90°, or ±30/±110) keep the plain table. The seat flag no longer changes the table.
         do {
-            func table(_ slots: [SlotLayout], cal: Bool? = nil) -> [[Float]] {
-                var st = UpmixSettings(); st.mode = .surround; st.seatCalibrated = cal
+            func table(_ slots: [SlotLayout], cal: Bool? = nil, wider: Bool? = nil) -> [[Float]] {
+                var st = UpmixSettings(); st.mode = .surround; st.seatCalibrated = cal; st.widerSides = wider
                 var l = UpmixLayout.allocate()
                 l.build(slots: slots, settings: st, sampleRate: 48000)
                 let t = (0..<360).map { d in (0..<4).map { l.pan[d * UpmixLayout.maxVirtual + $0] } }
@@ -2014,6 +2014,16 @@ struct RenderTest {
             check(t[145][3] > 0.9 && t[215][2] > 0.99,
                   String(format: "7.1 rules: right rear stays on the nearer Spark (%.2f), left rear on the JBL (%.2f)", t[145][3], t[215][2]))
             check(t == table(mine, cal: true) && t == table(mine, cal: false), "7.1 rules: the seat flag doesn't change the pan table (hold-out check)")
+            // Opt-in "Wider sides": the old calibrated-seat rules, by choice, whatever the seat flag says.
+            let w = table(mine, wider: true)
+            let wpw = w.map { $0.reduce(0) { $0 + Double($1 * $1) } }
+            let wStep = (0..<360).map { d in (0..<4).map { abs(w[(d + 1) % 360][$0] - w[d][$0]) }.max() ?? 0 }.max() ?? 0
+            // At -40° (front-left, wider than the MacBook's left speaker) part of the sound comes from the JBL;
+            // the Spark (+115°, lateral) still owns the right side; the JBL (-145°, too deep) no longer snaps -90°.
+            check(w != t && w == table(mine, cal: false, wider: true) && w[320][2] > 0.3 && w[90][3] > 0.99 && w[270][2] < 0.99,
+                  String(format: "wider sides: -40° also from the JBL (%.2f), +90° on the Spark (%.2f), -90° shared (JBL %.2f)", w[320][2], w[90][3], w[270][2]))
+            check(abs((wpw.max() ?? 0) - 1) < 1e-4 && abs((wpw.min() ?? 0) - 1) < 1e-4 && wStep < 0.0785,
+                  String(format: "wider sides: constant power (%.5f...%.5f), largest step %.3f per degree", wpw.min() ?? 0, wpw.max() ?? 0, wStep))
             let sym = table([SlotLayout(azimuth: 0, stereoPair: true, spread: 30, channels: 2),
                              SlotLayout(azimuth: -110, stereoPair: false, spread: 0, channels: 1),
                              SlotLayout(azimuth: 110, stereoPair: false, spread: 0, channels: 1)])
@@ -2044,6 +2054,37 @@ struct RenderTest {
                   String(format: "only rear-left: -145° on the JBL (%.2f), even split at 180° (%.2f / %.2f)", jblOnly[215][2], jblOnly[180][1], jblOnly[180][2]))
             check(abs((pw.max() ?? 0) - 1) < 1e-4 && abs((pw.min() ?? 0) - 1) < 1e-4 && maxStep < 0.0785,
                   String(format: "only rear-left: constant power (%.5f...%.5f), largest step %.3f per degree", pw.min() ?? 0, pw.max() ?? 0, maxStep))
+            // Review fixes: a lone rear 10-20° off dead-behind serves both sides (no abrupt jump to the front),
+            // and a lone side-ish rear (+95°) keeps the narrow-front anchor so plain stereo doesn't lean.
+            for rearAz in [160.0, 170.0, 174.0, -170.0] {
+                let t2 = table([mac, SlotLayout(azimuth: rearAz, stereoPair: false, spread: 0, channels: 1)])
+                let st2 = (0..<360).map { d in (0..<3).map { abs(t2[(d + 1) % 360][$0] - t2[d][$0]) }.max() ?? 0 }.max() ?? 0
+                let behind = rearAz > 0 ? 190 : 170   // 10° past dead-behind, on the far side from the speaker
+                check(st2 < 0.0785 && t2[behind][2] > 0.5,
+                      String(format: "rear at %.0f°: smooth (step %.3f) and %d° still mostly from it (%.2f)", rearAz, st2, behind, t2[behind][2]))
+            }
+            do {
+                var st = UpmixSettings(); st.mode = .surround
+                var l = UpmixLayout.allocate()
+                l.build(slots: [mac, SlotLayout(azimuth: 95, stereoPair: false, spread: 0, channels: 1)], settings: st, sampleRate: 48000)
+                check(l.hasWideSideGap, "lone rear at +95°: narrow-front anchor stays on (stereo doesn't lean right)")
+                l.deallocate()
+            }
+            do {   // Opt-in wider sides stays smooth on lopsided layouts too.
+                var worst: Float = 0
+                for azs in [[30.0, -95, 155], [-30, 15, -135, 105], [-10, 30, -105, 165], [-15, 15, -145, 115]] {
+                    var st = UpmixSettings(); st.mode = .surround; st.widerSides = true
+                    var l = UpmixLayout.allocate()
+                    l.build(slots: azs.map { SlotLayout(azimuth: $0, stereoPair: false, spread: 0, channels: 1) }, settings: st, sampleRate: 48000)
+                    for d in 0..<360 { for v in 0..<azs.count {
+                        worst = max(worst, abs(l.pan[((d + 1) % 360) * UpmixLayout.maxVirtual + v] - l.pan[d * UpmixLayout.maxVirtual + v]))
+                    } }
+                    l.deallocate()
+                }
+                // These odd layouts (one front speaker at 30° beside a wide gap) already step 0.076-0.078 without
+                // the option; widening adds about 0.01 there. Your own layout stays at 0.062 (checked in 49).
+                check(worst < 0.095, String(format: "wider sides: largest step %.3f per degree on lopsided layouts (< 0.095)", worst))
+            }
             let sparkOnly = table([mac, SlotLayout(azimuth: 115, stereoPair: false, spread: 0, channels: 1)])
             // Groups sorted: MacL -15 (v0), MacR +15 (v1), Spark +115 (v2).
             check(sparkOnly[270][0] > 0.99 && sparkOnly[220][0] > 0.99 && sparkOnly[115][2] > 0.99,

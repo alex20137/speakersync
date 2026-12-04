@@ -87,6 +87,9 @@ struct UpmixLayout {
         slotVirtual.deallocate()
     }
 
+    /// Rear speakers within 20° of dead behind (|az| >= 160) serve both sides.
+    static let backZone = 160.0
+
     /// Builds the routing tables (UI thread).
     mutating func build(slots: [SlotLayout], settings: UpmixSettings, sampleRate: Double) {
         var az: [Double] = []
@@ -129,6 +132,9 @@ struct UpmixLayout {
         // Identify left and right front-to-rear side gaps (if any) so asymmetric rear placement
         // (e.g. -150° left vs +120° right) gets symmetric ±90° phantom side energy splits.
         var leftSideGap: (front: Double, rear: Double, span: Double)? = nil
+        /// Widest front-to-rear gap including one that ends at a rear speaker on the other side (drives
+        /// hasWideSideGap's narrow-front anchor exactly as before that exclusion existed).
+        var anySideSpan = 0.0
         var rightSideGap: (front: Double, rear: Double, span: Double)? = nil
         // Side snap / seat-calibrated widening targets (group index of each side's rear speaker, its signed angle).
         var leftRear: (gi: Int, az: Double)? = nil
@@ -143,8 +149,9 @@ struct UpmixLayout {
                 let lm90 = (-90.0 < a) ? (-90.0 + 360.0) : -90.0
                 if lm90 > a && lm90 < b && span > 80 {
                     let aNorm = Placement.normalize(a), bNorm = Placement.normalize(b)
-                    // A rear speaker on the other side (e.g. only a right rear) isn't this side's rear.
-                    if abs(bNorm) < 70 && abs(aNorm) >= 95 && !(aNorm > 5 && aNorm < 175) {
+                    if abs(bNorm) < 70 && abs(aNorm) >= 95 { anySideSpan = max(anySideSpan, span) }
+                    // A rear speaker clearly on the other side (e.g. only a right rear) isn't this side's rear.
+                    if abs(bNorm) < 70 && abs(aNorm) >= 95 && !(aNorm > 0 && aNorm < UpmixLayout.backZone) {
                         leftSideGap = (front: abs(bNorm), rear: abs(aNorm), span: span)
                         leftRear = (gi: i, az: aNorm)
                     }
@@ -152,14 +159,15 @@ struct UpmixLayout {
                 let p90 = (90.0 < a) ? (90.0 + 360.0) : 90.0
                 if p90 > a && p90 < b && span > 80 {
                     let aNorm = Placement.normalize(a), bNorm = Placement.normalize(b)
-                    if abs(aNorm) < 70 && abs(bNorm) >= 95 && !(bNorm < -5 && bNorm > -175) {
+                    if abs(aNorm) < 70 && abs(bNorm) >= 95 { anySideSpan = max(anySideSpan, span) }
+                    if abs(aNorm) < 70 && abs(bNorm) >= 95 && !(bNorm < 0 && bNorm > -UpmixLayout.backZone) {
                         rightSideGap = (front: abs(aNorm), rear: abs(bNorm), span: span)
                         rightRear = (gi: (i + 1) % groups.count, az: bNorm)
                     }
                 }
             }
         }
-        let maxSideSpan = max(leftSideGap?.span ?? 0, rightSideGap?.span ?? 0)
+        let maxSideSpan = anySideSpan
         hasWideSideGap = maxFront < 30 && maxSideSpan > 80
         sideGapWide = maxSideSpan > 90
 
@@ -183,13 +191,15 @@ struct UpmixLayout {
         // also play from that side's rear speaker at -5.5 dB of their power. Off-seat this flips L behind
         // you, so it is gated on `seatCalibrated`.
         //
-        // Both seat-dependent parts are OFF (Dec 2026 hold-out check: 120 unseen seats and rooms, speaker angles
+        // Both seat-dependent parts are OFF by default (Dec 2026 hold-out check: 120 unseen seats and rooms, speaker angles
         // ±20°, distances ±30%, Bluetooth timing ±3 ms). Front widening and the lateral-only snap at a calibrated
         // seat were no better than plain rules there (33 better / 23 worse vs 57 / 12 without them) and clearly
         // worse when you move without switching seat (37 / 66 vs 95 / 4); the gain on the tuning room was overfit.
-        // `settings.seatCalibrated` is kept in the protocol and the seat UI, but the pan table no longer uses it.
-        let widenPow = 0.0                                   // was 0.28 (-5.5 dB) at a calibrated seat
-        let snapMaxAz = 170.0                                // was 125 at a calibrated seat
+        // `settings.seatCalibrated` is kept in the protocol and the seat UI, but the pan table doesn't use it.
+        // `settings.widerSides` turns both back on by choice (Advanced > Wider sides), to judge by ear.
+        let wider = settings.widerSides == true
+        let widenPow = wider ? 0.28 : 0.0                    // -5.5 dB of the wide sound's power from the rear
+        let snapMaxAz = wider ? 125.0 : 170.0                // only a lateral rear speaker owns its side
         struct SideRule { var gi: Int; var sign: Double; var front: Double; var rear: Double; var snap: Bool }
         var sideRules: [SideRule] = []
         if let g = leftSideGap, let r = leftRear, g.span > 90, r.az <= -95, r.az > -170 {
@@ -244,8 +254,10 @@ struct UpmixLayout {
                             // rear speaker on the other side. Keep this side's sound on this side's front speaker
                             // and cross over only behind you (180° ± 30°). Crossing the whole gap evenly put a
                             // right-side sound mostly in the rear-left speaker, so it was heard on the wrong side.
-                            // A speaker within 5° of dead behind serves both sides, so it never counts as the other side.
-                            let crossesBack = (isRightSide && bNorm < -5 && bNorm > -175) || (isLeftSide && aNorm > 5 && aNorm < 175)
+                            // A speaker within 20° of dead behind serves both sides, so it never counts as the other
+                            // side (this also keeps the crossover at least ±20° wide).
+                            let crossesBack = (isRightSide && bNorm < 0 && bNorm > -UpmixLayout.backZone)
+                                || (isLeftSide && aNorm > 0 && aNorm < UpmixLayout.backZone)
                             if crossesBack {
                                 let backRel = 180.0 - aNorm                  // where 180° sits, measured from a
                                 let w = max(1.0, min(30.0, backRel, span - backRel))
@@ -313,7 +325,7 @@ struct UpmixLayout {
                 let u = target * r.sign            // degrees from front toward this side
                 guard u >= r.front, u <= r.rear else { continue }
                 let wStart = max(15.0, r.front)
-                let fWide = widenPow * ramp((u - wStart) / 15) * (1 - ramp((u - 60) / 20))
+                let fWide = widenPow * ramp((u - wStart) / 20) * (1 - ramp((u - 60) / 20))
                 let fSnap = r.snap ? ramp((u - max(60.0, r.front)) / 20) : 0
                 let f = fSnap + (1 - fSnap) * fWide
                 if f <= 0 { continue }
