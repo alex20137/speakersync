@@ -151,6 +151,26 @@ struct MeterSnapshot: Codable, Equatable {
     var autoLevelLUFS: Float? = nil
 }
 
+extension MeterSnapshot {
+    /// Older Macs don't send `discrete`; without this every meter tick from one failed to decode.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        input = try c.decode(Float.self, forKey: .input)
+        slots = try c.decode([String: Float].self, forKey: .slots)
+        inChannels = try c.decodeIfPresent([Float].self, forKey: .inChannels)
+        discrete = try c.decodeIfPresent(Bool.self, forKey: .discrete) ?? false
+        orbitAzimuth = try c.decodeIfPresent(Float.self, forKey: .orbitAzimuth)
+        testChannelIndex = try c.decodeIfPresent(Int.self, forKey: .testChannelIndex)
+        testChannelAzimuth = try c.decodeIfPresent(Float.self, forKey: .testChannelAzimuth)
+        radarDirect = try c.decodeIfPresent([UInt8].self, forKey: .radarDirect)
+        radarAmbience = try c.decodeIfPresent(UInt8.self, forKey: .radarAmbience)
+        radarSub = try c.decodeIfPresent(UInt8.self, forKey: .radarSub)
+        autoLevelGainDB = try c.decodeIfPresent(Float.self, forKey: .autoLevelGainDB)
+        limiterGainReductionDB = try c.decodeIfPresent(Float.self, forKey: .limiterGainReductionDB)
+        autoLevelLUFS = try c.decodeIfPresent(Float.self, forKey: .autoLevelLUFS)
+    }
+}
+
 /// Shape of the short timing chirp.
 enum ChirpShape: String, Codable {
     /// Original linear sweep (700 Hz–7 kHz by default). Shrill: most of its time is above 2 kHz.
@@ -181,7 +201,8 @@ struct CalibrationPlan: Codable, Equatable {
     var direction: Bool? = nil
 
     /// Chirp shape (nil = `.log`, the warm exponential sweep). Use `Chirp.forPlan` to render it.
-    var chirpShape: ChirpShape? = nil
+    /// nil = a plan from an older version, which always meant the linear chirp. New plans say `.log`.
+    var chirpShape: ChirpShape? = .log
 
     /// Silence after each sweep, for the speaker's delay and the room's decay.
     static let sweepGap = 0.7
@@ -203,6 +224,9 @@ struct CalibrationPlan: Codable, Equatable {
         let n = max(1, slotIDs.count)
         var p = CalibrationPlan(id: UUID(), slotIDs: slotIDs, slotNames: names)
         p.direction = true
+        // By now each speaker's delay is calibrated: chirp them aligned, so every arrival lands near
+        // its scheduled time (raw Bluetooth latency could exceed the ±0.45·spacing search window).
+        p.useCurrentDelays = true
         p.spacing = max(0.5, min(0.75, 22.0 / Double(n * 12)))
         p.reps = max(10, Int((22.0 / (Double(n) * p.spacing)).rounded()))
         p.preroll = 0.5
@@ -241,6 +265,8 @@ struct SlotMeasurement: Codable, Identifiable, Equatable {
     var repOffsetsMs: [Double]? = nil
     /// Summary bass harmonic distortion (%) across 50–160 Hz from Farina ESS deconvolution.
     var thdBassPct: Double? = nil
+    /// 1/12-octave windowed response (finer than `responseDB`), for narrow room-mode EQ. Optional.
+    var fineResponseDB: [Double?]? = nil
 
     var statusSymbol: String { !ok ? "xmark.octagon.fill" : driftMsPerSec != nil ? "exclamationmark.triangle.fill" : "checkmark.circle.fill" }
     var driftNote: String? {

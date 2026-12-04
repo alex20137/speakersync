@@ -104,6 +104,13 @@ enum CalibPhase: Equatable {
     case analyzing
     case done
     case failed(String)
+
+    var inProgress: Bool {
+        switch self {
+        case .waitingForPhone, .recording, .analyzing: true
+        default: false
+        }
+    }
 }
 
 final class Meters: ObservableObject {
@@ -190,9 +197,15 @@ final class AppModel: ObservableObject {
             case .failed, .idle: restoreBassSpeakerVolume()
             default: break
             }
+            // A phone that asked for a quick re-sync hears how it ended.
+            if let c = quickResyncRequester {
+                if case .failed(let msg) = calibPhase { c.send(ServerMessage.error(msg)); quickResyncRequester = nil }
+                else if calibPhase == .done { quickResyncRequester = nil }
+            }
         }
     }
     private var headroomRestore: (dev: AudioObjectID, volume: Float)?
+    private weak var quickResyncRequester: LineConnection<ClientMessage>?
     @Published var lastMeasurements: [SlotMeasurement] = []
     @Published var lastResponsesByUID: [String: [Double?]] = [:]
     @Published var lastImpulsesByUID: [String: [Double]] = [:]
@@ -275,6 +288,7 @@ final class AppModel: ObservableObject {
         LipSyncDevice.cleanUpStale()
         load()
         refreshDevices()
+        migrateBassLane()
         refreshProcesses()
         lastConnectedUIDSet = Set(devices.map(\.uid))
 
@@ -328,6 +342,19 @@ final class AppModel: ObservableObject {
             self?.shutdown()
         }
         loading = false
+    }
+
+    /// The bass speaker's bass lane used to ride on its level-matching gain; now it doesn't. Fold that
+    /// gain into the bass level once, so existing setups don't suddenly get louder bass.
+    /// (After devices are known: the bass speaker is picked from them.)
+    private func migrateBassLane() {
+        let d = UserDefaults.standard
+        guard !d.bool(forKey: "bassLaneIndependent.v1") else { return }
+        if d.data(forKey: "bass.v1") != nil, let u = bassSpeakerUID, let g = configs[u]?.gainDB, g < 0 {
+            bass.levelDB = max(-14, bass.levelDB + g)
+            if let data = try? JSONEncoder().encode(bass) { d.set(data, forKey: "bass.v1") }
+        }
+        d.set(true, forKey: "bassLaneIndependent.v1")
     }
 
     /// The source chosen last time; otherwise a surround virtual input (BlackHole preferred) so
@@ -1333,6 +1360,10 @@ final class AppModel: ObservableObject {
             return
         }
         guard !starting else { return }
+        if quickResyncInProgress || calibPhase.inProgress {
+            phone?.send(ServerMessage.error("A calibration is already running."))
+            return
+        }
         if engineStalled {
             Self.log.error("engine not running at calibration start; restarting")
             pendingCalibration = (verify, phone, direction)
@@ -1351,7 +1382,7 @@ final class AppModel: ObservableObject {
             plan.sweepDuration = 1.5
         }
         stopSurroundCheck()
-        if !verify && !direction { raiseBassSpeakerHeadroom() }
+        if !verify && !direction && phone != nil { raiseBassSpeakerHeadroom() }
         currentPlan = plan
         planFromPhone = phone != nil
         planPhone = phone
@@ -1549,6 +1580,9 @@ final class AppModel: ObservableObject {
                     if k < full.thdBassPct.count {
                         enriched.measurements[k].thdBassPct = full.thdBassPct[k]
                     }
+                    if k < full.fineResponsesDB.count {
+                        enriched.measurements[k].fineResponseDB = full.fineResponsesDB[k]
+                    }
                     if k < full.impulses.count, let imp = full.impulses[k], imp.valid {
                         enriched.measurements[k].impulseEnvelope = CalibrationAnalyzer.analyzeImpulseEnvelope(
                             imp.rir, peakIndex: imp.peakIndex, sampleRate: sampleRate, durationMs: 30.0, points: 96
@@ -1588,9 +1622,6 @@ final class AppModel: ObservableObject {
     /// fit Schroeder-aware parametric Room EQ, then finalize post-EQ K-weighted level matching.
     func applyCalibration(_ result: CalibrationResult, thdByBand: [[Double?]?]? = nil) {
         guard let plan = currentPlan, plan.id == result.planID else { return }
-        if result.measurements.contains(where: { $0.id == bassSpeakerUID && $0.ok }) {
-            headroomRestore = nil   // measured at full volume: level matching takes it from here
-        }
         lastMeasurements = result.measurements
         for m in result.measurements where m.ok {
             if let r = m.responseDB { lastResponsesByUID[m.id] = r }
@@ -1636,9 +1667,10 @@ final class AppModel: ObservableObject {
             // One level scale for every speaker (the analyzer's), plus each speaker's Room EQ.
             var filters: [String: [ParametricBand]] = [:]
             if tone.on { for m in good { if let f = cfgs[m.id]?.toneFilters { filters[m.id] = f } } }
-            for (id, g) in ToneMatch.levelMatchGains(good, filters: filters, sampleRate: engine.sampleRate) {
-                cfgs[id]?.gainDB = g
-            }
+            let gains = ToneMatch.levelMatchGains(good, filters: filters, sampleRate: engine.sampleRate)
+            for (id, g) in gains { cfgs[id]?.gainDB = g }
+            // Measured at full volume and now matched: keep the bass speaker's raised volume.
+            if let u = bassSpeakerUID, gains[u] != nil { headroomRestore = nil }
         }
 
         configs = cfgs
@@ -1671,6 +1703,7 @@ final class AppModel: ObservableObject {
         if tone.on {
             let filters = ToneMatch.parametricCorrections(
                 responses: responses,
+                fineResponses: ms.map { $0.ok ? $0.fineResponseDB : nil },
                 thdBassPct: thdBass,
                 thdByBand: thdByBand,
                 bassIndex: bass.on ? bi : nil,
@@ -1721,7 +1754,8 @@ final class AppModel: ObservableObject {
             }
         case .calibrationResult(let r):
             applyCalibration(r)
-        case .calibrationFailed(_, let reason):
+        case .calibrationFailed(let planID, let reason):
+            guard planID == currentPlan?.id else { return }
             engine.rs.cancelCalibration()   // stop the chirps the phone no longer listens to
             calibPhase = .failed(reason)
         case .startDirectionPass:
@@ -1784,6 +1818,7 @@ final class AppModel: ObservableObject {
                 setChannelWalk(true, format: SurroundFormat(rawValue: raw))
             }
         case .quickResync:
+            quickResyncRequester = conn
             if hasMacMicGeometry {
                 quickResyncWithMacMic()
             } else {

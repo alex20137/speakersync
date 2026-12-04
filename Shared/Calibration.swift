@@ -100,7 +100,7 @@ extension Chirp {
     }
 
     static func forPlan(_ plan: CalibrationPlan, sampleRate: Double, quadrature: Bool) -> [Float] {
-        switch plan.chirpShape ?? .log {
+        switch plan.chirpShape ?? .linear {
         case .linear:
             return make(sampleRate: sampleRate, duration: plan.chirpDuration, f0: plan.f0, f1: plan.f1,
                         amplitude: 1, quadrature: quadrature)
@@ -116,7 +116,7 @@ extension Chirp {
     static func inverseForPlan(_ plan: CalibrationPlan, sampleRate sr: Double) -> [Float] {
         let x = forPlan(plan, sampleRate: sr)
         let n = x.count
-        guard (plan.chirpShape ?? .log) == .log else { return Array(x.reversed()) }
+        guard (plan.chirpShape ?? .linear) == .log else { return Array(x.reversed()) }
         let r = log(max(plan.f1, plan.f0 * 1.01) / plan.f0)
         return (0..<n).map { i in
             let src = n - 1 - i
@@ -1291,7 +1291,7 @@ enum CalibrationAnalyzer {
         let tI = Chirp.forPlan(plan, sampleRate: sr), tQ = Chirp.forPlan(plan, sampleRate: sr, quadrature: true)
         let m = tI.count
         var sliceLo = 0, sliceHi = m
-        if (plan.chirpShape ?? .log) == .log {
+        if (plan.chirpShape ?? .linear) == .log {
             let r = log(plan.f1 / plan.f0)
             func at(_ f: Double) -> Int { Int((Double(m) * log(max(f, plan.f0) / plan.f0) / r).rounded()) }
             sliceLo = max(0, min(m - 1, at(2000)))

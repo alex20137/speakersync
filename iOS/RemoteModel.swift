@@ -327,6 +327,9 @@ final class RemoteModel: ObservableObject {
                         if k < full.thdBassPct.count {
                             enriched.measurements[k].thdBassPct = full.thdBassPct[k]
                         }
+                        if k < full.fineResponsesDB.count {
+                            enriched.measurements[k].fineResponseDB = full.fineResponsesDB[k]
+                        }
                         if k < full.impulses.count, let imp = full.impulses[k], imp.valid {
                             enriched.measurements[k].impulseEnvelope = CalibrationAnalyzer.analyzeImpulseEnvelope(
                                 imp.rir, peakIndex: imp.peakIndex, sampleRate: sr, durationMs: 30.0, points: 96

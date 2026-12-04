@@ -29,3 +29,6 @@ jobs:
         run: >
           xcodebuild -project SpeakerSync.xcodeproj -target SpeakerSyncRemote
           -configuration Release -sdk iphoneos SYMROOT="$PWD/build" CODE_SIGNING_ALLOWED=NO build
+
+      - name: Build HAL driver
+        run: ./Scripts/install-driver.sh --build-only
