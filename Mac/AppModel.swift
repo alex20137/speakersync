@@ -2276,6 +2276,7 @@ final class AppModel: ObservableObject {
                 meters.slot = [:]
                 meters.radarAmbience = 0
                 meters.radarSub = 0
+                meters.orbitAzimuth = nil
                 meters.testChannelIndex = nil
                 meters.autoLevelGainDB = 0
                 meters.limiterGainReductionDB = 0

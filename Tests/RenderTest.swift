@@ -2021,6 +2021,35 @@ struct RenderTest {
                   String(format: "7.1 rules: ±30/±110 keeps the plain rear crossfade (%.3f / %.3f at 180°)", sym[180][2], sym[180][3]))
         }
 
+        // 50. One side has no rear speaker of its own (MacBook pair + JBL -145° only, Spark not connected):
+        //     right-side sounds stay on the MacBook's right speaker and only cross to the rear-left JBL behind
+        //     you (180° ± 30°). Before, +90° was mostly the JBL, so the right half of a circle sounded left.
+        //     Mirrored: an only-right rear (Spark +115°) keeps left sounds on the MacBook's left speaker.
+        do {
+            func table(_ slots: [SlotLayout]) -> [[Float]] {
+                var st = UpmixSettings(); st.mode = .surround
+                var l = UpmixLayout.allocate()
+                l.build(slots: slots, settings: st, sampleRate: 48000)
+                let t = (0..<360).map { d in (0..<3).map { l.pan[d * UpmixLayout.maxVirtual + $0] } }
+                l.deallocate()
+                return t
+            }
+            let mac = SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2)
+            let jblOnly = table([mac, SlotLayout(azimuth: -145, stereoPair: false, spread: 0, channels: 1)])
+            let pw = jblOnly.map { $0.reduce(0) { $0 + Double($1 * $1) } }
+            let maxStep = (0..<360).map { d in (0..<3).map { abs(jblOnly[(d + 1) % 360][$0] - jblOnly[d][$0]) }.max() ?? 0 }.max() ?? 0
+            check(jblOnly[90][1] > 0.99 && jblOnly[140][1] > 0.99 && jblOnly[90][2] < 0.01,
+                  String(format: "only rear-left: +90° and +140° stay on the MacBook's right (%.2f / %.2f, JBL %.2f)", jblOnly[90][1], jblOnly[140][1], jblOnly[90][2]))
+            check(jblOnly[215][2] > 0.99 && abs(jblOnly[180][1] - jblOnly[180][2]) < 0.01,
+                  String(format: "only rear-left: -145° on the JBL (%.2f), even split at 180° (%.2f / %.2f)", jblOnly[215][2], jblOnly[180][1], jblOnly[180][2]))
+            check(abs((pw.max() ?? 0) - 1) < 1e-4 && abs((pw.min() ?? 0) - 1) < 1e-4 && maxStep < 0.0785,
+                  String(format: "only rear-left: constant power (%.5f...%.5f), largest step %.3f per degree", pw.min() ?? 0, pw.max() ?? 0, maxStep))
+            let sparkOnly = table([mac, SlotLayout(azimuth: 115, stereoPair: false, spread: 0, channels: 1)])
+            // Groups sorted: MacL -15 (v0), MacR +15 (v1), Spark +115 (v2).
+            check(sparkOnly[270][0] > 0.99 && sparkOnly[220][0] > 0.99 && sparkOnly[115][2] > 0.99,
+                  String(format: "only rear-right: -90° and -140° stay on the MacBook's left (%.2f / %.2f), +115° on the Spark (%.2f)", sparkOnly[270][0], sparkOnly[220][0], sparkOnly[115][2]))
+        }
+
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
         exit(failures == 0 ? 0 : 1)
     }

@@ -143,7 +143,8 @@ struct UpmixLayout {
                 let lm90 = (-90.0 < a) ? (-90.0 + 360.0) : -90.0
                 if lm90 > a && lm90 < b && span > 80 {
                     let aNorm = Placement.normalize(a), bNorm = Placement.normalize(b)
-                    if abs(bNorm) < 70 && abs(aNorm) >= 95 {
+                    // A rear speaker on the other side (e.g. only a right rear) isn't this side's rear.
+                    if abs(bNorm) < 70 && abs(aNorm) >= 95 && !(aNorm > 5 && aNorm < 175) {
                         leftSideGap = (front: abs(bNorm), rear: abs(aNorm), span: span)
                         leftRear = (gi: i, az: aNorm)
                     }
@@ -151,7 +152,7 @@ struct UpmixLayout {
                 let p90 = (90.0 < a) ? (90.0 + 360.0) : 90.0
                 if p90 > a && p90 < b && span > 80 {
                     let aNorm = Placement.normalize(a), bNorm = Placement.normalize(b)
-                    if abs(aNorm) < 70 && abs(bNorm) >= 95 {
+                    if abs(aNorm) < 70 && abs(bNorm) >= 95 && !(bNorm < -5 && bNorm > -175) {
                         rightSideGap = (front: abs(aNorm), rear: abs(bNorm), span: span)
                         rightRear = (gi: (i + 1) % groups.count, az: bNorm)
                     }
@@ -238,7 +239,18 @@ struct UpmixLayout {
                             let isLeftSide = abs(bNorm) < 70 && abs(aNorm) >= 95
                             let isRightSide = abs(aNorm) < 70 && abs(bNorm) >= 95
                             var x: Double
-                            if isRightSide {
+                            // One side has no speaker of its own behind the front one (e.g. only a rear-left
+                            // speaker): the gap runs from the front speaker on this side, round the back, to the
+                            // rear speaker on the other side. Keep this side's sound on this side's front speaker
+                            // and cross over only behind you (180° ± 30°). Crossing the whole gap evenly put a
+                            // right-side sound mostly in the rear-left speaker, so it was heard on the wrong side.
+                            // A speaker within 5° of dead behind serves both sides, so it never counts as the other side.
+                            let crossesBack = (isRightSide && bNorm < -5 && bNorm > -175) || (isLeftSide && aNorm > 5 && aNorm < 175)
+                            if crossesBack {
+                                let backRel = 180.0 - aNorm                  // where 180° sits, measured from a
+                                let w = max(1.0, min(30.0, backRel, span - backRel))
+                                x = ramp((t - a - (backRel - w)) / (2 * w))
+                            } else if isRightSide {
                                 // Group i is front-right (a), group i+1 is rear-right (b).
                                 // Work in unsigned distance from front speaker `a` toward rear speaker `b` (wrap-safe).
                                 let distFromFront = t - a
