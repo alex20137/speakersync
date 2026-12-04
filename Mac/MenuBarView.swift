@@ -77,6 +77,15 @@ struct MenuBarView: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.red.opacity(0.12)))
             }
 
+            if let layoutWarning = model.surroundLayoutWarning {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(layoutWarning).font(.caption).lineLimit(2)
+                }
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.14)))
+            }
+
             Divider()
 
             // Master volume + Mute

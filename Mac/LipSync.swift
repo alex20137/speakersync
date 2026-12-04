@@ -51,8 +51,9 @@ final class LipSyncDevice {
         if !usingVirtualDriver && isActive {
             destroy()
         }
-        if let layout {
-            SpeakerSyncDriver.setLayout(layout)
+        if let layout, !SpeakerSyncDriver.setLayout(layout) {
+            // AppModel's surround read-back warns the user if the device ends up in another layout.
+            Self.log.error("driver rejected layout \(layout, privacy: .public)")
         }
         // Latency is in the driver's own frames: use its rate, not the speakers' aggregate rate
         // (44.1 kHz with Bluetooth vs the driver's 48 kHz made the video delay ~8% short).

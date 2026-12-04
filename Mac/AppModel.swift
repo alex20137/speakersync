@@ -227,6 +227,11 @@ final class AppModel: ObservableObject {
     @Published var hideDockIcon = false { didSet { save(); applyActivationPolicy() } }
     /// Warning when macOS's default mic is one of our active Bluetooth speakers (HFP mono downgrade risk).
     @Published var hfpMicWarning: String?
+    /// Set when the surround input device didn't take the chosen 5.1/7.1/7.1.4 layout
+    /// (e.g. "Surround device is set to 5.1 — rears/heights may be silent").
+    @Published var surroundLayoutWarning: String?
+    /// Bumped on every layout request so a late read-back of an older request is ignored.
+    private var surroundLayoutCheckGen = 0
     /// Actionable prompt suggesting a 2.5 s Quick Re-Sync after a Bluetooth reconnect or latency shift.
     @Published var resyncPrompt: String? { didSet { scheduleBroadcast() } }
     /// Bluetooth speakers temporarily dropped during playback (uid -> name) that will auto-rejoin on return.
@@ -862,7 +867,9 @@ final class AppModel: ObservableObject {
     private func configureSurroundDevice() {
         guard case .surround(let uid, _) = source, let dev = CA.device(forUID: uid) else { return }
         if uid == SpeakerSyncDriver.uid && SpeakerSyncDriver.isInstalled {
-            SpeakerSyncDriver.setLayout(surroundFormat)
+            let ok = SpeakerSyncDriver.setLayout(surroundFormat)
+            if !ok { print("SpeakerSync: driver rejected layout \(surroundFormat.rawValue)") }
+            verifySurroundLayout(dev, isDriver: true, setOK: ok)
             let current = CA.defaultOutput()
             if current != dev {
                 if previousDefaultOutput == nil { previousDefaultOutput = current }
@@ -885,6 +892,7 @@ final class AppModel: ObservableObject {
         let chans = CA.channelCount(dev, scope: kAudioObjectPropertyScopeOutput)
         let err = CA.setPreferredLayout(dev, format: surroundFormat, totalChannels: chans)
         if err != noErr { print("SpeakerSync: couldn't set speaker layout (\(err))") }
+        verifySurroundLayout(dev, isDriver: false, setOK: err == noErr)
         let current = CA.defaultOutput()
         if current != dev {
             if previousDefaultOutput == nil { previousDefaultOutput = current }
@@ -892,7 +900,44 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Reads the device's layout back after asking for `surroundFormat` and warns if it doesn't match.
+    /// The driver applies a layout through an asynchronous configuration change, so the read-back waits
+    /// a moment (and tries once more) before warning.
+    private func verifySurroundLayout(_ dev: AudioObjectID, isDriver: Bool, setOK: Bool) {
+        surroundLayoutCheckGen += 1
+        let gen = surroundLayoutCheckGen
+        let wanted = surroundFormat
+        func check(_ attempt: Int) {
+            guard gen == surroundLayoutCheckGen, source.isSurround else { return }
+            let labels = CA.preferredLayoutLabels(dev)
+            let actual = labels.flatMap(SurroundFormat.detect(labels:))
+            let driverString = isDriver ? SpeakerSyncDriver.layout() : nil
+            var matches = actual == wanted
+            if isDriver, let driverString { matches = matches && driverString == wanted.rawValue }
+            if labels == nil && driverString == nil { matches = setOK }  // nothing readable: trust the setter
+            if matches {
+                if surroundLayoutWarning != nil { surroundLayoutWarning = nil; scheduleBroadcast() }
+                return
+            }
+            if attempt == 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { check(1) }
+                return
+            }
+            let shown = actual?.rawValue ?? driverString ?? "stereo"
+            let msg = setOK
+                ? "Surround device is set to \(shown), not \(wanted.rawValue) — \(wanted.missingDescription(actual: actual))"
+                : "Couldn't set the surround device to \(wanted.rawValue) (it's \(shown)) — \(wanted.missingDescription(actual: actual))"
+            print("SpeakerSync: \(msg)")
+            surroundLayoutWarning = msg
+            status = msg
+            scheduleBroadcast()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { check(0) }
+    }
+
     private func restoreDefaultOutput() {
+        surroundLayoutCheckGen += 1
+        surroundLayoutWarning = nil
         guard let prev = previousDefaultOutput else { return }
         previousDefaultOutput = nil
         if CA.ids(CA.system, CA.addr(kAudioHardwarePropertyDevices)).contains(prev) {

@@ -842,26 +842,63 @@ final class RenderState {
     var chCount = 0
     let inChPeak = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxInputChannels)
     private let mix = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxInputChannels * UpmixLayout.maxVirtual)
+    /// Frames of audible L/R-only input since the non-L/R channels last carried audio.
     private var silentSurroundFrames = 0
     private(set) var discreteActive = false
-    private var wasDiscrete = false
+    /// The multichannel stream has carried audio on a non-L/R channel since it started: hold discrete mode
+    /// through stereo-only passages (`discreteHoldSec`) instead of flipping to the 3D upmix after a moment.
+    private var mcSeenDiscrete = false
+    /// Once a stream has been discrete, this much continuous audible L/R-only input switches to the 3D upmix.
+    static let discreteHoldSec = 20.0
+    /// A stream that has been L/R-only since it started may become discrete after this much silence on the others.
+    static let discreteReleaseSec = 1.5
+    /// Discrete <-> 3D upmix crossfade: position (1 = discrete) and length.
+    private var mcModeMix: Float = 0
+    static let modeXfadeSec = 0.1
+    /// The 3D time-domain upmix ran in the previous block (its envelopes are fresh).
+    private var ranUpmixLast = false
+    /// Frames the ambience rings stay readable after the 3D upmix stopped (they are zero-filled meanwhile).
+    private var ambTailFrames = 0
+    /// The outgoing renderer's block during a mode crossfade (per virtual speaker).
+    private let xfBuf = UnsafeMutablePointer<Float>.allocate(capacity: UpmixLayout.maxVirtual * RenderState.maxFrames)
+    /// BS.775 folddown scratch (Original on discrete input, Stereo (clean) mode crossfade).
+    private let foldL = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxFrames)
+    private let foldR = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxFrames)
 
-    // Discrete 7.1.4 height elevation EQ (200 Hz HPF + -3 dB @ 5 kHz pinna notch + +3.5 dB @ 8 kHz Blauert boost)
-    // + 2-stage prime Schroeder all-pass decorrelators (per overhead channel).
-    private let hgtCoef = UnsafeMutablePointer<Double>.allocate(capacity: 15) // 3 biquads x 5
+    // Discrete 7.1.4 heights: 120 Hz HPF (only when bass management has not already high-passed them),
+    // and a gentle Blauert directional-band "air" EQ (-1.5 dB around 5 kHz, +2 dB around 7.5-8 kHz).
+    // Heights sum IN PHASE with the bed channel sharing their speaker: an object panned partway up sits in
+    // both, and decorrelating one of them combs that speaker's feed (11-19 dB notches, at every seat).
+    // The hgtAPF buffers below are kept allocated but unused.
+    private let hgtCoef = UnsafeMutablePointer<Double>.allocate(capacity: 15) // 3 biquads x 5: HPF, dip, air
     private let hgtEqState = UnsafeMutablePointer<Double>.allocate(capacity: RenderState.maxInputChannels * 6)
     static let hgtAPFCap = 512
+    static let hgtAPFGain: Float = 0.45
     private let hgtAPFMask = RenderState.hgtAPFCap - 1
     private let hgtAPFBuf = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxInputChannels * 2 * RenderState.hgtAPFCap)
     private let hgtAPFPos = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxInputChannels * 2)
     private let hgtAPFDelay = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxInputChannels * 2)
 
-    // Wide-gap phantom side (Lss/Rss) micro-decorrelator: 1-stage prime APF (~0.4 ms) on secondary feed.
+    // Rear speakers (discrete input): each rear speaker's WHOLE discrete feed runs through a 1-stage
+    // Schroeder all-pass (0.4 ms, g 0.5; group delay 0.13-1.2 ms), so a side channel's MacBook + rear
+    // phantom is wider and steadier, while everything sharing that rear speaker (side, rear, height pans)
+    // stays in phase with itself: no comb on any single speaker. Front speakers are untouched.
     static let sideAPFCap = 64
+    static let sideAPFGain: Float = 0.5
     private let sideAPFMask = RenderState.sideAPFCap - 1
-    private let sideAPFBuf = UnsafeMutablePointer<Float>.allocate(capacity: 2 * RenderState.sideAPFCap)
-    private let sideAPFPos = UnsafeMutablePointer<Int32>.allocate(capacity: 2)
+    private let sideAPFBuf = UnsafeMutablePointer<Float>.allocate(capacity: UpmixLayout.maxVirtual * RenderState.sideAPFCap)
+    private let sideAPFPos = UnsafeMutablePointer<Int32>.allocate(capacity: UpmixLayout.maxVirtual)
     private var sideAPFDelay: Int32 = 19
+    /// Unused (kept allocated): the rear all-pass now runs on whole rear feeds.
+    private let sideMix = UnsafeMutablePointer<Float>.allocate(capacity: 2 * UpmixLayout.maxVirtual)
+
+    /// 120 Hz LR4 low-pass for the LFE when bass management is off (it then plays from every speaker).
+    private let lfeOffCoef = UnsafeMutablePointer<Double>.allocate(capacity: 5)
+    private let lfeOffState = UnsafeMutablePointer<Double>.allocate(capacity: RenderState.maxInputChannels * 4)
+    /// Bass management high-passed every discrete main this block (heights then skip their own HPF).
+    private var bmHighPassedBlock = false
+    /// The bass management ran its discrete branch last block (filter states are handed over on a switch).
+    private var bmPrevDiscrete = false
 
     init() {
         func alloc(_ n: Int) -> UnsafeMutablePointer<Float> {
@@ -992,8 +1029,14 @@ final class RenderState {
         hgtAPFBuf.initialize(repeating: 0, count: RenderState.maxInputChannels * 2 * RenderState.hgtAPFCap)
         hgtAPFPos.initialize(repeating: 0, count: RenderState.maxInputChannels * 2)
         hgtAPFDelay.initialize(repeating: 0, count: RenderState.maxInputChannels * 2)
-        sideAPFBuf.initialize(repeating: 0, count: 2 * RenderState.sideAPFCap)
-        sideAPFPos.initialize(repeating: 0, count: 2)
+        sideAPFBuf.initialize(repeating: 0, count: UpmixLayout.maxVirtual * RenderState.sideAPFCap)
+        sideAPFPos.initialize(repeating: 0, count: UpmixLayout.maxVirtual)
+        sideMix.initialize(repeating: 0, count: 2 * UpmixLayout.maxVirtual)
+        xfBuf.initialize(repeating: 0, count: UpmixLayout.maxVirtual * RenderState.maxFrames)
+        foldL.initialize(repeating: 0, count: RenderState.maxFrames)
+        foldR.initialize(repeating: 0, count: RenderState.maxFrames)
+        lfeOffCoef.initialize(repeating: 0, count: 5)
+        lfeOffState.initialize(repeating: 0, count: RenderState.maxInputChannels * 4)
         limDelay.initialize(repeating: 0, count: RenderState.maxSlots * RenderState.maxLimChannels * RenderState.limCap)
         limDequeIdx.initialize(repeating: 0, count: RenderState.maxSlots * RenderState.limCap)
         limDequeVal.initialize(repeating: 0, count: RenderState.maxSlots * RenderState.limCap)
@@ -1036,7 +1079,7 @@ final class RenderState {
                   scratchL, scratchR, rawL, rawR, targetGain, curGain, slotPeak,
                   eqCoef, eqPending, eqState, inHistL, inHistR, window, frame, ola,
                   chirp, sweep, slotTmp, slotBlocks, noiseBuf, mcIn, chAzimuth, chGain, inChPeak, mix,
-                  radarDirect, walkAz, walkGain, hgtAPFBuf, sideAPFBuf,
+                  radarDirect, walkAz, walkGain, hgtAPFBuf, sideAPFBuf, sideMix, xfBuf, foldL, foldR,
                   limDelay, limDequeVal, limBoxRing, snapGain, limEnv] {
             p.deallocate()
         }
@@ -1055,7 +1098,7 @@ final class RenderState {
                   vbCoef, vbState, ambFiltCoef, ambFiltState, tdHpCoef, tdHpState,
                   alS1Coef, alS2Coef, alS1State, alS2State,
                   toneCoef, tonePending, toneState, walkBPCoef, walkBPState,
-                  hgtCoef, hgtEqState, stageD, tonePendingFreq, toneFreq, tonePendingGain, toneGain] {
+                  hgtCoef, hgtEqState, lfeOffCoef, lfeOffState, stageD, tonePendingFreq, toneFreq, tonePendingGain, toneGain] {
             p.deallocate()
         }
         for p in [eqOn, eqPendingOn, meqBandOn, meqPendingBandOn,
@@ -1119,8 +1162,9 @@ final class RenderState {
         hgtEqState.update(repeating: 0, count: RenderState.maxInputChannels * 6)
         hgtAPFBuf.update(repeating: 0, count: RenderState.maxInputChannels * 2 * RenderState.hgtAPFCap)
         hgtAPFPos.update(repeating: 0, count: RenderState.maxInputChannels * 2)
-        sideAPFBuf.update(repeating: 0, count: 2 * RenderState.sideAPFCap)
-        sideAPFPos.update(repeating: 0, count: 2)
+        sideAPFBuf.update(repeating: 0, count: UpmixLayout.maxVirtual * RenderState.sideAPFCap)
+        sideAPFPos.update(repeating: 0, count: UpmixLayout.maxVirtual)
+        lfeOffState.update(repeating: 0, count: RenderState.maxInputChannels * 4)
         tdHpState.update(repeating: 0, count: 6)
         alS1State.update(repeating: 0, count: RenderState.maxInputChannels * 2)
         alS2State.update(repeating: 0, count: RenderState.maxInputChannels * 2)
@@ -1218,11 +1262,14 @@ final class RenderState {
         RenderState.butterworth(lowPass: false, freq: 65, sampleRate: sr, into: vbCoef + 10)
         RenderState.butterworth(lowPass: true, freq: 160, sampleRate: sr, into: vbCoef + 15)
 
-        // 5. 7.1.4 Height elevation filter (gentle 120 Hz HPF + subtle +1.5 dB @ 10 kHz air shelf;
-        //    zero 5 kHz vocal notch and zero metallic Schroeder all-pass).
+        // 5. 7.1.4 heights: 120 Hz BW2 HPF (skipped when bass management already high-passed them) and a
+        //    gentle Blauert directional-band "air" curve: -3 dB/Q 2.4 at 5.3 kHz + +2.6 dB/Q 1.2 at 7.6 kHz,
+        //    which nets about -1.5 dB at 5 kHz, +2 dB at 7.5-8 kHz, +1.3 dB at 10 kHz and 0 dB below 3 kHz.
         RenderState.butterworth(lowPass: false, freq: 120, sampleRate: sr, into: hgtCoef)
-        RenderState.shelfCoefs(lowShelf: false, freq: 10000, gainDB: 1.5, slope: 0.7, sampleRate: sr, into: hgtCoef + 5)
-        for k in 0..<5 { hgtCoef[10 + k] = 0 }
+        RenderState.peakingCoefs(freq: 5300, gainDB: -3.0, sampleRate: sr, q: 2.4, into: hgtCoef + 5)
+        RenderState.peakingCoefs(freq: 7600, gainDB: 2.6, sampleRate: sr, q: 1.2, into: hgtCoef + 10)
+        // LFE low-pass used when bass management is off (one BW2 section, run twice = LR4 at 120 Hz).
+        RenderState.butterworth(lowPass: true, freq: 120, sampleRate: sr, into: lfeOffCoef)
         let scaleSR = sr / 48000.0
         for j in 0..<RenderState.maxInputChannels {
             let p0: Int, p1: Int
@@ -1344,8 +1391,9 @@ final class RenderState {
         hgtEqState.update(repeating: 0, count: RenderState.maxInputChannels * 6)
         hgtAPFBuf.update(repeating: 0, count: RenderState.maxInputChannels * 2 * RenderState.hgtAPFCap)
         hgtAPFPos.update(repeating: 0, count: RenderState.maxInputChannels * 2)
-        sideAPFBuf.update(repeating: 0, count: 2 * RenderState.sideAPFCap)
-        sideAPFPos.update(repeating: 0, count: 2)
+        sideAPFBuf.update(repeating: 0, count: UpmixLayout.maxVirtual * RenderState.sideAPFCap)
+        sideAPFPos.update(repeating: 0, count: UpmixLayout.maxVirtual)
+        lfeOffState.update(repeating: 0, count: RenderState.maxInputChannels * 4)
         tdEL = 0; tdER = 0; tdEM = 0; tdES = 0
         tdAirL = 0; tdAirR = 0; tdAirB = 0
         tdHpState.update(repeating: 0, count: 6)
@@ -1370,6 +1418,14 @@ final class RenderState {
         autoLevelGainDB = 0
         autoLevelLUFS = -70
         hasAmbience = false
+        mcSeenDiscrete = false
+        discreteActive = false
+        silentSurroundFrames = 0
+        mcModeMix = 0
+        ranUpmixLast = false
+        ambTailFrames = 0
+        bmPrevDiscrete = false
+        bmHighPassedBlock = false
         for p in [pLL, pRR, cR, cI, eFast, eSlow, bandResLL, bandResLR, bandResRR,
                   bandRearLL, bandRearLR, bandRearRL, bandRearRR, bandAmbGain] {
             p.update(repeating: 0, count: RenderState.bandCount)
@@ -1769,9 +1825,31 @@ final class RenderState {
         }
     }
 
+    /// Moves the per-channel bass-management filter states (`w` values per slot) between the stereo slots
+    /// (0/1) and discrete channels 0/1 (slots 2/3); other discrete channels start from zero.
+    private func handOverBMState(_ st: UnsafeMutablePointer<Double>, _ w: Int, toDiscrete: Bool) {
+        let slots = RenderState.maxInputChannels + 2
+        if toDiscrete {
+            (st + 2 * w).update(from: st, count: 2 * w)
+            (st + 4 * w).update(repeating: 0, count: (slots - 4) * w)
+        } else {
+            st.update(from: st + 2 * w, count: 2 * w)
+        }
+    }
+
     private func runBassManagementBody(_ n: Int, discrete: Bool, zeroLatency: Bool, _ m0: Float, _ mt: Float) {
         let base = inCount - (zeroLatency ? Int64(N) : 0)
         let active = bmOn && (source == .tap || source == .file || source == .multichannel || source == .channelWalk)
+        bmHighPassedBlock = active && discrete && !bmKeepFront
+        if active && discrete != bmPrevDiscrete {
+            // Discrete <-> stereo branch switch (mode crossfade): hand the L/R filter states over
+            // (stereo uses slots 0/1, discrete channel j uses slot 2 + j) so the crossover doesn't click,
+            // and start the other discrete channels clean.
+            handOverBMState(bmHPState, 8, toDiscrete: discrete)
+            handOverBMState(bmAPLPState, 8, toDiscrete: discrete)
+            handOverBMState(bmMainSubState, 4, toDiscrete: discrete)
+        }
+        bmPrevDiscrete = discrete
         guard active else {
             for i in 0..<n {
                 let idx = Int(base + Int64(i)) & mask
@@ -1880,19 +1958,25 @@ final class RenderState {
         if discrete {
             let lfeKind = ChannelKind.lfe.rawValue, unusedKind = ChannelKind.unused.rawValue
             let countC = min(chCount, RenderState.maxInputChannels)
-            var activeMains = 0
-            for j in 0..<countC where chKind[j] != unusedKind && chKind[j] != lfeKind { activeMains += 1 }
-            let mainScale = 1.0 / Double(max(1, activeMains)).squareRoot()
+            // Bass-lane weights, matched to the stereo path ((L + R) x 0.7071): every main channel at 0.7071,
+            // so identical mono bass in L and R gives exactly the stereo lane level, and a front centre at 1.0
+            // (= its -3 dB phantom in L and R: 2 x 0.7071 x 0.7071). Reference for the LFE: ONE main channel's
+            // in-band bass reaches the lane at 0.7071, and the LFE plays +10 dB over that (Dolby / SMPTE
+            // in-band gain): 0.7071 x 3.1623 = 2.236.
+            let mainW = 0.7071067811865476
+            let lfeW = 0.7071067811865476 * 3.1622776601683795
+            let ovhKind = ChannelKind.overhead.rawValue
             for i in 0..<n {
                 var mainSum = 0.0
                 var lfeRaw = 0.0
                 for j in 0..<countC where chKind[j] != unusedKind {
                     let p = mcIn + j * maxF + i
                     if chKind[j] == lfeKind {
-                        lfeRaw += Double(p.pointee * chGain[j]) * 1.4
+                        lfeRaw += Double(p.pointee * chGain[j]) * lfeW
                         p.pointee = 0
                     } else {
-                        mainSum += Double(p.pointee * chGain[j]) * mainScale
+                        let w = (chKind[j] != ovhKind && abs(chAzimuth[j]) < 5) ? 1.0 : mainW
+                        mainSum += Double(p.pointee * chGain[j]) * w
                         if keepFront {
                             // Sub Assist: full-range mains through the crossover all-pass (phase-coherent with the
                             // bass lane) and a 55 Hz BW2 subsonic.
@@ -2186,7 +2270,9 @@ final class RenderState {
                 let z1 = alS1State + j * 2
                 let z2 = alS2State + j * 2
                 let az = abs(chAzimuth[j])
-                let weight: Double = (chKind[j] == ChannelKind.speaker.rawValue && az >= 80 && az < 170) ? 1.41 : 1.0
+                // ITU-R BS.1770-4 channel weights: 1.41 for ear-level channels at 60°-120° (5.1 Ls/Rs at ±110°,
+                // 7.1 Lss/Rss at ±90°), 1.0 for the rest (fronts, back surrounds at ±135°-150°, heights).
+                let weight: Double = (chKind[j] == ChannelKind.speaker.rawValue && az >= 60 && az <= 120) ? 1.41 : 1.0
                 var chSum = 0.0
                 for i in 0..<n {
                     let x = Double(p[i].isFinite ? p[i] : 0)
@@ -2442,15 +2528,37 @@ final class RenderState {
         blockCalib = calibActive
 
         fillSource(inData, n)
-        let rawDiscrete = (source == .multichannel && discreteActive) || source == .channelWalk
+        // Discrete <-> 3D upmix: the target follows `discreteActive` (with its hold); the switch is a 100 ms
+        // crossfade (`mcModeMix`, 1 = discrete). Other sources switch at once.
+        let mcSrc = source == .multichannel
+        if !mcSrc {
+            mcSeenDiscrete = false
+            discreteActive = false
+            silentSurroundFrames = 0
+        }
+        let xf0 = mcSrc ? mcModeMix : (source == .channelWalk ? 1 : 0)
+        let xfT: Float = (mcSrc && discreteActive) || source == .channelWalk ? 1 : 0
+        let xfStep = Float(Double(n) / (RenderState.modeXfadeSec * rtRate))
+        let xf1 = mcSrc ? (xfT > xf0 ? min(xfT, xf0 + xfStep) : max(xfT, xf0 - xfStep)) : xf0
+        mcModeMix = mcSrc ? xf1 : 0     // a new multichannel stream starts on the 3D upmix
+        // Discrete processing runs this block (alone, or as one side of the crossfade).
+        let rawDiscrete = (mcSrc && (xf0 > 0 || xf1 > 0)) || source == .channelWalk
+        let discreteTarget = xfT > 0
         // Snapshot raw pre-EQ stereo for the A/B Original bypass (the leveler gain is applied to it too).
-        rawL.update(from: scratchL, count: n)
-        rawR.update(from: scratchR, count: n)
+        // A discrete stream is folded down (ITU-R BS.775), so Original carries the centre, surrounds and heights.
+        if rawDiscrete && mcSrc {
+            foldDownDiscrete(n, into: foldL, foldR, includeLFE: true)
+            blendFold(n, base: scratchL, scratchR, into: rawL, rawR, xf0, xf1)
+        } else {
+            rawL.update(from: scratchL, count: n)
+            rawR.update(from: scratchR, count: n)
+        }
 
         runMasterEQ(n)
         // The leveler measures AFTER the master EQ (and before the volume-dependent DynEQ), so switching
-        // the EQ or its preset doesn't move the level; it also scales the raw copy.
-        applyAutoLevel(n: n, multichannel: rawDiscrete)
+        // the EQ or its preset doesn't move the level; it also scales the raw copy. A multichannel stream is
+        // always measured over its discrete channels, so the discrete <-> 3D switch can't move the level.
+        applyAutoLevel(n: n, multichannel: (mcSrc && chCount >= 2) || source == .channelWalk)
         writeRawRing(n)
         runDynEQ(n)
 
@@ -2460,14 +2568,22 @@ final class RenderState {
         let direct = stereoMode && source != .orbit && source != .channelWalk
         let discrete = rawDiscrete && !direct
         let orbit = !discrete && !direct && source == .orbit
-        hasAmbience = !discrete && !direct && !orbit
+        // The 3D upmix runs alone, or under a crossfade with the discrete renderer.
+        let upmix = !direct && !orbit && source != .channelWalk && !(discrete && xf0 >= 1 && xf1 >= 1)
+        if upmix {
+            ambTailFrames = Int(0.1 * rtRate)
+        } else {
+            ambTailFrames = max(0, ambTailFrames - n)
+        }
+        hasAmbience = upmix || (discrete && ambTailFrames > 0)
         rtDirect = direct
 
         // Static per-mode level match + A/B crossfade state for this block.
         let musicSrc = source == .tap || source == .file || source == .multichannel
         let smoothA = Float(1.0 - exp(-Double(n) / (0.020 * rtRate)))
+        let discreteMode = discreteTarget && !direct
         var pmkT: Float = 1
-        if levelMatchModes && musicSrc && !discrete {
+        if levelMatchModes && musicSrc && !discreteMode {
             if direct {
                 pmkT = lay.pointee.makeupStereo
             } else {
@@ -2484,9 +2600,14 @@ final class RenderState {
         let bpReq = bypassToBuiltInSlot
         if bpReq >= 0 && bpReq < Int32(RenderState.maxSlots) { bypassActiveSlot = bpReq }
         var omkT: Float = 1
-        if levelMatchModes && musicSrc && !discrete && bypassActiveSlot >= 0 {
+        if levelMatchModes && musicSrc && bypassActiveSlot >= 0 {
             let pOrig = Float(max(1, min(RenderState.maxLimChannels, Int(slotChannels[Int(bypassActiveSlot)]))))
-            omkT = max(0.5011872, min(1.4125375, (lay.pointee.powBalanced / pOrig).squareRoot()))
+            if discreteTarget && mcSrc {
+                // Original = BS.775 folddown; processed = the discrete render (or its Stereo (clean) folddown).
+                omkT = discreteOriginalMakeup(lay, origChannels: Int(pOrig), stereoClean: direct)
+            } else if !discreteMode {
+                omkT = max(0.5011872, min(1.4125375, (lay.pointee.powBalanced / pOrig).squareRoot()))
+            }
         }
         omk0 = origMakeupCur
         omk1 = omk0 + (omkT - omk0) * smoothA
@@ -2502,23 +2623,67 @@ final class RenderState {
         // All paths write at `inCount - N` (0 ms extra latency).
         runBassManagement(n, discrete: rawDiscrete, zeroLatency: true, pm0, pmt)
         if rawDiscrete && direct {
-            foldDownDiscreteToStereo(n)
+            if mcSrc && (xf0 < 1 || xf1 < 1) {
+                foldDownDiscrete(n, into: foldL, foldR, includeLFE: !bmOn)
+                blendFold(n, base: scratchL, scratchR, into: scratchL, scratchR, xf0, xf1)
+            } else {
+                foldDownDiscrete(n, into: scratchL, scratchR, includeLFE: !bmOn)
+            }
         }
-        if discrete {
+        if discrete && upmix {
+            // Crossfade: the 3D upmix renders first (into xfBuf), then the discrete renderer over the same
+            // write positions; the two are mixed with a smoothstep that sums to one (they share the L/R content).
+            let start = inCount
+            if !ranUpmixLast { resetUpmixEnvelopes() }
+            renderSurroundTimeDomain(lay, n, pm0, pmt, &ip)
+            let V = lay.pointee.count
+            let ring = RenderState.ringSize
+            let base = start - Int64(N)
+            let invN = 1 / Float(n)
+            for v in 0..<V {
+                let src = vring + v * ring, dst = xfBuf + v * RenderState.maxFrames
+                for i in 0..<n { dst[i] = src[Int(base + Int64(i)) & mask] }
+            }
+            for i in 0..<n {
+                let x = xf0 + (xf1 - xf0) * Float(i) * invN
+                let w = 1 - x * x * (3 - 2 * x)          // the upmix's share
+                let idx = Int(base + Int64(i)) & mask
+                ambRingL[idx] *= w; ambRingR[idx] *= w
+                ambRearRingL[idx] *= w; ambRearRingR[idx] *= w
+            }
+            inCount = start
             renderDiscrete(lay, n, pm0, pmt)
+            for i in 0..<n {
+                let x = xf0 + (xf1 - xf0) * Float(i) * invN
+                let wd = x * x * (3 - 2 * x)
+                let idx = Int(base + Int64(i)) & mask
+                for v in 0..<V {
+                    let p = vring + v * ring + idx
+                    p.pointee = wd * p.pointee + (1 - wd) * xfBuf[v * RenderState.maxFrames + i]
+                }
+            }
+            ranUpmixLast = true
+        } else if discrete {
+            // Keep the ambience rings silent while discrete plays, so a later crossfade into the 3D upmix
+            // (which reads them through the rear precedence delay) never replays stale ambience.
+            let base = inCount - Int64(N)
+            renderDiscrete(lay, n, pm0, pmt)
+            for i in 0..<n {
+                let idx = Int(base + Int64(i)) & mask
+                ambRingL[idx] = 0; ambRingR[idx] = 0; ambRearRingL[idx] = 0; ambRearRingR[idx] = 0
+            }
+            ranUpmixLast = false
         } else if direct {
             renderDirectStereo(lay, n, pm0, pmt, &ip)
+            ranUpmixLast = false
         } else if orbit {
             renderOrbitTimeDomain(lay, n, pm0, pmt, &ip)
+            ranUpmixLast = true    // (as before: the envelopes are only reset coming from discrete / direct)
         } else {
-            if wasDiscrete {
-                tdEL = 0; tdER = 0; tdEM = 0; tdES = 0
-                tdAirL = 0; tdAirR = 0; tdAirB = 0
-                tdHpState.update(repeating: 0, count: 6)
-            }
+            if !ranUpmixLast { resetUpmixEnvelopes() }
             renderSurroundTimeDomain(lay, n, pm0, pmt, &ip)
+            ranUpmixLast = true
         }
-        wasDiscrete = discrete || direct
         masterCur = mt
         if discrete { for j in 0..<chCount { ip = max(ip, inChPeak[j]) } }
         inputPeak = max(ip, inputPeak * 0.8)
@@ -3125,51 +3290,116 @@ final class RenderState {
 
     // MARK: Clean stereo & Discrete ITU-R BS.775 Folddown
 
-    /// Phase-pure ITU-R BS.775 stereo folddown when `Stereo (clean)` is chosen on a discrete 5.1/7.1/7.1.4 stream.
+    /// Phase-pure ITU-R BS.775 stereo folddown of the discrete channels in `mcIn` into `dstL/dstR`: used for
+    /// `Stereo (clean)` on a discrete 5.1/7.1/7.1.4 stream and for the A/B Original of a discrete stream.
     /// Coefficients: front L/R 1.0, centre 0.707 to both, surrounds / rears / heights 0.707 to their side,
-    /// a back-centre (±180°) or overhead-centre channel 0.5 to both. The whole fold is then normalized by the
-    /// power sum of the weights feeding the busier side (5.1: -3 dB, 7.1.4: -5.4 dB), so the full downmix
-    /// stays near the level of a stereo mix and dialogue sits at -6 dB per side instead of piling up to +13 dB.
-    private func foldDownDiscreteToStereo(_ n: Int) {
-        scratchL.update(repeating: 0, count: n)
-        scratchR.update(repeating: 0, count: n)
+    /// a back-centre (±180°) or overhead-centre channel 0.5 to both, LFE 0.5 to both (when `includeLFE`).
+    /// The whole fold is then normalized by the power sum of the weights feeding the busier side (5.1: -3 dB,
+    /// 7.1.4: -5.4 dB), so the full downmix stays near the level of a stereo mix and dialogue sits at -6 dB per
+    /// side instead of piling up to +13 dB. `dstL/dstR` may be `scratchL/R` (mcIn is the source).
+    private func foldDownDiscrete(_ n: Int, into dstL: UnsafeMutablePointer<Float>, _ dstR: UnsafeMutablePointer<Float>,
+                                  includeLFE: Bool) {
+        dstL.update(repeating: 0, count: n)
+        dstR.update(repeating: 0, count: n)
         let maxF = RenderState.maxFrames
         let countC = min(chCount, RenderState.maxInputChannels)
         let unusedKind = ChannelKind.unused.rawValue
         let lfeKind = ChannelKind.lfe.rawValue
-
-        // Pass 1: weights per channel (to L, to R) and the per-side power sums for normalization.
-        var sumL: Float = 0, sumR: Float = 0
-        for j in 0..<countC {
-            let kind = chKind[j]
-            if kind == unusedKind || kind == lfeKind { continue }
-            let (wl, wr) = foldWeights(j)
-            sumL += wl * wl
-            sumR += wr * wr
-        }
-        let norm: Float = 1 / max(1, max(sumL, sumR)).squareRoot()
+        let norm = foldNorm()
 
         for j in 0..<countC {
             let kind = chKind[j]
             if kind == unusedKind { continue }
             let src = mcIn + j * maxF
             if kind == lfeKind {
-                if !bmOn {
+                if includeLFE {
                     let w = Float(0.5) * chGain[j] * norm
-                    for i in 0..<n { let v = src[i] * w; scratchL[i] += v; scratchR[i] += v }
+                    for i in 0..<n { let v = src[i] * w; dstL[i] += v; dstR[i] += v }
                 }
                 continue
             }
             let (wl0, wr0) = foldWeights(j)
             let wl = wl0 * chGain[j] * norm, wr = wr0 * chGain[j] * norm
             if wl != 0 && wr != 0 {
-                for i in 0..<n { let x = src[i]; scratchL[i] += x * wl; scratchR[i] += x * wr }
+                for i in 0..<n { let x = src[i]; dstL[i] += x * wl; dstR[i] += x * wr }
             } else if wl != 0 {
-                for i in 0..<n { scratchL[i] += src[i] * wl }
+                for i in 0..<n { dstL[i] += src[i] * wl }
             } else if wr != 0 {
-                for i in 0..<n { scratchR[i] += src[i] * wr }
+                for i in 0..<n { dstR[i] += src[i] * wr }
             }
         }
+    }
+
+    /// The folddown's normalization: 1 / sqrt(power sum of the weights feeding the busier side).
+    private func foldNorm() -> Float {
+        var sumL: Float = 0, sumR: Float = 0
+        for j in 0..<min(chCount, RenderState.maxInputChannels) {
+            let kind = chKind[j]
+            if kind == ChannelKind.unused.rawValue || kind == ChannelKind.lfe.rawValue { continue }
+            let (wl, wr) = foldWeights(j)
+            sumL += wl * wl
+            sumR += wr * wr
+        }
+        return 1 / max(1, max(sumL, sumR)).squareRoot()
+    }
+
+    /// dst = smoothstep(x) * fold + (1 - smoothstep(x)) * base, x ramping xf0 -> xf1 (1 = all folddown).
+    /// `dst` may alias `base`.
+    private func blendFold(_ n: Int, base bL: UnsafeMutablePointer<Float>, _ bR: UnsafeMutablePointer<Float>,
+                           into dL: UnsafeMutablePointer<Float>, _ dR: UnsafeMutablePointer<Float>, _ xf0: Float, _ xf1: Float) {
+        if xf0 >= 1 && xf1 >= 1 {
+            dL.update(from: foldL, count: n)
+            dR.update(from: foldR, count: n)
+            return
+        }
+        let invN = 1 / Float(n)
+        for i in 0..<n {
+            let x = xf0 + (xf1 - xf0) * Float(i) * invN
+            let w = x * x * (3 - 2 * x)
+            dL[i] = w * foldL[i] + (1 - w) * bL[i]
+            dR[i] = w * foldR[i] + (1 - w) * bR[i]
+        }
+    }
+
+    /// Static A/B makeup for Original on a discrete stream: processed power over Original's power for
+    /// uncorrelated unit-power channels (as `powBalanced` does for stereo music). Processed = each main
+    /// channel's power over the virtual speakers (or the folddown in Stereo (clean)); Original = the BS.775
+    /// folddown on the built-in speaker's `origChannels` (1: left only). Clamped to -6 ... +8 dB: the folddown
+    /// is normalized down (5.1 -3 dB, 7.1.4 -5.4 dB) and a whole movie mix lands on one speaker, so it needs
+    /// +4 dB (5.1) to +7 dB (7.1.4) to match; the per-speaker limiter still guards the peaks.
+    private func discreteOriginalMakeup(_ lay: UnsafeMutablePointer<UpmixLayout>, origChannels: Int, stereoClean: Bool) -> Float {
+        let V = lay.pointee.count
+        let countC = min(chCount, RenderState.maxInputChannels)
+        let norm = foldNorm()
+        var procP: Float = 0, origP: Float = 0
+        for j in 0..<countC {
+            let kind = chKind[j]
+            if kind == ChannelKind.unused.rawValue || kind == ChannelKind.lfe.rawValue { continue }
+            let (wl, wr) = foldWeights(j)
+            let g2 = chGain[j] * chGain[j]
+            let foldP = (wl * wl + (origChannels >= 2 ? wr * wr : 0)) * g2 * norm * norm
+            origP += foldP
+            if stereoClean {
+                var p: Float = 0
+                for v in 0..<V {
+                    let a = lay.pointee.stereoL[v] * wl + lay.pointee.stereoR[v] * wr
+                    p += a * a
+                }
+                procP += p * g2 * norm * norm
+            } else {
+                for v in 0..<V { let g = discreteGain(lay, j, v); procP += g * g }
+            }
+        }
+        if stereoClean && levelMatchModes { procP *= lay.pointee.makeupStereo * lay.pointee.makeupStereo }
+        guard procP > 1e-9, origP > 1e-9 else { return 1 }
+        return max(0.5011872, min(2.5118864, (procP / origP).squareRoot()))
+    }
+
+    /// Clears the 3D upmix's envelopes and filters before it starts after discrete / Stereo (clean).
+    private func resetUpmixEnvelopes() {
+        tdEL = 0; tdER = 0; tdEM = 0; tdES = 0
+        tdAirL = 0; tdAirR = 0; tdAirB = 0
+        tdHpState.update(repeating: 0, count: 6)
     }
 
     /// BS.775 folddown weights (to L, to R) for discrete channel `j` (gain excluded).
@@ -3219,53 +3449,77 @@ final class RenderState {
 
     // MARK: Discrete surround
 
+    /// Gain of discrete channel `j` on virtual speaker `v` (before the side / height processing).
+    @inline(__always)
+    private func discreteGain(_ lay: UnsafeMutablePointer<UpmixLayout>, _ j: Int, _ v: Int) -> Float {
+        let kind = chKind[j]
+        let az = chAzimuth[j]
+        if kind == ChannelKind.speaker.rawValue {
+            return lay.pointee.pan[Int(azIndex(az)) * mv + v] * chGain[j]
+        } else if kind == ChannelKind.lfe.rawValue {
+            // LFE to every speaker when bass management is off (120 Hz LR4 low-passed first).
+            return 1.4 / Float(max(1, lay.pointee.count)).squareRoot() * chGain[j]
+        } else if kind == ChannelKind.overhead.rawValue {
+            // Heights play at their own azimuth (a top-centre channel from every speaker). No front/rear
+            // mirror leak: it was lopsided on asymmetric layouts.
+            if abs(az) < 1 { return chGain[j] / Float(max(1, lay.pointee.count)).squareRoot() }
+            return lay.pointee.pan[Int(azIndex(az)) * mv + v] * chGain[j]
+        }
+        return 0
+    }
+
+    /// Side channel (ear-level, 60°-120°) for the rear-share decorrelator: 0 = left, 1 = right, -1 = none.
+    @inline(__always)
+    private func sideIndex(_ j: Int) -> Int {
+        guard chKind[j] == ChannelKind.speaker.rawValue else { return -1 }
+        let a = abs(chAzimuth[j])
+        guard a >= 60 && a <= 120 else { return -1 }
+        return chAzimuth[j] < 0 ? 0 : 1
+    }
+
     /// Real 5.1 / 7.1 / 7.1.4 input (and built-in Channel Walk):
-    /// - Ear-level channels pan directly via layout-aware `pan` with zero all-pass smear.
-    /// - `.overhead` height channels (`Ltf/Rtf/Ltr/Rtr`) run through a clean 120 Hz HPF + subtle
-    ///   +1.5 dB @ 10 kHz air shelf and 92%/8% front-rear elevation spread (zero 5 kHz notch, zero APF smear).
+    /// - Ear-level channels pan directly via layout-aware `pan` (no smear on any front speaker).
+    /// - Side channels (60°-120°): the rear speakers' share runs through a 0.4 ms all-pass (wider, steadier
+    ///   MacBook + rear phantom side); the front share is untouched.
+    /// - `.overhead` heights (`Ltf/Rtf/Ltr/Rtr`): 120 Hz HPF unless bass management already high-passed them,
+    ///   a Blauert directional-band air curve (-1.5 dB @ 5 kHz, +2 dB @ 7.5-8 kHz), then a 2-stage short
+    ///   all-pass so they don't sum coherently with the bed channel on the same speaker; panned at their azimuth.
+    /// - LFE (bass management off): 120 Hz LR4 low-pass, then every speaker.
     private func renderDiscrete(_ lay: UnsafeMutablePointer<UpmixLayout>, _ n: Int, _ m0: Float, _ mt: Float) {
         let V = lay.pointee.count
         guard V > 0 else { inCount += Int64(n); return }
-        let spread = 1 / Float(V).squareRoot()
         let maxF = RenderState.maxFrames
         let countC = min(chCount, RenderState.maxInputChannels)
 
-        // Pre-process .overhead channels in place with gentle 120 Hz HPF + +1.5 dB @ 10 kHz air shelf.
-        let hHP = hgtCoef, hAir = hgtCoef + 5
+        // Heights, in place: (HPF) -> 5.3 kHz dip -> 7.6 kHz air. No decorrelation (see hgtCoef).
+        let hHP = hgtCoef, hDip = hgtCoef + 5, hAir = hgtCoef + 10
+        let hpfHeights = !bmHighPassedBlock
         for j in 0..<countC where chKind[j] == ChannelKind.overhead.rawValue {
             let sig = mcIn + j * maxF
             let eqS = hgtEqState + j * 6
+            if !hpfHeights { eqS[0] = 0; eqS[1] = 0 }
             for i in 0..<n {
-                let x0 = biquad(Double(sig[i]), hHP, eqS)
-                sig[i] = Float(biquad(x0, hAir, eqS + 2))
+                let x0 = sig[i]
+                var x = Double(x0.isFinite ? x0 : 0)
+                if hpfHeights { x = biquad(x, hHP, eqS) }
+                sig[i] = Float(biquad(biquad(x, hDip, eqS + 2), hAir, eqS + 4))
             }
         }
 
-        // Build channel -> virtual-speaker mix matrix.
-        for j in 0..<countC {
-            let kind = chKind[j]
-            let az = chAzimuth[j]
-            for v in 0..<V {
-                var g: Float = 0
-                if kind == ChannelKind.speaker.rawValue {
-                    g = lay.pointee.pan[Int(azIndex(az)) * mv + v] * chGain[j]
-                } else if kind == ChannelKind.lfe.rawValue {
-                    g = 1.4 * spread * chGain[j]          // LFE to every speaker when bass management is off
-                } else if kind == ChannelKind.overhead.rawValue {
-                    if abs(az) < 1 {
-                        g = spread * chGain[j]
-                    } else {
-                        // 92% primary direction (0.9592) + 8% front-rear mirror (0.2828) -> crisp vertical lift without vocal bleed.
-                        let priIdx = Int(azIndex(az))
-                        let mirAz: Float = (az < 0 ? -1 : 1) * (180 - abs(az))
-                        let mirIdx = Int(azIndex(mirAz))
-                        let gPri = lay.pointee.pan[priIdx * mv + v]
-                        let gMir = lay.pointee.pan[mirIdx * mv + v]
-                        g = (0.9591663 * gPri + 0.2828427 * gMir) * chGain[j]
-                    }
-                }
-                mix[j * mv + v] = g
+        // LFE: with bass management off it plays from every speaker, so band-limit it to 120 Hz (LR4).
+        // (Bass management zeroes it after taking it to the bass lane; the filter then just rings out.)
+        for j in 0..<countC where chKind[j] == ChannelKind.lfe.rawValue {
+            let sig = mcIn + j * maxF
+            let z = lfeOffState + j * 4
+            for i in 0..<n {
+                let x0 = sig[i]
+                sig[i] = Float(lr4(Double(x0.isFinite ? x0 : 0), lfeOffCoef, z))
             }
+        }
+
+        // Channel -> virtual-speaker mix matrix.
+        for j in 0..<countC {
+            for v in 0..<V { mix[j * mv + v] = discreteGain(lay, j, v) }
         }
 
         // Update radar telemetry for discrete channels.
@@ -3276,6 +3530,9 @@ final class RenderState {
         }
         radarAmbience *= 0.85
 
+        let gs = RenderState.sideAPFGain
+        let sm = sideAPFMask
+        let sd = Int(sideAPFDelay)
         let invN = 1 / Float(n)
         for i in 0..<n {
             let g = m0 + (mt - m0) * Float(i) * invN
@@ -3285,6 +3542,17 @@ final class RenderState {
                 for j in 0..<countC {
                     let mg = mix[j * mv + v]
                     if mg != 0 { acc += mg * mcIn[j * maxF + i] }
+                }
+                if lay.pointee.isRear[v] {
+                    // Rear speaker: the whole feed through one all-pass (see sideAPFBuf).
+                    let b = sideAPFBuf + v * RenderState.sideAPFCap
+                    var p = Int(sideAPFPos[v])
+                    let wd = b[(p - sd) & sm]
+                    let w = acc + gs * wd
+                    b[p] = w
+                    p = (p + 1) & sm
+                    sideAPFPos[v] = Int32(p)
+                    acc = wd - gs * w
                 }
                 vring[v * RenderState.ringSize + idx] = acc * g
             }
@@ -3358,7 +3626,7 @@ final class RenderState {
             let ch = Int(inp[bi].mNumberChannels)
             let p = d.assumingMemoryBound(to: Float.self)
             let m = min(n, Int(inp[bi].mDataByteSize) / MemoryLayout<Float>.size / max(ch, 1))
-            var surroundEnergy: Float = 0
+            var surroundEnergy: Float = 0, frontEnergy: Float = 0
             for j in 0..<RenderState.maxInputChannels {
                 let dst = mcIn + j * maxF
                 var pk: Float = 0
@@ -3370,15 +3638,26 @@ final class RenderState {
                 }
                 inChPeak[j] = max(pk, inChPeak[j] * 0.85)
                 if j >= 2 && j < chCount && chKind[j] != ChannelKind.unused.rawValue { surroundEnergy = max(surroundEnergy, pk) }
+                if j < 2 { frontEnergy = max(frontEnergy, pk) }
             }
             scratchL.update(from: mcIn, count: n)
             scratchR.update(from: mcIn + maxF, count: n)
             if surroundEnergy > 3e-4 {          // about -70 dBFS
                 silentSurroundFrames = 0
                 discreteActive = true
-            } else {
+                mcSeenDiscrete = true
+            } else if !mcSeenDiscrete {
+                // L/R-only since the stream started: stay on (or return to) the 3D upmix.
                 silentSurroundFrames += n
-                if silentSurroundFrames > Int(1.5 * rtRate) { discreteActive = false }
+                if silentSurroundFrames > Int(RenderState.discreteReleaseSec * rtRate) { discreteActive = false }
+            } else if frontEnergy > 3e-4 {
+                // A movie's stereo-only scene (or music after a film): only a long, audible L/R-only stretch
+                // switches to the 3D upmix. Pauses (all channels silent) neither count nor reset the hold.
+                silentSurroundFrames += n
+                if silentSurroundFrames > Int(RenderState.discreteHoldSec * rtRate) {
+                    discreteActive = false
+                    mcSeenDiscrete = false
+                }
             }
         case .channelWalk:
             let maxF = RenderState.maxFrames

@@ -671,26 +671,65 @@ struct RenderTest {
                   String(format: "U4 symmetric phantom side Lss/Rss: rear/front ratio L=%.2f dB, R=%.2f dB (diff %.2f dB, want < 0.5)", ratioLss, ratioRss, abs(ratioLss - ratioRss)))
         }
 
-        // 17. Discrete 7.1.4 height elevation filter (120 Hz HPF, crisp un-notched 5 kHz, +1.5 dB @ 10 kHz air shelf, 92/8 spread).
+        // 17. Discrete 7.1.4 heights: ONE 120 Hz HPF (none on top of bass management's), a Blauert air curve
+        //     (-1.5 dB @ 5 kHz, +2 dB @ 7.5 kHz), a short all-pass so a height doesn't sum coherently with the
+        //     bed channel on its speaker, and the same azimuth (energy shares) as a bed channel at that angle.
         do {
             let skip = 25 * 512
-            func ltfLevel(_ f: Double) -> (frontDB: Double, rearDB: Double) {
-                var st = UpmixSettings(); st.mode = .surround; st.stageWidth = 80; st.bassToAll = false
-                var rig = Rig(slots: asymLayout, settings: st)
-                rig.rs.setDiscreteChannels(SurroundFormat.s714.channels.map { ($0.azimuth, $0.kind, $0.gain) })
-                let sig = (0..<48000).map { Float(0.2 * sin(2 * Double.pi * f * Double($0) / 48000)) }
-                let out = rig.runMulti([8: sig], cycles: 65) // ch 8 = Ltf (.overhead, -30°)
-                let f = 10 * log10(energy(out[0][0], from: skip) / Double(out[0][0].count - skip) + 1e-20)
-                let r = 10 * log10(energy(out[1][0], from: skip) / Double(out[1][0].count - skip) + 1e-20)
-                return (f, r)
+            let hLay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2),
+                        SlotLayout(azimuth: -145, stereoPair: false, spread: 0, channels: 1),
+                        SlotLayout(azimuth: 115, stereoPair: false, spread: 0, channels: 1)]
+            let fmt714 = SurroundFormat.s714.channels.map { ($0.azimuth, $0.kind, $0.gain) }
+            // A whisper on Rrs (ch 7, lands on the right speaker) keeps the stream discrete when only L plays.
+            let keep = (0..<48000).map { Float(3.5e-4 * sin(2 * Double.pi * 3000 * Double($0) / 48000)) }
+            func play(_ ch: Int, _ sig: [Float], bm: Bool, cycles: Int = 65) -> [[[Float]]] {
+                var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+                var rig = Rig(slots: hLay, settings: st)
+                rig.rs.setDiscreteChannels(fmt714)
+                if bm {
+                    rig.rs.setBassManagement(on: true, slot: 2, crossoverHz: 100, levelDB: 0, steep: true,
+                                             virtualBass: 0, keepFrontBass: false, sampleRate: 48000)
+                }
+                return rig.runMulti([ch: sig, 7: keep], cycles: cycles)
             }
-            let h60 = ltfLevel(60), h1k = ltfLevel(1000), h5k = ltfLevel(5000), h12k = ltfLevel(12000)
-            check(h1k.frontDB - h60.frontDB > 9.0, String(format: "Atmos height 120 Hz HPF: 60 Hz is %.1f dB below 1 kHz (want > 9 dB)", h1k.frontDB - h60.frontDB))
-            check(abs(h5k.frontDB - h1k.frontDB) < 1.5, String(format: "Atmos height 5 kHz un-notched: %+.2f dB vs 1 kHz (want within ±1.5 dB)", h5k.frontDB - h1k.frontDB))
-            check(h12k.frontDB - h1k.frontDB > 0.5, String(format: "Atmos height +1.5 dB @ 10 kHz air shelf: 12 kHz %+.2f dB vs 1 kHz", h12k.frontDB - h1k.frontDB))
-            // 92% / 8% spread: front-left primary is ~10.6 dB louder than rear-left lift (within 8.5...13.0 dB).
-            let spreadDB = h1k.frontDB - h1k.rearDB
-            check(spreadDB > 8.5 && spreadDB < 13.0, String(format: "Atmos height 92/8 front-rear elevation spread: %.1f dB front over rear (want ~10.6 dB)", spreadDB))
+            // Height (Ltf, ch 8, -30°, gain 0.75) minus bed (L, ch 0, -30°) on MacBook-left, at f.
+            let hGain = 20 * log10(0.75)
+            func hMinusBed(_ f: Double, bm: Bool) -> Double {
+                let sig = (0..<48000).map { Float(0.1 * sin(2 * Double.pi * f * Double($0) / 48000)) }
+                let h = toneAt(play(8, sig, bm: bm)[0][0][skip...], f).db
+                let b = toneAt(play(0, sig, bm: bm)[0][0][skip...], f).db
+                return h - b - hGain
+            }
+            let bm130 = hMinusBed(130, bm: true), off60 = hMinusBed(60, bm: false), off1k = hMinusBed(1000, bm: false)
+            check(abs(bm130) < 0.5 && off60 - off1k < -9,
+                  String(format: "Atmos height: one HPF only: 130 Hz with bass management %+.2f dB vs bed (want 0; was -2.3 double HPF); bass mgmt off: 60 Hz %+.1f dB vs 1 kHz (want < -9, own 120 Hz HPF)", bm130, off60 - off1k))
+            let r2k = hMinusBed(2000, bm: false) - off1k, r5k = hMinusBed(5000, bm: false) - off1k
+            let r75 = hMinusBed(7500, bm: false) - off1k, r12k = hMinusBed(12000, bm: false) - off1k
+            check(abs(r2k) < 0.3 && r5k < -1.0 && r5k > -2.2 && r75 > 1.5 && r75 < 2.5 && r12k > 0 && r12k < 1.5,
+                  String(format: "Atmos height Blauert air: 2 kHz %+.2f, 5 kHz %+.2f (want -1..-2), 7.5 kHz %+.2f (want +1.5..+2.5), 12 kHz %+.2f dB", r2k, r5k, r75, r12k))
+            // Decorrelation: the same white noise as Ltf vs as L, on MacBook-left (zero-lag correlation).
+            let wn = noise(48000, seed: 21)
+            let yH = Array(play(8, wn, bm: false)[0][0][skip...]), yB = Array(play(0, wn, bm: false)[0][0][skip...])
+            func corr(_ x: [Float], _ y: [Float]) -> Double {
+                var xy = 0.0, xx = 0.0, yy = 0.0
+                for i in 0..<min(x.count, y.count) { xy += Double(x[i] * y[i]); xx += Double(x[i] * x[i]); yy += Double(y[i] * y[i]) }
+                return xy / max(1e-30, (xx * yy).squareRoot())
+            }
+            let cHB = corr(yH, yB)
+            // Same azimuth: per-speaker energy shares of Ltf vs L and Ltr (-145°) vs Lrs (-145°), pink noise.
+            let pn = pinkNoise(48000, seed: 22)
+            func shares(_ ch: Int) -> [Double] {
+                let o = play(ch, pn, bm: false)
+                let e = [energy(o[0][0], from: skip), energy(o[0][1], from: skip), energy(o[1][0], from: skip)]
+                let t = e.reduce(0, +)
+                return e.map { $0 / t }
+            }
+            let sLtf = shares(8), sL = shares(0), sLtr = shares(10), sLrs = shares(6)
+            let dShare = zip(sLtf + sLtr, sL + sLrs).map { abs($0 - $1) }.max() ?? 1
+            // In phase with the bed (no all-pass): an object panned partway up sits in both, and a decorrelated
+            // height would comb that speaker's feed.
+            check(cHB > 0.9 && dShare < 0.01 && sLtr[2] > 0.95,
+                  String(format: "Atmos height in phase with its bed: correlation %.2f (want > 0.9, no comb on bed+height pans), azimuth energy shares match the bed (max diff %.3f), Ltr on the rear %.0f%% (no front mirror leak)", cHB, dShare, sLtr[2] * 100))
         }
 
         // 18. LR8 (48 dB/oct) rejection vs LR4 + MaxxBass front-only harmonics.
@@ -1632,6 +1671,236 @@ struct RenderTest {
                 check(g(res.gain, 45) > 4.0 && drops == 0,
                       String(format: "leveler, quiet jazz: %+.2f dB boost after 45 s, %d single-block down-steps (was 0.0 dB, 32 ratchet steps)", g(res.gain, 45), drops))
             }
+        }
+
+        // Surround-input fixes: bass lane, mode hold, Original, side decorrelation, LFE, leveler weights.
+        let userLay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2),          // MacBook
+                       SlotLayout(azimuth: -145, stereoPair: false, spread: 0, channels: 1),       // JBL rear-left
+                       SlotLayout(azimuth: 115, stereoPair: false, spread: 0, channels: 1, subOnly: true)]  // Spark bass
+        let ringLay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2),
+                       SlotLayout(azimuth: -145, stereoPair: false, spread: 0, channels: 1),
+                       SlotLayout(azimuth: 120, stereoPair: false, spread: 0, channels: 1)]
+        func chans(_ f: SurroundFormat) -> [(Double, RenderState.ChannelKind, Float)] { f.channels.map { ($0.azimuth, $0.kind, $0.gain) } }
+        func corrLag(_ x: [Float], _ y: [Float], lag: Int = 0) -> Double {
+            var xy = 0.0, xx = 0.0, yy = 0.0
+            for i in max(0, lag)..<min(x.count, y.count + lag) { xy += Double(x[i] * y[i - lag]); xx += Double(x[i] * x[i]); yy += Double(y[i - lag] * y[i - lag]) }
+            return xy / max(1e-30, (xx * yy).squareRoot())
+        }
+
+        // 43. Bass lane: discrete mains use the stereo path's convention ((L + R) x 0.7071 for identical mono
+        //     bass; centre = its -3 dB phantom), the LFE sits +10 dB over ONE main channel's in-band bass,
+        //     and L+R+C+LFE-heavy content stays inside the lane compressor / per-speaker limiter.
+        do {
+            let f = 50.0
+            let sig = (0..<48000).map { Float(0.05 * sin(2 * Double.pi * f * Double($0) / 48000)) }
+            let keep = (0..<48000).map { Float(3.5e-4 * sin(2 * Double.pi * 3000 * Double($0) / 48000)) }
+            func bassRig(_ fmt: SurroundFormat?, levelDB: Double = 0) -> Rig {
+                var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+                let r = Rig(slots: userLay, settings: st)
+                r.rs.setBassManagement(on: true, slot: 2, crossoverHz: 100, levelDB: levelDB, subOnly: true, steep: true,
+                                       virtualBass: 0, keepFrontBass: false, sampleRate: 48000)
+                if let fmt { r.rs.setDiscreteChannels(chans(fmt)) }
+                return r
+            }
+            func lane(_ out: [[[Float]]]) -> Double { toneAt(out[2][0][(out[2][0].count - 24000)...], f).db }
+            var r0 = bassRig(nil)
+            let stereo = lane(r0.run(left: sig, right: sig, cycles: 70))
+            var line = "", ok = true
+            for fmt in [SurroundFormat.s51, .s71, .s714] {
+                func disc(_ ch: [Int]) -> (Double, Bool) {
+                    var r = bassRig(fmt)
+                    var m: [Int: [Float]] = [:]
+                    for c in ch { m[c] = sig }
+                    m[fmt.channels.count - 1] = keep
+                    let v = lane(r.runMulti(m, cycles: 70))
+                    return (v, r.rs.discreteActive)
+                }
+                let (lr, a1) = disc([0, 1]), (c, a2) = disc([2]), (l, a3) = disc([0]), (lfe, a4) = disc([3])
+                ok = ok && a1 && a2 && a3 && a4 && abs(lr - stereo) < 0.3 && abs(c - stereo + 3.01) < 0.3 && abs(lfe - l - 10) < 0.3
+                line += String(format: " | %@: L+R %+.2f, C %+.2f, LFE-vs-L %+.2f", fmt.rawValue, lr - stereo, c - stereo, lfe - l)
+            }
+            check(ok, "bass lane vs stereo mono bass (dB)" + line + " (want 0 / -3 / +10; was -4..-7 / -10..-13 / +10..+13)")
+            // Headroom: 50 Hz bursts at -6 dBFS on L+R+C+LFE of 7.1.4, bass level +5 dB.
+            let bursts = (0..<48000).map { i -> Float in
+                let t = Double(i) / 48000
+                return Float(0.5 * ((t.truncatingRemainder(dividingBy: 0.5) < 0.25) ? 1.0 : 0.15) * sin(2 * Double.pi * f * t))
+            }
+            var rh = bassRig(.s714, levelDB: 5)
+            let oh = rh.runMulti([0: bursts, 1: bursts, 2: bursts, 3: bursts], cycles: 190)
+            let pkSpark = oh[2][0].map { abs($0) }.max() ?? 0, pkMac = oh[0][0].map { abs($0) }.max() ?? 0
+            let finite = oh.allSatisfy { $0.allSatisfy { $0.allSatisfy(\.isFinite) } }
+            let laneRMS = 10 * log10(energy(oh[2][0], from: 96000) / Double(oh[2][0].count - 96000))
+            check(finite && pkSpark <= 0.945 && pkMac <= 0.945 && rh.rs.limiterGainReductionDB > -6,
+                  String(format: "bass lane headroom, L+R+C+LFE 50 Hz at -6 dBFS (+5 dB bass): bass speaker peak %.3f, rms %+.1f dBFS, MacBook peak %.3f, limiter %.1f dB (want <= 0.944, GR > -6 dB)",
+                         pkSpark, laneRMS, pkMac, rh.rs.limiterGainReductionDB))
+        }
+
+        // 44. Discrete <-> 3D upmix: a discrete stream holds discrete through a 5 s stereo-only scene, falls back
+        //     only after 20 s of audible L/R-only, crossfades (no click) both ways; the leveler measures the same.
+        do {
+            let fq = 375.0     // 128-sample period: phase-continuous across 512-frame runMulti calls
+            // Cosine: block boundaries (where a switch starts) sit on the waveform's peak, so a hard cut would show.
+            let tone = (0..<48000).map { Float(0.3 * cos(2 * Double.pi * fq * Double($0) / 48000)) }
+            let cTone = (0..<48000).map { Float(0.05 * sin(2 * Double.pi * 1500 * Double($0) / 48000)) }   // 32-sample period
+            var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+            var rig = Rig(slots: ringLay, settings: st)
+            rig.rs.setDiscreteChannels(chans(.s71))
+            var y: [Float] = [], yr: [Float] = []
+            var states: [Bool] = []
+            func seg(_ m: [Int: [Float]], _ sec: Double) {
+                let cyc = Int(sec * 48000 / 512)
+                for _ in 0..<cyc {
+                    let o = rig.runMulti(m, cycles: 1)
+                    y += o[0][0]; yr += o[1][0]
+                    states.append(rig.rs.discreteActive)
+                }
+            }
+            seg([0: tone, 1: tone, 2: cTone], 2)          // film: L/R + centre
+            let s1 = states.count
+            seg([0: tone, 1: tone], 5)                    // 5 s stereo-only scene
+            let held = states[s1...].allSatisfy { $0 }
+            seg([0: tone, 1: tone, 2: cTone], 1)
+            let s2 = states.count
+            seg([0: tone, 1: tone], 21)                   // music after the film
+            let fell = states.last == false
+            let switchAt = (s2..<states.count).first { !states[$0] } ?? 0
+            let s3 = states.count
+            seg([0: tone, 1: tone, 2: cTone], 1)          // back to the film
+            let back = states.last == true
+            // Largest sample step within +-0.3 s of each switch vs the steady states around it, on the MacBook
+            // (same level in both modes) and on the rear speaker (3D adds the rear matrix: a level change).
+            let w = Int(0.3 * 48000)
+            func ratio(_ x: [Float]) -> (Double, Double, Double) {
+                func maxStep(_ a: Int, _ b: Int) -> Float {
+                    var m: Float = 0
+                    for i in max(1, a)..<min(x.count, b) { m = max(m, abs(x[i] - x[i - 1])) }
+                    return m
+                }
+                let toUpmix = maxStep(switchAt * 512 - w, switchAt * 512 + w)
+                let toDisc = maxStep(s3 * 512 - w / 3, s3 * 512 + w)
+                let steady = max(maxStep(switchAt * 512 - 4 * w, switchAt * 512 - 2 * w), maxStep(s3 * 512 - 4 * w, s3 * 512 - 2 * w),
+                                 maxStep(s3 * 512 + w, x.count))
+                func lvl(_ a: Int) -> Double { 10 * log10(energy(Array(x[a..<(a + 2 * w)]), from: 0) / Double(2 * w) + 1e-20) }
+                return (Double(max(toUpmix, toDisc) / max(steady, 1e-9)), lvl(switchAt * 512 - 4 * w), lvl(s3 * 512 - 4 * w))
+            }
+            let (rMac, _, _) = ratio(y), (rRear, rearD, rearU) = ratio(yr)
+            check(held && fell && back && Double(switchAt - s2) * 512 / 48000 > 19.9 && rMac < 1.1 && rRear < 1.1 && rearU - rearD > 6,
+                  String(format: "discrete hold: 5 s stereo scene stays discrete (%@), falls back after %.1f s of L/R-only (want 20), returns (%@); switch steps x%.2f (MacBook) / x%.2f (rear, %+.1f -> %+.1f dB) the steady ones (want < 1.1: 100 ms crossfade)",
+                         held ? "yes" : "NO", Double(switchAt - s2) * 512 / 48000, back ? "yes" : "NO", rMac, rRear, rearD, rearU))
+            // Never-discrete stream still falls back at once; leveler reads the same LUFS in both modes.
+            func lufs(_ startDiscrete: Bool) -> (Float, Bool) {
+                var r = Rig(slots: ringLay, settings: st)
+                r.rs.setDiscreteChannels(chans(.s71))
+                r.rs.setAutoLevel(on: true, targetLUFS: -16)
+                let pn = pinkNoise(48000 * 4, seed: 5)
+                if startDiscrete { _ = r.runMulti([2: cTone.map { $0 * 0.01 }], cycles: 10) }
+                _ = r.runMulti([0: pn, 1: pn], cycles: 300)
+                return (r.rs.autoLevelLUFS, r.rs.discreteActive)
+            }
+            let (lU, dU) = lufs(false), (lD, dD) = lufs(true)
+            check(!dU && dD && abs(lU - lD) < 0.05,
+                  String(format: "leveler measures the same in 3D upmix (%.2f LUFS) and held discrete (%.2f LUFS); stereo-only stream stays 3D (%@)", lU, lD, !dU ? "yes" : "NO"))
+        }
+
+        // 45. A/B Original on a discrete stream: the BS.775 folddown (centre, surrounds), level-matched.
+        do {
+            var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+            let len = 6 * 48000
+            func origRig() -> Rig {
+                let r = Rig(slots: ringLay, settings: st)
+                r.rs.setDiscreteChannels(chans(.s51))
+                r.rs.levelMatchModes = true
+                return r
+            }
+            var rc = origRig()
+            rc.rs.bypassToBuiltInSlot = 0
+            let pn = pinkNoise(len, seed: 31)
+            let oc = rc.runMulti([2: pn], cycles: 200)
+            let skip = 60 * 512
+            let cL = energy(oc[0][0], from: skip), cR = energy(oc[0][1], from: skip)
+            var rs2 = origRig()
+            rs2.rs.bypassToBuiltInSlot = 0
+            let os = rs2.runMulti([4: pn], cycles: 200)
+            let sL = energy(os[0][0], from: skip), sR = energy(os[0][1], from: skip)
+            // Level match: uncorrelated pink on all five mains, processed vs Original (K-power over speakers).
+            var mains: [Int: [Float]] = [:]
+            for (k, j) in [0, 1, 2, 4, 5].enumerated() { mains[j] = pinkNoise(len, seed: UInt32(40 + k)).map { $0 * 0.3 } }
+            func kSum(_ o: [[[Float]]]) -> Double {
+                10 * log10(kPower(o[0][0], from: skip) + kPower(o[0][1], from: skip) + kPower(o[1][0], from: skip) + kPower(o[2][0], from: skip))
+            }
+            var rp = origRig()
+            let proc = kSum(rp.runMulti(mains, cycles: 200))
+            var ro = origRig()
+            ro.rs.bypassToBuiltInSlot = 0
+            let orig = kSum(ro.runMulti(mains, cycles: 200))
+            check(cL > 1 && abs(10 * log10(cL / cR)) < 0.1 && sL > 1 && sR < 1e-6 && abs(orig - proc) < 0.5,
+                  String(format: "Original on 5.1: centre plays L/R equally (%.2f dB apart; was silent), Ls on the left only, level %+.2f dB vs processed (want within 0.5)",
+                         10 * log10(cL / max(cR, 1e-30)), orig - proc))
+        }
+
+        // 46. Side channels: the rear speaker's share is all-pass decorrelated (wider MacBook + rear phantom),
+        //     the front share is untouched, energy is unchanged; non-side channels are not touched.
+        do {
+            var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+            let wn = noise(48000, seed: 51)
+            func play(_ ch: Int) -> [[[Float]]] {
+                var r = Rig(slots: ringLay, settings: st)
+                r.rs.setDiscreteChannels(chans(.s71))
+                return r.runMulti([ch: wn], cycles: 60)
+            }
+            let skip = 20 * 512
+            let inp = Array((0..<(60 * 512)).map { wn[$0 % wn.count] }[skip...])
+            let o = play(4)                                  // Lss, -90°
+            let front = Array(o[0][0][skip...]), rear = Array(o[1][0][skip...])
+            let lim = 240                                    // 5 ms limiter lookahead
+            let cFront = corrLag(front, inp, lag: lim), cRear = corrLag(rear, inp, lag: lim)
+            var bestLag = 0, best = 0.0
+            for l in 0..<200 { let c = abs(corrLag(rear, inp, lag: lim + l)); if c > best { best = c; bestLag = l } }
+            let eIn = energy(inp, from: 0)
+            let eOut = energy(front, from: 0) + energy(rear, from: 0) + energy(Array(o[0][1][skip...]), from: 0) + energy(Array(o[2][0][skip...]), from: 0)
+            // Lss + Lrs carrying the same sound (a side-to-rear pan): both reach the rear speaker through the
+            // SAME all-pass, so they add coherently (no comb). The old side-only all-pass gave -4.1 dB here.
+            func rearE(_ feeds: [Int: [Float]]) -> Double {
+                var r = Rig(slots: ringLay, settings: st)
+                r.rs.setDiscreteChannels(chans(.s71))
+                return energy(Array(r.runMulti(feeds, cycles: 60)[1][0][skip...]), from: 0)
+            }
+            let eA = rearE([4: wn]), eB = rearE([6: wn]), eAB = rearE([4: wn, 6: wn])
+            let coh = 10 * log10(eAB / pow(eA.squareRoot() + eB.squareRoot(), 2))
+            check(cFront > 0.9999 && abs(cRear) < 0.6 && bestLag <= 48 && abs(10 * log10(eOut / eIn)) < 0.1 && abs(coh) < 0.3,
+                  String(format: "side Lss: front share untouched (corr %.5f), rear speaker decorrelated (corr %.2f, peak at %.2f ms, want <= 1 ms), energy %+.3f dB; side+rear pan on the rear speaker adds coherently (%+.2f dB vs coherent sum, want 0; no comb)",
+                         cFront, cRear, Double(bestLag) / 48, 10 * log10(eOut / eIn), coh))
+        }
+
+        // 47. LFE with bass management off plays from every speaker, band-limited by the 120 Hz LR4 low-pass.
+        do {
+            var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+            func lfe(_ f: Double) -> Double {
+                var r = Rig(slots: ringLay, settings: st)
+                r.rs.setDiscreteChannels(chans(.s51))
+                let sig = (0..<48000).map { Float(0.2 * sin(2 * Double.pi * f * Double($0) / 48000)) }
+                return toneAt(r.runMulti([3: sig], cycles: 60)[0][0][(20 * 512)...], f).db - 20 * log10(0.2)
+            }
+            let l60 = lfe(60), l1k = lfe(1000)
+            let want = 20 * log10(1.4 / 2.0) - 0.53                 // 1.4 / sqrt(4 speakers), LR4 at 60 Hz
+            check(abs(l60 - want) < 0.3 && l60 - l1k > 50,
+                  String(format: "LFE without bass management: 60 Hz %+.2f dB (want %+.2f), 1 kHz %.1f dB below it (want > 50; was 0, full range)", l60, want, l60 - l1k))
+        }
+
+        // 48. Leveler channel weights (BS.1770-4): 1.41 for ear-level 60°-120° (Ls/Rs ±110°, Lss ±90°), 1.0 at ±145°.
+        do {
+            var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+            let pn = pinkNoise(48000 * 4, seed: 61)
+            func meas(_ fmt: SurroundFormat, _ ch: Int) -> Double {
+                var r = Rig(slots: ringLay, settings: st)
+                r.rs.setDiscreteChannels(chans(fmt))
+                r.rs.setAutoLevel(on: true, targetLUFS: -16)
+                _ = r.runMulti([ch: pn], cycles: 280)
+                return Double(r.rs.autoLevelLUFS)
+            }
+            let l = meas(.s51, 0), ls = meas(.s51, 4), lss = meas(.s71, 4), lrs = meas(.s71, 6)
+            check(abs(ls - l - 1.49) < 0.1 && abs(lss - l - 1.49) < 0.1 && abs(lrs - l) < 0.1,
+                  String(format: "leveler weights vs L: Ls(110°) %+.2f, Lss(90°) %+.2f, Lrs(145°) %+.2f dB (want +1.49 / +1.49 / 0; Lrs was +1.49)", ls - l, lss - l, lrs - l))
         }
 
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")

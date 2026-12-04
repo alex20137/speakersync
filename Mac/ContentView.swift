@@ -86,6 +86,17 @@ struct ContentView: View {
             .background(RoundedRectangle(cornerRadius: 10).fill(Color.red.opacity(0.12)))
         }
 
+        if let layoutWarning = model.surroundLayoutWarning {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text(layoutWarning + ". Check Audio MIDI Setup › Configure Speakers.")
+                    .font(.caption)
+                Spacer()
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.14)))
+        }
+
         if let toast = model.autoSwitchToast {
             HStack(spacing: 10) {
                 Image(systemName: "sparkles").foregroundStyle(.tint)

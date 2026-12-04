@@ -284,18 +284,98 @@ enum SurroundFormat: String, Codable, CaseIterable, Identifiable {
                   Channel(label: kAudioChannelLabel_RearSurroundRight, name: "Rrs", azimuth: 145, kind: .speaker, gain: 1)]
         }
         if self == .s714 {
-            // Height channels: tagged `.overhead` with their target azimuth so RenderState applies
-            // psychoacoustic elevation EQ, all-pass decorrelation, and front-rear elevation spread.
+            // Height channels: tagged `.overhead` and played at their own azimuth (front heights
+            // at ±30°, rear heights at ±145°). RenderState gives them a gentle directional-band
+            // "air" treatment (broad lift around 7-8 kHz, mild dip around 5-6 kHz) and a short
+            // all-pass decorrelation so they don't sum coherently with the bed channel at the
+            // same azimuth. Labels match kAudioChannelLayoutTag_Atmos_7_1_4 (Vhl Vhr Ltr Rtr =
+            // 13, 15, 52, 54).
             c += [Channel(label: kAudioChannelLabel_VerticalHeightLeft, name: "Ltf", azimuth: -30, kind: .overhead, gain: 0.75),
                   Channel(label: kAudioChannelLabel_VerticalHeightRight, name: "Rtf", azimuth: 30, kind: .overhead, gain: 0.75),
-                  Channel(label: kAudioChannelLabel_TopBackLeft, name: "Ltr", azimuth: -145, kind: .overhead, gain: 0.75),
-                  Channel(label: kAudioChannelLabel_TopBackRight, name: "Rtr", azimuth: 145, kind: .overhead, gain: 0.75)]
+                  Channel(label: kAudioChannelLabel_LeftTopRear, name: "Ltr", azimuth: -145, kind: .overhead, gain: 0.75),
+                  Channel(label: kAudioChannelLabel_RightTopRear, name: "Rtr", azimuth: 145, kind: .overhead, gain: 0.75)]
         }
         return c
+    }
+
+    /// Which of our formats a device's channel labels describe (by which speakers are named, not how
+    /// many). Rear heights are accepted as either LeftTopRear/RightTopRear (52/54, Atmos 7.1.4 tag) or
+    /// TopBackLeft/TopBackRight (16/18, what drivers installed before this change report).
+    /// Returns nil for plain stereo / unrecognised layouts.
+    static func detect(labels: [AudioChannelLabel]) -> SurroundFormat? {
+        let set = Set(labels)
+        let heights: Set<AudioChannelLabel> = [kAudioChannelLabel_VerticalHeightLeft, kAudioChannelLabel_VerticalHeightRight,
+                                               kAudioChannelLabel_LeftTopRear, kAudioChannelLabel_RightTopRear,
+                                               kAudioChannelLabel_TopBackLeft, kAudioChannelLabel_TopBackRight,
+                                               kAudioChannelLabel_LeftTopMiddle, kAudioChannelLabel_RightTopMiddle]
+        let rears: Set<AudioChannelLabel> = [kAudioChannelLabel_RearSurroundLeft, kAudioChannelLabel_RearSurroundRight,
+                                             kAudioChannelLabel_LeftSurroundDirect, kAudioChannelLabel_RightSurroundDirect]
+        let fives: Set<AudioChannelLabel> = [kAudioChannelLabel_Center, kAudioChannelLabel_LFEScreen,
+                                             kAudioChannelLabel_LeftSurround, kAudioChannelLabel_RightSurround]
+        if !set.isDisjoint(with: heights) { return .s714 }
+        if !set.isDisjoint(with: rears) { return .s71 }
+        if !set.isDisjoint(with: fives) { return .s51 }
+        return nil
+    }
+
+    /// What the user loses when the device is set to `actual` instead of `self`.
+    func missingDescription(actual: SurroundFormat?) -> String {
+        switch (self, actual) {
+        case (.s714, .s71?): return "heights may be silent"
+        case (.s714, _): return "rears/heights may be silent"
+        case (.s71, .s714?): return "height content may be dropped"
+        case (.s71, _): return "rear surrounds may be silent"
+        case (.s51, .s71?), (.s51, .s714?): return "rear/height content may be dropped"
+        default: return "surrounds may be silent"
+        }
     }
 }
 
 extension CA {
+    /// Channel labels of a device's preferred layout (expanding layout tags / bitmaps), or nil if unreadable.
+    static func preferredLayoutLabels(_ dev: AudioObjectID,
+                                      scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeOutput) -> [AudioChannelLabel]? {
+        var a = addr(kAudioDevicePropertyPreferredChannelLayout, scope)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(dev, &a, 0, nil, &size) == noErr,
+              size >= UInt32(MemoryLayout<AudioChannelLayout>.size) else { return nil }
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: 16)
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(dev, &a, 0, nil, &size, raw) == noErr else { return nil }
+        return labels(of: raw.assumingMemoryBound(to: AudioChannelLayout.self), byteSize: Int(size))
+    }
+
+    /// Expands an AudioChannelLayout (descriptions, bitmap or tag) to its channel labels.
+    static func labels(of layout: UnsafePointer<AudioChannelLayout>, byteSize: Int) -> [AudioChannelLabel]? {
+        func descriptionLabels(_ l: UnsafePointer<AudioChannelLayout>, _ bytes: Int) -> [AudioChannelLabel] {
+            let offset = MemoryLayout<AudioChannelLayout>.offset(of: \AudioChannelLayout.mChannelDescriptions) ?? 12
+            let avail = max(0, (bytes - offset) / MemoryLayout<AudioChannelDescription>.stride)
+            let n = min(Int(l.pointee.mNumberChannelDescriptions), avail)
+            let descs = (UnsafeRawPointer(l) + offset).assumingMemoryBound(to: AudioChannelDescription.self)
+            return (0..<n).map { descs[$0].mChannelLabel }
+        }
+        let tag = layout.pointee.mChannelLayoutTag
+        if tag == kAudioChannelLayoutTag_UseChannelDescriptions { return descriptionLabels(layout, byteSize) }
+        // Tag or bitmap: let AudioToolbox expand it to descriptions.
+        var tagSpec = tag
+        var bitmapSpec = layout.pointee.mChannelBitmap
+        let useBitmap = tag == kAudioChannelLayoutTag_UseChannelBitmap
+        let property = useBitmap ? kAudioFormatProperty_ChannelLayoutForBitmap : kAudioFormatProperty_ChannelLayoutForTag
+        func withSpec<R>(_ body: (UInt32, UnsafeRawPointer) -> R) -> R {
+            useBitmap
+                ? withUnsafeBytes(of: &bitmapSpec) { body(UInt32($0.count), $0.baseAddress!) }
+                : withUnsafeBytes(of: &tagSpec) { body(UInt32($0.count), $0.baseAddress!) }
+        }
+        var outSize: UInt32 = 0
+        guard withSpec({ AudioFormatGetPropertyInfo(property, $0, $1, &outSize) }) == noErr, outSize > 0 else { return nil }
+        let out = UnsafeMutableRawPointer.allocate(byteCount: Int(outSize), alignment: 16)
+        defer { out.deallocate() }
+        guard withSpec({ AudioFormatGetProperty(property, $0, $1, &outSize, out) }) == noErr else { return nil }
+        // The expanded layout keeps the original tag but has its descriptions filled in.
+        let labels = descriptionLabels(UnsafePointer(out.assumingMemoryBound(to: AudioChannelLayout.self)), Int(outSize))
+        return labels.isEmpty ? nil : labels
+    }
+
     /// Devices with enough input channels to carry surround (e.g. BlackHole 16ch).
     static func surroundCapableInputs() -> [InputDeviceInfo] {
         ids(system, addr(kAudioHardwarePropertyDevices)).compactMap { dev in
