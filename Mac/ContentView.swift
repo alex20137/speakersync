@@ -613,7 +613,7 @@ struct SurroundSetupSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            Text("Works best with Apple TV and Apple Music (Dolby Atmos). Try Source › Channel Walk anytime to verify 7.1.4 imaging right away.")
+            Text("Real surround comes from the TV app (5.1, sometimes 7.1.4), Apple Music Dolby Atmos (set Music › Settings › Playback › Dolby Atmos to Automatic), QuickTime and players like IINA or Infuse. Netflix, Disney+, Prime Video, Max and YouTube send only stereo on a Mac; SpeakerSync's 3D upmix spreads that around you. Press Start before you press play: apps choose stereo or surround when playback starts. Try Source › Channel Walk anytime to check the speakers.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

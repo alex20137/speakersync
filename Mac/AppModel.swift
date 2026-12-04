@@ -376,7 +376,10 @@ final class AppModel: ObservableObject {
             let uid = String(saved.dropFirst("surround:".count))
             if let d = surroundInputs.first(where: { $0.uid == uid }) { source = .surround(d.uid, d.name); return }
         }
-        if let d = surroundInputs.first(where: { $0.name.localizedCaseInsensitiveContains("BlackHole") }) ?? surroundInputs.first {
+        // Our own driver first (volume keys, lip-sync latency), then BlackHole, then anything else.
+        if let d = surroundInputs.first(where: { $0.uid == SpeakerSyncDriver.uid })
+            ?? surroundInputs.first(where: { $0.name.localizedCaseInsensitiveContains("BlackHole") })
+            ?? surroundInputs.first {
             source = .surround(d.uid, d.name)
         }
     }
