@@ -38,6 +38,7 @@ struct SessionView: View {
                     .navigationTitle(model.connectedName ?? "SpeakerSync")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar { disconnectToolbar }
+                    .safeAreaInset(edge: .bottom, spacing: 0) { miniTransport }
             }
             .tabItem { Label("Room", systemImage: "dot.radiowaves.left.and.right") }
             .tag(0)
@@ -47,6 +48,7 @@ struct SessionView: View {
                     .navigationTitle("Speakers")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar { disconnectToolbar }
+                    .safeAreaInset(edge: .bottom, spacing: 0) { miniTransport }
             }
             .tabItem { Label("Speakers", systemImage: "hifispeaker.2.fill") }
             .tag(1)
@@ -56,6 +58,7 @@ struct SessionView: View {
                     .navigationTitle("Sound & DSP")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar { disconnectToolbar }
+                    .safeAreaInset(edge: .bottom, spacing: 0) { miniTransport }
             }
             .tabItem { Label("Sound", systemImage: "slider.vertical.3") }
             .tag(2)
@@ -65,14 +68,10 @@ struct SessionView: View {
                     .navigationTitle("Setup & Test")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar { disconnectToolbar }
+                    .safeAreaInset(edge: .bottom, spacing: 0) { miniTransport }
             }
             .tabItem { Label("Setup", systemImage: "waveform.badge.mic") }
             .tag(3)
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let s = model.state {
-                MiniTransportBar(state: s)
-            }
         }
         .sheet(isPresented: $finding) {
             FindPositionsView().environmentObject(model)
@@ -94,6 +93,13 @@ struct SessionView: View {
         }
         .onDisappear {
             model.setMeterSubscription(false)
+        }
+    }
+
+    @ViewBuilder
+    private var miniTransport: some View {
+        if let s = model.state {
+            MiniTransportBar(state: s)
         }
     }
 
