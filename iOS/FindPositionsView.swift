@@ -90,11 +90,10 @@ final class PoseReader: ObservableObject {
         // rotationRate and gravity are both in device axes; gravity points down, so ω·ĝ is the
         // clockwise-from-above rate (turning right = positive).
         let dt = max(1e-3, m.timestamp - lastTime)
-        let gLen = sqrt(simd_dot(g, g))
         let step: Double
-        if gLen > 0.5, dt < 0.25 {
-            let w = SIMD3(m.rotationRate.x, m.rotationRate.y, m.rotationRate.z)
-            step = simd_dot(w, g / gLen) * dt * 180 / .pi
+        if let s = Placement.turnStepDeg(rotationRate: (m.rotationRate.x, m.rotationRate.y, m.rotationRate.z),
+                                         gravity: (g.x, g.y, g.z), dt: dt) {
+            step = s
         } else if hasYaw {
             step = Placement.azimuth(frontYaw: lastYaw, yaw: yawRad)
         } else {

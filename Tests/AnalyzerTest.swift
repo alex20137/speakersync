@@ -76,6 +76,7 @@ struct AnalyzerTest {
         failures += levelMatchTest()
         failures += storedFilterTest()
         failures += turnAroundTest()
+        failures += gyroTurnTest()
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
         exit(failures == 0 ? 0 : 1)
     }
@@ -386,6 +387,53 @@ struct AnalyzerTest {
                     }
                 }
             }
+        }
+        return failures
+    }
+
+    /// Turn-around heading from the gyro (`Placement.turnStepDeg`): simulate a listener turning a full
+    /// circle clockwise (with a partial turn back) while holding the phone flat, tilted, upright, or tilted
+    /// past upright toward themselves, with pitch/roll wobble. The integrated turn must track the true turn.
+    static func gyroTurnTest() -> Int {
+        typealias M = [[Double]]
+        func mul(_ a: M, _ b: M) -> M { (0..<3).map { i in (0..<3).map { j in (0..<3).reduce(0) { $0 + a[i][$1] * b[$1][j] } } } }
+        func tr(_ a: M) -> M { (0..<3).map { i in (0..<3).map { j in a[j][i] } } }
+        func mv(_ a: M, _ v: [Double]) -> [Double] { (0..<3).map { i in (0..<3).reduce(0) { $0 + a[i][$1] * v[$1] } } }
+        func rx(_ t: Double) -> M { [[1, 0, 0], [0, cos(t), -sin(t)], [0, sin(t), cos(t)]] }
+        func ry(_ t: Double) -> M { [[cos(t), 0, sin(t)], [0, 1, 0], [-sin(t), 0, cos(t)]] }
+        func rz(_ t: Double) -> M { [[cos(t), -sin(t), 0], [sin(t), cos(t), 0], [0, 0, 1]] }
+        let d2r = Double.pi / 180
+        var failures = 0
+        // World: x east, y north (the listener starts facing it), z up. Device->world attitude:
+        // turn (clockwise = negative about up) x hold pitch alpha (0 flat screen-up, 90 upright facing the
+        // listener, > 90 top edge tilted toward them) x roll.
+        let dur = 20.0
+        func trueTurnDeg(_ t: Double) -> Double { 360 * t / dur + 35 * sin(2 * .pi * t / 7) }   // includes turning back
+        for alpha0 in [0.0, 45, 80, 90, 100, 120, 160] {
+            func att(_ t: Double) -> M {
+                let a = (alpha0 + 12 * sin(2 * .pi * 0.7 * t)) * d2r
+                let g = 8 * sin(2 * .pi * 0.4 * t) * d2r
+                return mul(rz(-trueTurnDeg(t) * d2r), mul(rx(a), ry(g)))
+            }
+            var turn = 0.0, worst = 0.0
+            let dt = 1.0 / 30, h = 1e-5
+            var t = 0.0
+            while t < dur - 1e-9 {
+                let r = att(t), d = mul(att(t + h), tr(att(t - h)))
+                let wWorld = [(d[2][1] - d[1][2]) / (4 * h), (d[0][2] - d[2][0]) / (4 * h), (d[1][0] - d[0][1]) / (4 * h)]
+                let wDev = mv(tr(r), wWorld)
+                let gDev = mv(tr(r), [0, 0, -1])
+                turn += Placement.turnStepDeg(rotationRate: (wDev[0], wDev[1], wDev[2]),
+                                              gravity: (gDev[0], gDev[1], gDev[2]), dt: dt) ?? 0
+                t += dt
+                worst = max(worst, abs(turn - trueTurnDeg(t)))
+            }
+            // Roll while upright is a real yaw of the phone, so a few degrees of tracking error are physical.
+            let want = trueTurnDeg(t)
+            let ok = abs(turn - want) < 3 && worst < 12
+            print(String(format: "%@ gyro turn, phone pitch %3.0f deg (+-12 wobble, 8 roll): total %+.1f deg (want %+.1f), worst tracking error %.1f deg",
+                         ok ? "OK  " : "FAIL", alpha0, turn, want, worst))
+            if !ok { failures += 1 }
         }
         return failures
     }

@@ -30,6 +30,17 @@ enum Placement {
         normalize(-(yaw - frontYaw) * 180 / .pi)
     }
 
+    /// Clockwise turn about the vertical (degrees) during `dt`, from the gyro rate and gravity, both in
+    /// device axes as CoreMotion reports them (rotationRate in rad/s, right-handed about the device axes;
+    /// gravity pointing down). ω·ĝ is the clockwise-from-above rate whatever way the phone is held, so
+    /// tilting it can't flip the heading. nil while gravity is unreliable (free fall, bad sample).
+    static func turnStepDeg(rotationRate w: (x: Double, y: Double, z: Double),
+                            gravity g: (x: Double, y: Double, z: Double), dt: Double) -> Double? {
+        let gLen = (g.x * g.x + g.y * g.y + g.z * g.z).squareRoot()
+        guard gLen > 0.5, dt > 0, dt < 0.25 else { return nil }
+        return (w.x * g.x + w.y * g.y + w.z * g.z) / gLen * dt * 180 / .pi
+    }
+
     static func shortName(for az: Double) -> String {
         let a = normalize(az)
         switch abs(a) {
