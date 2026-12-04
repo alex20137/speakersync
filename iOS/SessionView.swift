@@ -213,12 +213,13 @@ private struct RoomTabView: View {
                                 .font(.subheadline)
                                 .foregroundStyle(.orange)
                             Button {
-                                model.send(.quickResync)
+                                model.quickResync()
                             } label: {
                                 Label("Quick Sync (2.5 s)", systemImage: "bolt.fill")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
+                            .disabled(model.calib.busy || model.directionActive)
                         }
                         .padding(.vertical, 4)
                     }
@@ -929,7 +930,7 @@ private struct SetupTabView: View {
                     } label: {
                         Label("Find speaker positions", systemImage: "scope")
                     }
-                    .disabled(!st.running)
+                    .disabled(!st.running || model.calib.busy)
 
                     Button {
                         checking = true
@@ -1036,7 +1037,7 @@ struct CalibrateCard: View {
                 .disabled(model.calib.busy || model.state?.calibrated != true)
 
                 Button {
-                    model.send(.quickResync)
+                    model.quickResync()
                 } label: {
                     Label("Quick 2.5s", systemImage: "bolt.fill")
                         .frame(maxWidth: .infinity)

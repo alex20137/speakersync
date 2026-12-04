@@ -50,6 +50,35 @@ enum CA {
         AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: element)
     }
 
+    /// A device's own output volume (0…1), from its main control or else its first channel.
+    static func outputVolume(_ dev: AudioObjectID) -> (scalar: Float, element: UInt32)? {
+        for el in [kAudioObjectPropertyElementMain, 1] {
+            var a = addr(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, el)
+            guard AudioObjectHasProperty(dev, &a) else { continue }
+            var settable: DarwinBoolean = false
+            guard AudioObjectIsPropertySettable(dev, &a, &settable) == noErr, settable.boolValue else { continue }
+            var v: Float32 = 0
+            var size = UInt32(MemoryLayout<Float32>.size)
+            if AudioObjectGetPropertyData(dev, &a, 0, nil, &size, &v) == noErr { return (v, el) }
+        }
+        return nil
+    }
+
+    /// Sets a device's own output volume (all channels when it has no main control).
+    @discardableResult
+    static func setOutputVolume(_ dev: AudioObjectID, _ scalar: Float) -> Bool {
+        guard let (_, el) = outputVolume(dev) else { return false }
+        let v = Float32(max(0, min(1, scalar)))
+        if el == kAudioObjectPropertyElementMain {
+            return set(dev, addr(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, el), v) == noErr
+        }
+        var ok = false
+        for ch in UInt32(1)...UInt32(2) {
+            ok = (set(dev, addr(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, ch), v) == noErr) || ok
+        }
+        return ok
+    }
+
     static func value<T>(_ obj: AudioObjectID, _ address: AudioObjectPropertyAddress, _ fallback: T) -> T {
         var a = address
         var v = fallback

@@ -837,7 +837,12 @@ static OSStatus Device_SetPropertyData(const AudioObjectPropertyAddress* addr,
             UInt32 newMode = kLayoutMode_7_1_4;
             if (lay->mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelDescriptions) {
                 UInt32 active = 0;
-                for (UInt32 i = 0; i < lay->mNumberChannelDescriptions && i < kNumChannels; ++i) {
+                /* Only read descriptions that are really in the client's buffer. */
+                UInt32 avail = (UInt32)((inDataSize - offsetof(AudioChannelLayout, mChannelDescriptions))
+                                        / sizeof(AudioChannelDescription));
+                UInt32 count = lay->mNumberChannelDescriptions;
+                if (count > avail) count = avail;
+                for (UInt32 i = 0; i < count && i < kNumChannels; ++i) {
                     AudioChannelLabel lbl = lay->mChannelDescriptions[i].mChannelLabel;
                     if (lbl != kAudioChannelLabel_Unused && lbl != kAudioChannelLabel_Unknown) {
                         active += 1;

@@ -54,6 +54,10 @@ final class LipSyncDevice {
         if let layout {
             SpeakerSyncDriver.setLayout(layout)
         }
+        // Latency is in the driver's own frames: use its rate, not the speakers' aggregate rate
+        // (44.1 kHz with Bluetooth vs the driver's 48 kHz made the video delay ~8% short).
+        let driverRate = CA.nominalRate(drvID)
+        let sampleRate = driverRate > 0 ? driverRate : sampleRate
         let frames = max(0, Int((extraMs / 1000 * sampleRate).rounded()))
         let needsUpdate = !usingVirtualDriver || abs(frames - extraFrames) > Int(sampleRate * 0.002)
         if needsUpdate {

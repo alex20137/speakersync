@@ -183,7 +183,16 @@ final class AppModel: ObservableObject {
     @Published var fileURL: URL?
     @Published var filePlaying = true { didSet { pushParams(); scheduleBroadcast() } }
     @Published var clockUID: String? { didSet { if oldValue != clockUID { save(); if running { start() } } } }
-    @Published var calibPhase: CalibPhase = .idle
+    @Published var calibPhase: CalibPhase = .idle {
+        didSet {
+            // A calibration that raised the bass speaker's volume but didn't finish puts it back.
+            switch calibPhase {
+            case .failed, .idle: restoreBassSpeakerVolume()
+            default: break
+            }
+        }
+    }
+    private var headroomRestore: (dev: AudioObjectID, volume: Float)?
     @Published var lastMeasurements: [SlotMeasurement] = []
     @Published var lastResponsesByUID: [String: [Double?]] = [:]
     @Published var lastImpulsesByUID: [String: [Double]] = [:]
@@ -237,7 +246,9 @@ final class AppModel: ObservableObject {
     private var macDualRecorder: MicRecorder?
     private var lastMacDualOffsets: [String: Double] = [:]
     private var quickResyncInProgress = false
-    private var pendingCalibration: (verify: Bool, phone: LineConnection<ClientMessage>?)?
+    private var pendingCalibration: (verify: Bool, phone: LineConnection<ClientMessage>?, direction: Bool)?
+    /// The phone recording the current plan, so a dropped connection doesn't leave the Mac stuck.
+    private weak var planPhone: LineConnection<ClientMessage>?
     private var fileData: (url: URL, rate: Double)?
     private var lastLayout: ([SlotLayout], UpmixSettings)?
     private var sourceBeforeTest: SourceChoice = .system
@@ -295,6 +306,15 @@ final class AppModel: ObservableObject {
             let alive = Set(self.server.clients.map { ObjectIdentifier($0) })
             self.meterSubscribers.formIntersection(alive)
             self.phones = self.server.clients.map(\.peerName)
+            // The phone doing the current calibration went away: don't wait for it forever.
+            if self.planFromPhone, self.planPhone == nil || !alive.contains(ObjectIdentifier(self.planPhone!)) {
+                switch self.calibPhase {
+                case .waitingForPhone, .recording(_, _, true):
+                    self.engine.rs.cancelCalibration()
+                    self.calibPhase = .failed("The iPhone disconnected during calibration.")
+                default: break
+                }
+            }
         }
         server.onReady = { [weak self] c in
             guard let self else { return }
@@ -302,7 +322,26 @@ final class AppModel: ObservableObject {
         }
         server.start()
         meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 15, repeats: true) { [weak self] _ in self?.tickMeters() }
+        restoreSource()
+        // Clean up at quit even when no window ever appeared (menu-bar-only use).
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.shutdown()
+        }
         loading = false
+    }
+
+    /// The source chosen last time; otherwise a surround virtual input (BlackHole preferred) so
+    /// 5.1/7.1/Atmos works out of the box; otherwise system audio.
+    private func restoreSource() {
+        let saved = UserDefaults.standard.string(forKey: "source.v1")
+        if saved == "system" { return }
+        if let saved, saved.hasPrefix("surround:") {
+            let uid = String(saved.dropFirst("surround:".count))
+            if let d = surroundInputs.first(where: { $0.uid == uid }) { source = .surround(d.uid, d.name); return }
+        }
+        if let d = surroundInputs.first(where: { $0.name.localizedCaseInsensitiveContains("BlackHole") }) ?? surroundInputs.first {
+            source = .surround(d.uid, d.name)
+        }
     }
 
     // MARK: Volume keys & Native HAL Driver Volume Sync
@@ -697,11 +736,16 @@ final class AppModel: ObservableObject {
         if let p = pendingCalibration {
             pendingCalibration = nil
             // Give Bluetooth speakers a second to wake up before chirping.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.beginCalibration(verify: p.verify, phone: p.phone) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.beginCalibration(verify: p.verify, phone: p.phone, direction: p.direction) }
         }
     }
 
+    private var didShutDown = false
+
     func stop() {
+        // Pause playback first, so it doesn't carry on unheard or burst out of the MacBook
+        // speakers when the Mac's output goes back.
+        if running || starting { MediaControl.pause(reason: "stop") }
         disconnectGraceWorkItem?.cancel()
         reconnectWorkItem?.cancel()
         detachedSpeakers.removeAll()
@@ -722,6 +766,9 @@ final class AppModel: ObservableObject {
 
     /// Called at quit: put the Mac's output back and tear everything down synchronously.
     func shutdown() {
+        guard !didShutDown else { return }
+        didShutDown = true
+        if running || starting { MediaControl.pause(reason: "quit") }
         volumeKeyTap.stop()
         driverVolumeObserver?.invalidate()
         saveNow()
@@ -745,7 +792,16 @@ final class AppModel: ObservableObject {
             return
         }
         // Take any non-surround lip-sync device out first so it isn't remembered as the output to go back to.
-        engineQueue.sync { lipSync.deactivate() }
+        // Async: waiting here would block the main thread (and with it every volume/media key, via the
+        // key tap) behind an engine start that can take seconds.
+        engineQueue.async { [weak self, lipSync] in
+            lipSync.deactivate()
+            DispatchQueue.main.async { self?.finishSurroundDevice(dev) }
+        }
+    }
+
+    private func finishSurroundDevice(_ dev: AudioObjectID) {
+        guard source.isSurround else { return }
         videoDelayMs = 0
         let chans = CA.channelCount(dev, scope: kAudioObjectPropertyScopeOutput)
         let err = CA.setPreferredLayout(dev, format: surroundFormat, totalChannels: chans)
@@ -790,6 +846,10 @@ final class AppModel: ObservableObject {
     }
 
     private func sourceChanged(_ old: SourceChoice) {
+        switch source {
+        case .system, .surround: save()
+        default: break   // test sounds, files and single apps are temporary
+        }
         if source == .file && fileURL == nil {
             DispatchQueue.main.async { self.pickFile() }
         }
@@ -924,6 +984,27 @@ final class AppModel: ObservableObject {
             return 1
         }
         return devs.max { score($0) < score($1) }?.uid
+    }
+
+    /// Bass headroom: a Bluetooth bass speaker can only play as loud as its own volume allows, so
+    /// powerful bass used to mean turning it up and putting up with loud treble. Before a full
+    /// calibration, turn its own volume all the way up; calibration then measures it, level matching
+    /// brings its full-range sound down to match the others, and the bass path (set separately)
+    /// keeps the headroom. Only when level matching is on, so it can't stay too loud.
+    private func raiseBassSpeakerHeadroom() {
+        guard bass.on, tone.autoBass, matchLevels, let uid = bassSpeakerUID,
+              let d = engine.slots.first(where: { $0.uid == uid }), d.isBluetooth,
+              let (vol, _) = CA.outputVolume(d.objectID), vol < 0.99 else { return }
+        if CA.setOutputVolume(d.objectID, 1) {
+            headroomRestore = (d.objectID, vol)
+            Self.log.notice("bass headroom: \(d.name, privacy: .public) volume \(vol, format: .fixed(precision: 2)) -> 1.0")
+        }
+    }
+
+    private func restoreBassSpeakerVolume() {
+        guard let r = headroomRestore else { return }
+        headroomRestore = nil
+        CA.setOutputVolume(r.dev, r.volume)
     }
 
     private var bassSlotIndex: Int? {
@@ -1089,7 +1170,7 @@ final class AppModel: ObservableObject {
             } else if let plan = currentPlan {
                 _ = micRecorder?.stop()
                 micRecorder = nil
-                pendingCalibration = (plan.useCurrentDelays, nil)
+                pendingCalibration = (plan.useCurrentDelays, nil, false)
             }
         }
         status = "Audio stopped flowing — restarting…"
@@ -1247,22 +1328,22 @@ final class AppModel: ObservableObject {
             return
         }
         if !running {
-            pendingCalibration = (verify, phone)
+            pendingCalibration = (verify, phone, direction)
             if !starting { start() }
             return
         }
         guard !starting else { return }
         if engineStalled {
             Self.log.error("engine not running at calibration start; restarting")
-            pendingCalibration = (verify, phone)
+            pendingCalibration = (verify, phone, direction)
             start()
             return
         }
         let names = activeUIDs.map { uid in engine.slots.first { $0.uid == uid }?.name ?? uid }
-        var plan = CalibrationPlan(id: UUID(), slotIDs: activeUIDs, slotNames: names, useCurrentDelays: verify)
+        var plan = direction ? CalibrationPlan.turnAround(slotIDs: activeUIDs, names: names)
+            : CalibrationPlan(id: UUID(), slotIDs: activeUIDs, slotNames: names, useCurrentDelays: verify)
         if direction {
             plan.direction = true
-            plan.reps = 3
         } else if verify {
             plan.reps = 3
             plan.spacing = 0.95
@@ -1270,15 +1351,19 @@ final class AppModel: ObservableObject {
             plan.sweepDuration = 1.5
         }
         stopSurroundCheck()
+        if !verify && !direction { raiseBassSpeakerHeadroom() }
         currentPlan = plan
         planFromPhone = phone != nil
+        planPhone = phone
         lastMacDualOffsets = [:]
         if let phone {
             calibPhase = .waitingForPhone
             phone.send(ServerMessage.calibrationPlan(plan))
             DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
                 if self?.calibPhase == .waitingForPhone, self?.currentPlan?.id == plan.id {
-                    self?.calibPhase = .failed("The iPhone didn't start recording. Check microphone permission.")
+                    let msg = "The iPhone didn't start recording. Check microphone permission."
+                    self?.calibPhase = .failed(msg)
+                    phone.send(ServerMessage.error(msg))
                 }
             }
         } else {
@@ -1293,7 +1378,11 @@ final class AppModel: ObservableObject {
                     return
                 }
                 self.micRecorder = rec
-                self.engine.startCalibration(plan)
+                guard self.engine.startCalibration(plan) else {
+                    _ = rec.stop(); self.micRecorder = nil
+                    self.calibPhase = .failed("A speaker dropped out before calibrating. Try again.")
+                    return
+                }
                 self.calibPhase = .recording(start: Date(), duration: plan.recordDuration, viaPhone: false)
                 DispatchQueue.main.asyncAfter(deadline: .now() + plan.recordDuration) {
                     guard self.micRecorder === rec else { return }
@@ -1345,7 +1434,12 @@ final class AppModel: ObservableObject {
             self.stopSurroundCheck()
             self.quickResyncInProgress = true
             self.micRecorder = rec
-            self.engine.startCalibration(plan)
+            guard self.engine.startCalibration(plan) else {
+                _ = rec.stop(); self.micRecorder = nil
+                self.quickResyncInProgress = false
+                self.calibPhase = .failed("A speaker dropped out before re-syncing. Try again.")
+                return
+            }
             let dur = plan.preroll + Double(ids.count * plan.reps) * plan.spacing + 0.65
             self.calibPhase = .recording(start: Date(), duration: dur, viaPhone: false)
             DispatchQueue.main.asyncAfter(deadline: .now() + dur) { [weak self] in
@@ -1359,14 +1453,7 @@ final class AppModel: ObservableObject {
                         let offsets = try CalibrationAnalyzer.quickTimingOffsets(
                             recording: samples,
                             sampleRate: sr,
-                            slotIDs: ids,
-                            slotNames: names,
-                            spacing: plan.spacing,
-                            reps: plan.reps,
-                            chirpDuration: plan.chirpDuration,
-                            f0: plan.f0,
-                            f1: plan.f1,
-                            preroll: plan.preroll,
+                            plan: plan,
                             geometricOffsetsMs: geomOffsets
                         )
                         DispatchQueue.main.async {
@@ -1501,6 +1588,9 @@ final class AppModel: ObservableObject {
     /// fit Schroeder-aware parametric Room EQ, then finalize post-EQ K-weighted level matching.
     func applyCalibration(_ result: CalibrationResult, thdByBand: [[Double?]?]? = nil) {
         guard let plan = currentPlan, plan.id == result.planID else { return }
+        if result.measurements.contains(where: { $0.id == bassSpeakerUID && $0.ok }) {
+            headroomRestore = nil   // measured at full volume: level matching takes it from here
+        }
         lastMeasurements = result.measurements
         for m in result.measurements where m.ok {
             if let r = m.responseDB { lastResponsesByUID[m.id] = r }
@@ -1513,7 +1603,8 @@ final class AppModel: ObservableObject {
         let good = result.measurements.filter(\.ok)
         guard good.count >= 2 || (good.count == 1 && result.measurements.count == 1) else {
             calibPhase = .failed(CalibrationError.speakersNotHeard(bad.map(\.name)).localizedDescription)
-            server.broadcast(.error(CalibrationError.speakersNotHeard(bad.map(\.name)).localizedDescription))
+            let msg = CalibrationError.speakersNotHeard(bad.map(\.name)).localizedDescription
+            if let p = planPhone { p.send(ServerMessage.error(msg)) } else { server.broadcast(.error(msg)) }
             return
         }
 
@@ -1542,24 +1633,11 @@ final class AppModel: ObservableObject {
 
         // 2. Post-EQ ITU-R BS.1770 K-weighted loudness matching (iPhone full calibration only; never on Verify).
         if matchLevels && planFromPhone && !plan.useCurrentDelays {
-            var postLevels: [String: Double] = [:]
-            for m in good {
-                if let resp = m.responseDB,
-                   let kw = ToneMatch.kWeightedLevelDB(
-                       response: resp,
-                       filters: tone.on ? cfgs[m.id]?.toneFilters : nil,
-                       sampleRate: engine.sampleRate
-                   ) {
-                    postLevels[m.id] = kw
-                } else {
-                    postLevels[m.id] = m.levelDB
-                }
-            }
-            if let minLevel = postLevels.values.min() {
-                for m in good {
-                    let lvl = postLevels[m.id] ?? m.levelDB
-                    cfgs[m.id]?.gainDB = max(-14, min(0, ((minLevel - lvl) * 10).rounded() / 10))
-                }
+            // One level scale for every speaker (the analyzer's), plus each speaker's Room EQ.
+            var filters: [String: [ParametricBand]] = [:]
+            if tone.on { for m in good { if let f = cfgs[m.id]?.toneFilters { filters[m.id] = f } } }
+            for (id, g) in ToneMatch.levelMatchGains(good, filters: filters, sampleRate: engine.sampleRate) {
+                cfgs[id]?.gainDB = g
             }
         }
 
@@ -1628,19 +1706,30 @@ final class AppModel: ObservableObject {
             beginCalibration(verify: verify, phone: conn)
         case .recordingStarted(let id):
             guard let plan = currentPlan, plan.id == id else { return }
+            guard engine.startCalibration(plan) else {
+                let msg = "A speaker dropped out before calibrating. Try again."
+                calibPhase = .failed(msg)
+                conn.send(ServerMessage.error(msg))
+                return
+            }
             startMacDualRecordIfSafe(plan: plan)
-            engine.startCalibration(plan)
             calibPhase = .recording(start: Date(), duration: plan.recordDuration, viaPhone: true)
+            // If the phone never answers (app closed, Wi-Fi dropped), don't stay "Recording on iPhone".
+            DispatchQueue.main.asyncAfter(deadline: .now() + plan.recordDuration + 30) { [weak self] in
+                guard let self, self.currentPlan?.id == plan.id, case .recording(_, _, true) = self.calibPhase else { return }
+                self.calibPhase = .failed("No result from the iPhone.")
+            }
         case .calibrationResult(let r):
             applyCalibration(r)
         case .calibrationFailed(_, let reason):
+            engine.rs.cancelCalibration()   // stop the chirps the phone no longer listens to
             calibPhase = .failed(reason)
         case .startDirectionPass:
             beginCalibration(verify: false, phone: conn, direction: true)
         case .directionPassDone(let id, let heading, let cues):
             for c in cues {
                 let name = engine.slots.first { $0.uid == c.slotID }?.name ?? c.slotID
-                Self.log.notice("direction \(name, privacy: .public): itd \(c.itdMs ?? .nan) ms, ild \(c.ildDB ?? .nan) dB, heading \(heading)")
+                Self.log.notice("direction \(name, privacy: .public): azimuth \(c.azimuthDeg ?? .nan) deg, confidence \(c.confidence ?? .nan), turned \(heading)")
             }
             if currentPlan?.id == id { calibPhase = calibratedSet.isEmpty ? .idle : .done }
         case .setTrim(let id, let ms):
@@ -1939,7 +2028,11 @@ final class AppModel: ObservableObject {
         if let data = try? JSONEncoder().encode(upmix) { d.set(data, forKey: "upmix.v2") }
         d.set(upmixPreset.rawValue, forKey: "upmixPreset")
         d.set(masterDB, forKey: "masterDB")
-        d.set(masterMuted, forKey: "masterMuted")
+        switch source {
+        case .system: d.set("system", forKey: "source.v1")
+        case .surround(let uid, _): d.set("surround:\(uid)", forKey: "source.v1")
+        default: break
+        }
         d.set(surroundFormat.rawValue, forKey: "surroundFormat")
         d.set(clockUID, forKey: "clockUID")
         d.set(matchLevels, forKey: "matchLevels")
@@ -1967,7 +2060,7 @@ final class AppModel: ObservableObject {
             upmixPreset = p
         }
         if d.object(forKey: "masterDB") != nil { masterDB = d.double(forKey: "masterDB") }
-        masterMuted = d.bool(forKey: "masterMuted")
+        d.removeObject(forKey: "masterMuted")
         if let f = d.string(forKey: "surroundFormat").flatMap(SurroundFormat.init(rawValue:)) { surroundFormat = f }
         if d.object(forKey: "matchLevels") != nil { matchLevels = d.bool(forKey: "matchLevels") }
         clockUID = d.string(forKey: "clockUID")

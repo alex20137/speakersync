@@ -30,19 +30,6 @@ enum Placement {
         normalize(-(yaw - frontYaw) * 180 / .pi)
     }
 
-    /// Automatic placement from two stereo recordings (Sony D.C.A.C.-style): the phone, held
-    /// sideways, hears each speaker `itdFront` ms earlier on its right mic than its left while facing
-    /// the front, and `itdTurned` ms after turning `turnDeg` degrees clockwise. With ITD = K·sin(θ − turn)
-    /// for some K > 0 (mic spacing / speed of sound), two turns pin θ down with no front/back ambiguity.
-    static func azimuth(itdFront: Double, itdTurned: Double, turnDeg: Double) -> Double? {
-        let a = turnDeg * .pi / 180
-        guard abs(sin(a)) > 0.5 else { return nil }
-        let kSin = itdFront
-        let kCos = (itdFront * cos(a) - itdTurned) / sin(a)
-        guard (kSin * kSin + kCos * kCos).squareRoot() > 0.02 else { return nil }
-        return normalize(atan2(kSin, kCos) * 180 / .pi)
-    }
-
     static func shortName(for az: Double) -> String {
         let a = normalize(az)
         switch abs(a) {
@@ -164,6 +151,14 @@ struct MeterSnapshot: Codable, Equatable {
     var autoLevelLUFS: Float? = nil
 }
 
+/// Shape of the short timing chirp.
+enum ChirpShape: String, Codable {
+    /// Original linear sweep (700 Hz–7 kHz by default). Shrill: most of its time is above 2 kHz.
+    case linear
+    /// Exponential (log) sweep, equal time per octave, gentle treble taper: a warm "whoop".
+    case log
+}
+
 /// The chirp sequence the Mac will play. The phone (or Mac mic) records it and
 /// works out each speaker's arrival time relative to the first one.
 struct CalibrationPlan: Codable, Equatable {
@@ -173,16 +168,20 @@ struct CalibrationPlan: Codable, Equatable {
     var spacing: Double = 1.2         // seconds between chirps
     var reps: Int = 4
     var chirpDuration: Double = 0.12   // longer chirp = more energy = quiet/far speakers still detected
-    var f0: Double = 700
-    var f1: Double = 7000
+    var f0: Double = 150
+    var f1: Double = 12000
     var preroll: Double = 0.5
     var useCurrentDelays: Bool = false // "verify" mode: chirps are delayed by each speaker's alignment
     /// Tone matching: after the timing chirps, each speaker plays one log sweep (40 Hz–16 kHz)
     /// this long, in the same order. nil = timing only (and what older versions send).
     var sweepDuration: Double? = nil
 
-    /// Direction pass: the phone records in stereo, held sideways, to find where speakers are.
+    /// Direction pass ("turn around once"): the phone records in mono while the user slowly turns
+    /// 360° in their seat holding it in front of their chest; CoreMotion headings come along.
     var direction: Bool? = nil
+
+    /// Chirp shape (nil = `.log`, the warm exponential sweep). Use `Chirp.forPlan` to render it.
+    var chirpShape: ChirpShape? = nil
 
     /// Silence after each sweep, for the speaker's delay and the room's decay.
     static let sweepGap = 0.7
@@ -197,15 +196,38 @@ struct CalibrationPlan: Codable, Equatable {
         let sweeps = sweepDuration.map { Double(slotIDs.count) * ($0 + Self.sweepGap) } ?? 0
         return preroll + Double(slotIDs.count * reps) * spacing + sweeps + 1.2
     }
+
+    /// Plan for the "turn around once" direction pass: every speaker chirps in turn, over and over,
+    /// for ~22 s (at least 10 chirps per speaker) while the user turns 360° holding the phone.
+    static func turnAround(slotIDs: [String], names: [String]) -> CalibrationPlan {
+        let n = max(1, slotIDs.count)
+        var p = CalibrationPlan(id: UUID(), slotIDs: slotIDs, slotNames: names)
+        p.direction = true
+        p.spacing = max(0.5, min(0.75, 22.0 / Double(n * 12)))
+        p.reps = max(10, Int((22.0 / (Double(n) * p.spacing)).rounded()))
+        p.preroll = 0.5
+        p.sweepDuration = nil
+        return p
+    }
+}
+
+/// One CoreMotion heading sample recorded during the turn-around direction pass.
+struct HeadingSample: Codable, Equatable {
+    /// Seconds since the recording's first sample.
+    var t: Double
+    /// Unwrapped clockwise turn (degrees) since the start; the user faces the front at t = 0.
+    var turnDeg: Double
 }
 
 struct SlotMeasurement: Codable, Identifiable, Equatable {
     var id: String
     var name: String
     var offsetMs: Double   // arrival time relative to expected, relative to the first speaker
-    var levelDB: Double    // received chirp level (dB, relative)
+    /// Received level, dB relative to the loudest speaker: K-weighted 500 Hz–2 kHz transfer level of the
+    /// direct sound (+ early reflections), same estimator for every speaker. See `ToneMatch.levelMatchGains`.
+    var levelDB: Double
     var snrDB: Double
-    var jitterMs: Double   // spread across repetitions
+    var jitterMs: Double   // spread of the repetitions around the fitted timing (ms)
     var ok: Bool
     /// Set when the speaker's delay slid steadily during calibration (its own clock runs off).
     /// `offsetMs` is then its average delay. Optional so older remotes still decode.
@@ -226,13 +248,13 @@ struct SlotMeasurement: Codable, Identifiable, Equatable {
     }
 }
 
-/// What a stereo direction pass heard from one speaker.
+/// Where the turn-around direction pass placed one speaker.
 struct DirectionCue: Codable, Equatable {
     var slotID: String
-    /// Left-mic arrival minus right-mic arrival (ms): positive = the speaker is to the right.
-    var itdMs: Double?
-    /// Left minus right level (dB).
-    var ildDB: Double?
+    /// Clockwise from the front (−180…180). nil = couldn't tell (turned < 270°, too quiet, poor fit).
+    var azimuthDeg: Double?
+    /// 0…1: how well the timing and level cues fit and agree.
+    var confidence: Double?
 }
 
 struct CalibrationResult: Codable, Equatable {
@@ -258,7 +280,7 @@ enum ClientMessage: Codable {
     case orbitTest(Bool)
     /// Point-to-place result: where the speaker sits around the listener (degrees, + = right).
     case setAzimuth(slotID: String, azimuth: Double)
-    /// Automatic placement: play a short chirp pass the phone records in stereo.
+    /// Automatic placement: play the turn-around chirp pass (`CalibrationPlan.turnAround`).
     case startDirectionPass
     /// The phone finished a direction pass (cues are logged on the Mac).
     case directionPassDone(planID: UUID, headingDeg: Double, cues: [DirectionCue])

@@ -1074,6 +1074,151 @@ struct RenderTest {
                          gainAfterGap))
         }
 
+        // 28. Bass loud, treble matched: the bass lane on the bass speaker ignores that speaker's level-matching gain.
+        do {
+            let lay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2),
+                       SlotLayout(azimuth: -115, stereoPair: false, spread: 0, channels: 1),
+                       SlotLayout(azimuth: 115, stereoPair: false, spread: 0, channels: 1)]
+            func sparkDB(_ f: Double, gain: Float, levelDB: Double = 0) -> Double {
+                var st = UpmixSettings(); st.mode = .stereo; st.bassToAll = false
+                var rig = Rig(slots: lay, settings: st)
+                rig.rs.targetGain[2] = gain
+                rig.rs.setBassManagement(on: true, slot: 2, crossoverHz: 120, levelDB: levelDB, steep: true,
+                                         virtualBass: 0, keepFrontBass: false, sampleRate: 48000)
+                let sig = (0..<48000).map { Float(0.1 * sin(2 * Double.pi * f * Double($0) / 48000)) }
+                let out = rig.run(left: sig, right: sig, cycles: 60)
+                let skip = 25 * 512
+                return 10 * log10(energy(out[2][0], from: skip) / Double(out[2][0].count - skip) + 1e-20)
+            }
+            let g10 = Float(pow(10.0, -10.0 / 20.0))
+            let sub0 = sparkDB(50, gain: 1), sub10 = sparkDB(50, gain: g10)
+            let hi0 = sparkDB(2000, gain: 1), hi10 = sparkDB(2000, gain: g10)
+            check(abs(sub10 - sub0) < 0.2 && abs((hi10 - hi0) + 10) < 0.2,
+                  String(format: "bass speaker -10 dB slot gain: 50 Hz %+.2f dB (want 0), 2 kHz %+.2f dB (want -10)", sub10 - sub0, hi10 - hi0))
+            let subUp = sparkDB(50, gain: g10, levelDB: 6)
+            check(abs(subUp - sub0 - 6) < 0.3,
+                  String(format: "bass level +6 dB raises the bass lane by %+.2f dB even at -10 dB slot gain", subUp - sub0))
+            let subMuted = sparkDB(50, gain: 0)
+            check(subMuted < -100, String(format: "muting the bass speaker also mutes its bass lane (%.0f dB)", subMuted))
+        }
+
+        // 29. Buffers past the limiter's channel capacity (chOff > 8, or > 8 channels) render without trapping.
+        do {
+            var st = UpmixSettings(); st.mode = .stereo; st.bassToAll = false
+            let sig = (0..<48000).map { Float(0.2 * sin(2 * Double.pi * 440 * Double($0) / 48000)) }
+            var rigOff = Rig(slots: [SlotLayout(azimuth: 0, stereoPair: true, spread: 30, channels: 2)], settings: st)
+            rigOff.rs.bufferChanOffset[0] = 10
+            let outOff = rigOff.run(left: sig, right: sig, cycles: 20)
+            let pkOff = outOff[0].map { $0.map { abs($0) }.max() ?? 0 }
+            var rigWide = Rig(slots: [SlotLayout(azimuth: 0, stereoPair: true, spread: 30, channels: 12)], settings: st)
+            let outWide = rigWide.run(left: sig, right: zero, cycles: 20)
+            let same = (8..<12).allSatisfy { outWide[0][$0] == outWide[0][7] }
+            let eL = energy(outWide[0][0], from: 5120), eR = energy(outWide[0][11], from: 5120)
+            check(pkOff[0] > 0.15 && pkOff[1] > 0.15 && same && eL > 1 && eR < 1e-9,
+                  String(format: "chOff=10 buffer plays (peaks %.2f/%.2f); 12-ch buffer: ch 8-11 mirror ch 7 (%@), L only on ch 0", pkOff[0], pkOff[1], same ? "yes" : "no"))
+        }
+
+        // 30. LFE low-pass runs on exact-zero samples too: an LFE impulse rings out through the 120 Hz LP.
+        do {
+            let lay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2),
+                       SlotLayout(azimuth: 115, stereoPair: false, spread: 0, channels: 1)]
+            func lfeEnergy(offset: Float) -> Double {
+                var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+                var rig = Rig(slots: lay, settings: st)
+                rig.rs.setDiscreteChannels(SurroundFormat.s51.channels.map { ($0.azimuth, $0.kind, $0.gain) })
+                rig.rs.setBassManagement(on: true, slot: 1, crossoverHz: 80, levelDB: 0, steep: true,
+                                         virtualBass: 0, keepFrontBass: false, sampleRate: 48000)
+                var imp = [Float](repeating: offset, count: 12000)
+                imp[0] = 0.5
+                let out = rig.runMulti([3: imp], cycles: 60)
+                return energy(out[1][0], from: 12000)
+            }
+            let exact = lfeEnergy(offset: 0), nudged = lfeEnergy(offset: 1e-9)
+            check(exact > 1e-6 && abs(10 * log10(exact / nudged)) < 0.1,
+                  String(format: "LFE impulse with exact zeros rings out like a non-zero signal (%+.3f dB)", 10 * log10(exact / max(nudged, 1e-30))))
+        }
+
+        // 31. Discrete -> Stereo (clean) folddown is level-normalized; a back-centre channel goes equally to both sides.
+        do {
+            var st = UpmixSettings(); st.mode = .stereo; st.bassToAll = false
+            let lay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 30, channels: 2)]
+            var chans = SurroundFormat.s51.channels.map { ($0.azimuth, $0.kind, $0.gain) }
+            chans.append((180.0, RenderState.ChannelKind.speaker, Float(1)))   // back centre (6.1 Cs)
+            let sig = (0..<48000).map { Float(0.1 * sin(2 * Double.pi * 1000 * Double($0) / 48000)) }
+            let inDB = 10 * log10(energy(Array(sig[0..<(40 * 512)]), from: 10 * 512) / Double(30 * 512))
+            let plain51 = SurroundFormat.s51.channels.map { ($0.azimuth, $0.kind, $0.gain) }
+            func fold(_ active: [Int], _ layout: [(Double, RenderState.ChannelKind, Float)]? = nil) -> (l: Double, r: Double) {
+                var rig = Rig(slots: lay, settings: st)
+                rig.rs.setDiscreteChannels(layout ?? chans)
+                var m: [Int: [Float]] = [:]
+                for j in active { m[j] = sig }
+                let out = rig.runMulti(m, cycles: 40)
+                let skip = 10 * 512
+                func db(_ y: [Float]) -> Double { 10 * log10(energy(y, from: skip) / Double(y.count - skip) + 1e-20) }
+                return (db(out[0][0]) - inDB, db(out[0][1]) - inDB)
+            }
+            let c = fold([2], plain51), all = fold([0, 1, 2, 4, 5], plain51), back = fold([6])
+            check(abs(c.l + 6.02) < 0.3 && abs(c.r + 6.02) < 0.3,
+                  String(format: "5.1 folddown: centre -> %.2f / %.2f dB per side (want -6)", c.l, c.r))
+            check(all.l < 5.0 && all.l > 3.0,
+                  String(format: "5.1 folddown: all five mains in phase -> %+.2f dB on L (was +7.7 dB, want < +5)", all.l))
+            check(abs(back.l - back.r) < 0.05 && back.l > -12,
+                  String(format: "back centre (180°) folds equally: L %.2f dB, R %.2f dB", back.l, back.r))
+        }
+
+        // 32. Multichannel source with stereo-only content: auto-level survives the master EQ / DynEQ re-copy.
+        do {
+            var st = UpmixSettings(); st.mode = .stereo; st.bassToAll = false
+            let lay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 30, channels: 2)]
+            var rig = Rig(slots: lay, settings: st)
+            var e = EQSettings(); e.on = true; e.preampDB = 0; e.gainsDB = Array(repeating: 0, count: 10)
+            rig.rs.setMasterEQ(e)
+            rig.rs.setAutoLevel(on: true, targetLUFS: -16)
+            let amp = pow(10.0, -28.0 / 20.0)
+            let sig = (0..<48000).map { Float(amp * sin(2 * Double.pi * 1000 * Double($0) / 48000)) }
+            let out = rig.runMulti([0: sig, 1: sig], cycles: 470)  // ~5 s
+            let tail = Array(out[0][0].suffix(4800))
+            let outDB = 10 * log10(energy(tail, from: 0) / 4800)
+            let inDB = 20 * log10(amp / 2.0.squareRoot())
+            let gain = Double(rig.rs.autoLevelGainDB)
+            check(!rig.rs.discreteActive && gain > 4 && abs((outDB - inDB) - gain) < 0.5,
+                  String(format: "multichannel stereo content: auto-level %+.2f dB reaches the output (%+.2f dB)", gain, outDB - inDB))
+        }
+
+        // 33. Sample-rate change is adopted by the render thread at the next block; limiter is not left attenuating.
+        do {
+            var st = UpmixSettings(); st.mode = .stereo; st.bassToAll = false
+            let lay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 30, channels: 2)]
+            var rig = Rig(slots: lay, settings: st)
+            let sig = (0..<48000).map { Float(0.25 * sin(2 * Double.pi * 1000 * Double($0) / 48000)) }
+            _ = rig.run(left: sig, right: sig, cycles: 20)
+            rig.rs.updateSampleRate(44100)
+            let lookBefore = rig.rs.limiterLookaheadFrames
+            let out = rig.run(left: sig, right: sig, cycles: 40)
+            let tail = Array(out[0][0].suffix(9600))
+            let rmsDB = 10 * log10(energy(tail, from: 0) / 9600)
+            let want = 20 * log10(0.25 / 2.0.squareRoot())
+            check(rig.rs.sampleRate == 44100 && lookBefore == 240 && rig.rs.limiterLookaheadFrames == 221 && abs(rmsDB - want) < 0.1,
+                  String(format: "rate change 48k -> 44.1k adopted in render (lookahead %d -> %d), level %+.2f dB vs input", lookBefore, rig.rs.limiterLookaheadFrames, rmsDB - want))
+        }
+
+        // 34. A slot silenced by A/B bypass does not replay stale limiter-delay audio when it comes back.
+        do {
+            var st = UpmixSettings(); st.mode = .stereo; st.bassToAll = false
+            let lay = [SlotLayout(azimuth: -30, stereoPair: false, spread: 0, channels: 1),
+                       SlotLayout(azimuth: 30, stereoPair: false, spread: 0, channels: 1)]
+            var rig = Rig(slots: lay, settings: st)
+            let loud = noise(48000, seed: 7)
+            _ = rig.run(left: loud, right: loud, cycles: 10)
+            rig.rs.bypassToBuiltInSlot = 0
+            let silent = [Float](repeating: 0, count: 48000)
+            _ = rig.run(left: silent, right: silent, cycles: 3)
+            rig.rs.bypassToBuiltInSlot = -1
+            let back = rig.run(left: silent, right: silent, cycles: 2)
+            let stale = back[1][0].map { abs($0) }.max() ?? 0
+            check(stale == 0, String(format: "re-activated slot after A/B bypass: no stale audio (peak %.2e)", stale))
+        }
+
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
         exit(failures == 0 ? 0 : 1)
     }
