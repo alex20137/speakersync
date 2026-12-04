@@ -229,8 +229,11 @@ channels.
   chirps and test sounds bypass it. Presets: **Warm & open** (the default), Bass boost, Vocal
   clarity, Late night, Flat. Each preset's preamp keeps the curve at or below 0 dB. Double-click a
   band to reset it.
-- **Auto-level songs** (on by default) evens out loudness from song to song, EBU R128 / LUFS style,
-  with a target of −18, −16 or −14 LUFS. It holds still in silence instead of pumping.
+- **Auto-level songs** (on by default) evens out loudness from song to song, like Apple Music's Sound
+  Check, with a target of −18, −16 or −14 LUFS. It measures each song's overall loudness in its first
+  20–45 s, then holds that one gain for the rest of the song, so choruses, breakdowns and quiet passages
+  keep their dynamics. A track gap, or a clearly louder or quieter song, starts a new measurement. This
+  matters even with Sound Check on, since Atmos versions are mixed much quieter than stereo masters.
 - **Limiter:** a 5 ms lookahead limiter linked across all speakers catches peaks (−0.5 dBFS on wired
   speakers, −1 dBFS on Bluetooth). An orange badge shows when it's working hard.
 

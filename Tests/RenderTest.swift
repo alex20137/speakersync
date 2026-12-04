@@ -1046,8 +1046,8 @@ struct RenderTest {
             let loudDrop = tone(-10.0)
             _ = rigDrop.run(left: loudDrop, right: loudDrop, cycles: 47) // 0.50 s
             let gainAfterHalfSec = rigDrop.rs.autoLevelGainDB
-            check(gainAfterIntro <= 6.01 && gainAfterHalfSec < 0.0,
-                  String(format: "auto-level quiet-intro->loud-drop: intro=%+.2f dB (<=+6.0), +0.5s drop=%+.2f dB (<0)",
+            check(gainAfterIntro <= 6.01 && gainAfterHalfSec < 0.05,
+                  String(format: "auto-level quiet-intro->loud-drop: intro=%+.2f dB (<=+6.0), +0.5s drop=%+.2f dB (boost gone, <= 0)",
                          gainAfterIntro, gainAfterHalfSec))
 
             // (c) EBU R128 Relative Gate (-10 LU): -14 LUFS chorus (2 s) -> -26 LUFS brief quiet dip (0.48 s < 0.55 s skip) freezes gain!
@@ -1107,8 +1107,9 @@ struct RenderTest {
                   String(format: "auto-level EDM drop->6s breakdown->drop: drop=%+.2f dB, spread=%.3f dB (<0.5)",
                          gainDrop1, edmSpread))
 
-            // (c) -10 LUFS -> silence gap -> -22 LUFS. A 0.5 s gap may be a stop-time break inside a song: the quick
-            //     lock may rise at most 3 dB over the pre-gap gain. A 3.5 s gap is a track change: full quick lock.
+            // (c) -10 LUFS -> silence gap -> -22 LUFS. A 0.5 s gap is a stop-time break inside the song: the gain
+            //     holds. A 1.5 s gap may be a track change or a long break: quick lock, rise capped at pre-gap +3 dB.
+            //     A 3.5 s gap is a track change: full quick lock.
             let silence = [Float](repeating: 0, count: 48000)
             func gapRun(_ gapCycles: Int) -> (pre: Float, after: Float) {
                 var rigGap = Rig(slots: frontLay, settings: st)
@@ -1119,10 +1120,11 @@ struct RenderTest {
                 _ = rigGap.run(left: brkSig, right: brkSig, cycles: 188) // 2.0 s quiet track
                 return (pre, rigGap.rs.autoLevelGainDB)
             }
-            let short = gapRun(47), long = gapRun(330)
-            check(short.after - short.pre > 2.0 && short.after - short.pre < 3.1 && long.after > 4.0,
-                  String(format: "auto-level gap -> quiet (-10 -> -22 LUFS): 0.5 s gap rises %+.2f dB (want +2..+3 cap), 3.5 s gap locks to %+.2f dB (want > +4)",
-                         short.after - short.pre, long.after))
+            let short = gapRun(47), mid = gapRun(141), long = gapRun(330)
+            let sR = short.after - short.pre, mR = mid.after - mid.pre
+            check(abs(sR) < 0.5 && mR > 2.0 && mR < 3.1 && long.after > 4.0,
+                  String(format: "auto-level gap -> quiet (-10 -> -22 LUFS): 0.5 s gap holds %+.2f dB (want ±0.5), 1.5 s gap rises %+.2f dB (want +2..+3 cap), 3.5 s gap locks to %+.2f dB (want > +4)",
+                         sR, mR, long.after))
         }
 
         // 28. Bass loud, treble matched: the bass lane on the bass speaker ignores that speaker's level-matching gain.
@@ -1563,7 +1565,8 @@ struct RenderTest {
                 scale(&l, &r, by: -10 - lufs(l, r, 0, 70))
                 let res = level(l, r)
                 let sag = seg(res.out, 68.5, 70) - seg(res.out, 55.2, 56.5)
-                check(sag > -1.9, String(format: "leveler, pop chorus: sags %+.2f dB over 13 s (was -2.4; want > -1.9)", sag))
+                // Per-song lock: after the 20 s settling window the chorus lift sits inside the deadband and holds.
+                check(sag > -0.5, String(format: "leveler, pop chorus: sags %+.2f dB over 13 s (was -2.4, then -1.5; want > -0.5)", sag))
             }
             // (b) EDM: drop 20 s / breakdown 30 s (-7.4 LU) / drop 15 s at -9 LUFS.
             do {
@@ -1575,8 +1578,9 @@ struct RenderTest {
                 let res = level(l, r)
                 let creep = g(res.gain, 49.9) - g(res.gain, 22)
                 let sag = seg(res.out, 59, 60.5) - seg(res.out, 50.2, 51.5)
-                check(creep < 1.5 && sag > -1.0,
-                      String(format: "leveler, EDM: breakdown creeps %+.2f dB over 28 s (was +5.2), drop sags %+.2f dB over 10 s (was -4.2)", creep, sag))
+                // Locked after settling on the first drop: the breakdown is never raised.
+                check(creep < 0.5 && sag > -0.5,
+                      String(format: "leveler, EDM: breakdown creeps %+.2f dB over 28 s (was +5.2, then +0.4; want < 0.5), drop sags %+.2f dB over 10 s (was -4.2)", creep, sag))
             }
             // (c) 0.6 s stop: loud chorus -> silence -> quiet verse (-11 LU) -> chorus again at 35 s.
             do {
@@ -1594,6 +1598,28 @@ struct RenderTest {
                 let back = g(res.gain, 38) - pre
                 check(verseRise < 3.1 && back < 1.5,
                       String(format: "leveler, 0.6 s stop: quiet verse rises %+.2f dB in 2 s (was +10), chorus %+.2f dB over its old gain 3 s after it returns (was +6.3)", verseRise, back))
+            }
+            // (e) Per-song lock (Sound Check style): verse 25 s at -12 LUFS (settles to target), chorus 20 s
+            //     (+4 dB over the verse), quieter verse 25 s (-4 dB under the first verse), chorus again.
+            //     After settling the chorus must not sag and the quieter verse must not be raised.
+            do {
+                let len = 95 * 48000
+                let pa = pinkNoise(len, seed: 11), pb = pinkNoise(len, seed: 12)
+                var l = [Float](repeating: 0, count: len), r = l
+                for i in 0..<len {
+                    let t = Double(i) / 48000
+                    let gg: Float = t < 25 ? 0.5 : (t < 45 ? 0.79 : (t < 70 ? 0.315 : 0.79))
+                    l[i] = (pa[i] * 0.8 + pb[i] * 0.5) * gg; r[i] = (pa[i] * 0.8 - pb[i] * 0.5) * gg
+                }
+                scale(&l, &r, by: -12 - lufs(l, r, 0, 25))
+                let res = level(l, r)
+                let chorusSag = seg(res.out, 43, 44.8) - seg(res.out, 28, 29.8)
+                let chorusGain = g(res.gain, 44.8) - g(res.gain, 25)
+                let verseRise = g(res.gain, 69.8) - g(res.gain, 45.5)
+                let chorus2Sag = seg(res.out, 93, 94.5) - seg(res.out, 73, 74.5)
+                check(chorusSag > -0.5 && chorusGain > -0.5 && verseRise < 0.3 && chorus2Sag > -0.5,
+                      String(format: "leveler, per-song lock: chorus sags %+.2f dB (gain %+.2f dB) over 15 s (want > -0.5), quieter verse raised %+.2f dB over 24 s (want < 0.3), 2nd chorus sags %+.2f dB (want > -0.5)",
+                             chorusSag, chorusGain, verseRise, chorus2Sag))
             }
             // (d) Quiet, peaky jazz at -23 LUFS (swing kick, loud snare): keeps its boost instead of ratcheting down.
             do {

@@ -666,7 +666,6 @@ final class RenderState {
     private var alFastLockSec: Double = 0
     private var alJumpSec: Double = 0
     private var alUpGatedSec: Double = 0
-    private var alQuietSongRise = false
     /// 400 ms momentary loudness power (K-weighted), shared by the guards and detectors.
     private var alMomPower: Double = 0
     /// Gain when the last silence began, and the cap on the quick-lock rise after a short gap.
@@ -675,6 +674,21 @@ final class RenderState {
     /// Loudness change (dB) of a master-EQ switch, applied to the leveler state at its next block.
     private var alEqShiftDB: Double = 0
     private var alLoudDropOn = false
+    /// Per-song lock (Sound Check style: one gain per song). After a song starts (first audio, a track gap,
+    /// the jump detector, or a louder/quieter-song detection) the leveler settles on the song's gated
+    /// integrated loudness so far; then the gain is held for the rest of the song.
+    private var alSettling = true
+    private var alSettleT: Double = 0
+    private var alSettlePow: Double = 0
+    private var alSettleN: Double = 0
+    private var alSettleAnchor: Double = -70
+    private var alLockedGainDB: Double = 0
+    /// Loud anchor when the song locked: a much louder section after that (a band entering after a long
+    /// quiet intro) re-measures the song.
+    private var alLockAnchor: Double = -70
+    /// How long the locked output has run hot (louder-song detector).
+    private var alHotSec: Double = 0
+    private static let alLockDeadbandLU = 2.5
     var autoLevelGainDB: Float = 0
     var autoLevelLUFS: Float = -70
 
@@ -1345,12 +1359,14 @@ final class RenderState {
         alFastLockSec = 0
         alJumpSec = 0
         alUpGatedSec = 0
-        alQuietSongRise = false
         alMomPower = 0
         alPreGapGainDB = 0
         alRiseCapDB = 99
         alEqShiftDB = 0
         alLoudDropOn = false
+        alStartSettle()
+        alLockedGainDB = 0
+        alHotSec = 0
         autoLevelGainDB = 0
         autoLevelLUFS = -70
         hasAmbience = false
@@ -2092,6 +2108,14 @@ final class RenderState {
         applyAutoLevelBody(n: n, multichannel: multichannel, levelMC: levelMC)
     }
 
+    @inline(__always) private func alStartSettle() {
+        alSettling = true
+        alSettleT = 0
+        alSettlePow = 0
+        alSettleN = 0
+        alSettleAnchor = -70
+    }
+
     private func adoptAutoLevel(_ pOn: Bool, _ pTarget: Double) {
         do {
             if pOn && !alOn {
@@ -2104,12 +2128,14 @@ final class RenderState {
                 alFastLockSec = 0
                 alJumpSec = 0
                 alUpGatedSec = 0
-                alQuietSongRise = false
-                alMomPower = 0
+                        alMomPower = 0
                 alPreGapGainDB = 0
                 alRiseCapDB = 99
                 alEqShiftDB = 0
                 alLoudDropOn = false
+                alStartSettle()
+                alLockedGainDB = 0
+                alHotSec = 0
             }
             alOn = pOn
             alTargetLUFS = pTarget
@@ -2212,13 +2238,18 @@ final class RenderState {
             if alSilenceSec == 0 { alPreGapGainDB = alGainDB }
             alSilenceSec += dt
             alJumpSec = 0
-            if alSilenceSec >= 1.5 { alLoudLUFS = -70.0 }
+            alHotSec = 0
+            // A real track gap: whatever plays next is a new song and gets a fresh settling window.
+            if alSilenceSec >= 1.5 { alLoudLUFS = -70.0; alStartSettle() }
             if alSilenceSec >= 3.5 {
                 alGainDB += (1.0 - exp(-dt / 6.0)) * (0.0 - alGainDB)
             }
         } else {
             let gapSec = alSilenceSec
-            if (alLoudLUFS < -65.0 || gapSec >= 0.4) && instLUFS > -38.0 {
+            // A stop shorter than 0.8 s is part of the song (a stop-time break): keep the gain and the song's
+            // measurement. Longer gaps (track gaps are usually 1-2 s) start a new song.
+            let midSongStop = gapSec < 0.8 && alLoudLUFS >= -65.0
+            if (alLoudLUFS < -65.0 || gapSec >= 0.4) && instLUFS > -38.0 && !midSongStop {
                 alFastLockSec = 2.0
                 alLoudLUFS = instLUFS
                 alMomPower = instPower
@@ -2226,6 +2257,7 @@ final class RenderState {
                 // Let the quick lock pull down freely, but cap its rise at the pre-gap gain + 3 dB so a quiet
                 // verse after a hard stop doesn't swell ~10 dB. Longer gaps keep the full quick lock.
                 alRiseCapDB = (gapSec >= 0.4 && gapSec < 3.0) ? alPreGapGainDB + 3.0 : 99.0
+                alStartSettle()
             }
             alSilenceSec = 0
             let momLUFS = -0.691 + 10.0 * log10(alMomPower + 1e-12)
@@ -2239,6 +2271,7 @@ final class RenderState {
                     alLoudLUFS = momLUFS
                     alJumpSec = 0
                     alRiseCapDB = 99.0
+                    alStartSettle()
                 }
             } else {
                 alJumpSec = 0
@@ -2268,51 +2301,85 @@ final class RenderState {
             autoLevelLUFS = Float(max(-70.0, min(0.0, lufs)))
 
             // Loud-drop guard ONLY to prevent clipping when boosted: if the boosted momentary output runs
-            // more than 5 LU over target, smoothly pull back in 0.20 s, until the boost is gone or the output
-            // is back within 1 LU of target. (Measured after the EQ, where the gain is applied, on 400 ms of
-            // audio: single drum hits no longer trip it.)
+            // well over target, pull back in 0.20 s until the boost is gone or the output is back near target.
+            // (400 ms meter after the EQ, so single drum hits don't trip it.) Inside a locked song it trips
+            // later (+6 LU) and the cut is temporary: the song's gain comes back once the loud moment passes.
             let outMom = momLUFS + alGainDB
-            if alGainDB <= 0.0 || outMom < alTargetLUFS + 1.0 {
+            let trip = alSettling ? 5.0 : 6.0, release = alSettling ? 1.0 : 2.0
+            if alGainDB <= 0.0 || outMom < alTargetLUFS + release {
                 alLoudDropOn = false
-            } else if outMom > alTargetLUFS + 5.0 {
+            } else if outMom > alTargetLUFS + trip {
                 alLoudDropOn = true
             }
             let loudDrop = alLoudDropOn
-            // EBU R128-style relative gate: a passage 10 LU under the anchor freezes the gain; one 6 LU under
-            // it may still pull the gain down but never pushes it up (breakdowns and quiet verses don't creep up).
-            let relGated = !fast && !loudDrop && alLoudLUFS > -40.0 && momLUFS < alLoudLUFS - 10.0
-            var upGated = !fast && alLoudLUFS > -40.0 && momLUFS < alLoudLUFS - 6.0
-            // A gate held for 40 s straight is a quieter song, not a breakdown: re-anchor to it and let the
-            // gain rise again (at the normal 18 s rate).
-            alUpGatedSec = upGated ? alUpGatedSec + dt : 0
-            if alUpGatedSec >= 40.0 {
-                alLoudLUFS = momLUFS
-                alUpGatedSec = 0
-                alQuietSongRise = true
-                upGated = false
-            }
-            if !relGated {
-                let effLUFS = loudDrop ? max(lufs, momLUFS) : lufs
-                let targetDB = max(-12.0, min(6.0, alTargetLUFS - effLUFS))
-                if targetDB < alGainDB {
-                    alQuietSongRise = false
-                    // Inside a song the leveler only drifts down (15 s); the quick 3.5 s rate is reserved for
-                    // output that is clearly hot (a louder song), so choruses and climaxes keep their lift.
-                    // Graded: <= +2.5 LU over target (a chorus) drifts at 15 s; >= +4 LU (a louder song) at 3.5 s.
-                    let over = lufs + alGainDB - alTargetLUFS
-                    let w = max(0.0, min(1.0, (over - 2.5) / 1.5))
-                    let slowTau = 15.0 + w * (3.5 - 15.0)
-                    let tau = loudDrop ? 0.20 : (fast ? 0.35 : slowTau)
-                    alGainDB += (1.0 - exp(-dt / tau)) * (targetDB - alGainDB)
-                } else if !upGated {
-                    let capped = min(targetDB, alRiseCapDB)
-                    if capped > alGainDB {
-                        // A just-detected quieter song catches up at 5 s instead of the in-song 18 s.
-                        if alQuietSongRise && capped - alGainDB < 1.0 { alQuietSongRise = false }
-                        let tau = fast ? 0.55 : (alQuietSongRise ? 5.0 : 18.0)
-                        alGainDB += (1.0 - exp(-dt / tau)) * (capped - alGainDB)
+
+            // Per-song lock (Sound Check style). Settling measures the song's gated integrated loudness so far
+            // (blocks within 10 LU of the loud anchor, so breakdowns and fades barely count) and converges on
+            // it; after >= 20 s and once converged (at most 45 s) the gain is locked: choruses keep their lift,
+            // quiet verses and breakdowns aren't raised. Only a louder or a quieter next song unlocks it.
+            let over = lufs + alGainDB - alTargetLUFS
+            if alSettling {
+                if !fast { alSettleT += dt }
+                if alLoudLUFS > -65.0 && instLUFS > alLoudLUFS - 10.0 {
+                    // The band entering after a quiet intro: measure from there.
+                    if alSettleN == 0 || alLoudLUFS > alSettleAnchor + 4.0 {
+                        alSettlePow = 0; alSettleN = 0; alSettleAnchor = alLoudLUFS
+                        alSettleT = min(alSettleT, 5.0)
                     }
+                    alSettlePow += instPower
+                    alSettleN += 1
                 }
+            }
+            if !alSettling && !fast {
+                // Louder song: short-term output more than +2.5 LU over target for 30 s net (longer than a
+                // chorus; leaky), counted 8x as fast above +4.5 LU (~4 s); or a section 6+ LU louder than
+                // anything when the song locked that is also hot (the band entering after a long quiet intro).
+                if over > RenderState.alLockDeadbandLU {
+                    alHotSec += over > 4.5 ? 8.0 * dt : dt
+                } else {
+                    alHotSec = max(0, alHotSec - dt)
+                }
+                let newSection = alLoudLUFS > alLockAnchor + 6.0 && over > RenderState.alLockDeadbandLU
+                if alHotSec >= 30.0 || newSection { alHotSec = 0; alStartSettle() }
+                // Quieter song: output more than 2.5 LU under target for 40 s net. Leaky, so a quieter song
+                // with loud moments still counts, while a 30 s breakdown followed by its drop does not.
+                if over < -RenderState.alLockDeadbandLU {
+                    alUpGatedSec += dt
+                } else {
+                    alUpGatedSec = max(0, alUpGatedSec - dt)
+                }
+                if alUpGatedSec >= 40.0 { alUpGatedSec = 0; alLoudLUFS = momLUFS; alStartSettle() }
+            } else {
+                alHotSec = 0
+                alUpGatedSec = 0
+            }
+
+            if loudDrop {
+                let targetDB = max(-12.0, min(6.0, alTargetLUFS - max(lufs, momLUFS)))
+                if targetDB < alGainDB { alGainDB += (1.0 - exp(-dt / 0.20)) * (targetDB - alGainDB) }
+            } else if fast {
+                // Quick lock after a real gap: pulls down freely, rise capped (alRiseCapDB) after short gaps.
+                let targetDB = min(max(-12.0, min(6.0, alTargetLUFS - lufs)), alRiseCapDB)
+                let tau = targetDB < alGainDB ? 0.35 : 0.55
+                alGainDB += (1.0 - exp(-dt / tau)) * (targetDB - alGainDB)
+            } else if alSettling {
+                if alSettleN > 0 {
+                    let intLUFS = -0.691 + 10.0 * log10(alSettlePow / alSettleN + 1e-12)
+                    let targetDB = max(-12.0, min(6.0, alTargetLUFS - intLUFS))
+                    alGainDB += (1.0 - exp(-dt / 3.0)) * (targetDB - alGainDB)
+                    if (alSettleT >= 20.0 && abs(targetDB - alGainDB) < 0.75) || alSettleT >= 45.0 {
+                        alSettling = false
+                        alLockedGainDB = alGainDB
+                        alLockAnchor = alLoudLUFS
+                    }
+                } else if alSettleT >= 45.0 {
+                    alSettling = false
+                    alLockedGainDB = alGainDB
+                    alLockAnchor = alLoudLUFS
+                }
+            } else if alGainDB < alLockedGainDB - 0.05 && outMom < alTargetLUFS + 3.0 {
+                // After a loud-drop cut, return to the song's own gain (3 s).
+                alGainDB += (1.0 - exp(-dt / 3.0)) * (alLockedGainDB - alGainDB)
             }
         }
 

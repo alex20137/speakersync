@@ -83,11 +83,23 @@ final class PoseReader: ObservableObject {
             hasYaw = true
         }
 
-        guard let t0 = timelineStart, hasYaw, m.timestamp > t0 else { return }
-        // CoreMotion yaw grows counter-clockwise; turning right makes it fall, which
-        // `Placement.azimuth(frontYaw:yaw:)` turns into a positive (clockwise) step.
-        let step = Placement.azimuth(frontYaw: lastYaw, yaw: yawRad)
+        guard let t0 = timelineStart, m.timestamp > t0 else { return }
+        // The turn is the gyro's rotation about the vertical (gravity) axis, integrated. Unlike a
+        // heading taken from where the phone's top edge points, this doesn't depend on how the phone
+        // is held: tilting it toward you while upright can't flip it 180°.
+        // rotationRate and gravity are both in device axes; gravity points down, so ω·ĝ is the
+        // clockwise-from-above rate (turning right = positive).
         let dt = max(1e-3, m.timestamp - lastTime)
+        let gLen = sqrt(simd_dot(g, g))
+        let step: Double
+        if gLen > 0.5, dt < 0.25 {
+            let w = SIMD3(m.rotationRate.x, m.rotationRate.y, m.rotationRate.z)
+            step = simd_dot(w, g / gLen) * dt * 180 / .pi
+        } else if hasYaw {
+            step = Placement.azimuth(frontYaw: lastYaw, yaw: yawRad)
+        } else {
+            step = 0
+        }
         lastYaw = yawRad
         lastTime = m.timestamp
         let turn = turnDeg + step
