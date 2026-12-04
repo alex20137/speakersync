@@ -165,6 +165,17 @@ enum CA {
         return Int(devLatency + safety + buffer + streamLatency)
     }
 
+    /// Output latency without the I/O buffer term (device + safety offset + stream), so a buffer-size
+    /// change isn't mistaken for the speaker itself playing later.
+    static func outputLatencyFramesExcludingBuffer(_ dev: AudioObjectID) -> Int {
+        let out = kAudioObjectPropertyScopeOutput
+        let devLatency = value(dev, addr(kAudioDevicePropertyLatency, out), UInt32(0))
+        let safety = value(dev, addr(kAudioDevicePropertySafetyOffset, out), UInt32(0))
+        let streams = ids(dev, addr(kAudioDevicePropertyStreams, out))
+        let streamLatency = streams.first.map { value($0, addr(kAudioStreamPropertyLatency), UInt32(0)) } ?? 0
+        return Int(devLatency + safety + streamLatency)
+    }
+
     /// Devices macOS or SpeakerSync create behind the scenes (tap helpers, the lip-sync output).
     static func isInternalDevice(_ uid: String) -> Bool {
         uid.hasPrefix("CADefaultDeviceAggregate") || uid == "com.speakersync.lipsync"

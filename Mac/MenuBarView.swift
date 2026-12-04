@@ -105,6 +105,7 @@ struct MenuBarView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            .help("Original: the Mac's own speakers alone, without the upmix, Room EQ or the other speakers. All modes are level-matched, so louder never wins by default.")
 
             // Profile + Source
             HStack {
@@ -218,6 +219,7 @@ struct MenuBarView: View {
     private var headerSubtitle: String {
         if !model.running { return "\(model.activeDevices.count) speaker\(model.activeDevices.count == 1 ? "" : "s") ready" }
         let delay = model.videoDelayMs > 0 ? String(format: " · lip-sync %.0f ms", model.videoDelayMs) : ""
-        return "\(model.activeUIDs.count) speakers · \(Int(model.engine.sampleRate / 1000)) kHz\(delay)"
+        let bt = model.bluetoothAddedMs.map { String(format: " · Bluetooth adds ~%.0f ms", $0) } ?? ""
+        return "\(model.activeUIDs.count) speakers · \(Int(model.engine.sampleRate / 1000)) kHz\(delay)\(bt)"
     }
 }

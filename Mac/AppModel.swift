@@ -16,7 +16,7 @@ struct SpeakerConfig: Codable, Equatable {
     var trimMs: Double = 0
     var alignMs: Double = 0
     var muted = false
-    /// Low-shelf bass EQ (below ~250 Hz), dB.
+    /// Low-shelf bass EQ (below ~250 Hz), dB, ±6.
     var bassDB: Double = 0
     /// Legacy 9-band tone-matching EQ from calibration: dB per `ToneMatch.eqBands`. nil = none.
     var toneDB: [Double]?
@@ -24,6 +24,8 @@ struct SpeakerConfig: Codable, Equatable {
     var toneFilters: [ParametricBand]?
     /// CoreAudio reported latency (ms) at the time this speaker was last calibrated (detects BT shifts).
     var calibratedReportedLatencyMs: Double?
+    /// Same, without the I/O buffer term (`CA.outputLatencyFramesExcludingBuffer`): what reconnect shifts compare.
+    var calibratedTransportLatencyMs: Double?
     /// Seat-minus-Mac-mic arrival difference (ms) measured during dual-record iPhone calibration,
     /// enabling 2.5-second no-iPhone Mac-mic Quick Re-Sync after Bluetooth reconnects.
     var macMicGeomOffsetMs: Double?
@@ -42,10 +44,11 @@ extension SpeakerConfig {
         trimMs = try c.decodeIfPresent(Double.self, forKey: .trimMs) ?? trimMs
         alignMs = try c.decodeIfPresent(Double.self, forKey: .alignMs) ?? alignMs
         muted = try c.decodeIfPresent(Bool.self, forKey: .muted) ?? muted
-        bassDB = try c.decodeIfPresent(Double.self, forKey: .bassDB) ?? bassDB
+        bassDB = max(-6, min(6, try c.decodeIfPresent(Double.self, forKey: .bassDB) ?? bassDB))
         toneDB = try c.decodeIfPresent([Double].self, forKey: .toneDB)
         toneFilters = try c.decodeIfPresent([ParametricBand].self, forKey: .toneFilters)
         calibratedReportedLatencyMs = try c.decodeIfPresent(Double.self, forKey: .calibratedReportedLatencyMs)
+        calibratedTransportLatencyMs = try c.decodeIfPresent(Double.self, forKey: .calibratedTransportLatencyMs)
         macMicGeomOffsetMs = try c.decodeIfPresent(Double.self, forKey: .macMicGeomOffsetMs)
     }
 }
@@ -541,6 +544,9 @@ final class AppModel: ObservableObject {
         let names = ready.compactMap { detachedSpeakers.removeValue(forKey: $0) }
         let label = names.joined(separator: ", ")
         resyncPrompt = "\(label) reconnected — Bluetooth delay may have shifted."
+        // If a speaker now reports a different latency than when it was calibrated, apply that
+        // difference right away (the prompt still suggests a Quick Sync to confirm).
+        applyReportedLatencyShifts(ready)
         if running && !starting {
             status = "\(label) reconnected — rejoining…"
             start()
@@ -549,11 +555,57 @@ final class AppModel: ObservableObject {
     }
 
     private func handleBluetoothLatencyChange(uid: String, reportedMs: Double) {
-        let name = devices.first { $0.uid == uid }?.name ?? "Bluetooth speaker"
-        if let calMs = configs[uid]?.calibratedReportedLatencyMs, abs(reportedMs - calMs) > 2.0 {
-            let delta = reportedMs - calMs
-            resyncPrompt = String(format: "%@ latency shifted by %+.0f ms — run Quick Sync.", name, delta)
+        applyReportedLatencyShift(uid: uid, reportedMs: reportedMs)
+    }
+
+    /// Applies `applyReportedLatencyShift` for these speakers with their currently reported latency.
+    private func applyReportedLatencyShifts(_ uids: [String]) {
+        for uid in uids {
+            guard let d = devices.first(where: { $0.uid == uid }), d.isBluetooth else { continue }
+            applyReportedLatencyShift(uid: uid, reportedMs: d.latencyMs)
         }
+    }
+
+    /// A calibrated speaker now reports `reportedMs` instead of the latency it had when it was
+    /// aligned: it plays that much later (or earlier). Shift its alignment by the difference as a
+    /// provisional correction (delay changes crossfade, so this is click-free) and still suggest a
+    /// Quick Sync, since reported latency is only an estimate of the real shift.
+    private func applyReportedLatencyShift(uid: String, reportedMs: Double) {
+        guard calibratedSet.contains(uid), var c = configs[uid], reportedMs.isFinite else { return }
+        // Compare without the I/O buffer term, so a buffer-size difference between the calibration
+        // snapshot and now doesn't count as a shift. Calibrations from before this field only prompt.
+        guard let calMs = c.calibratedTransportLatencyMs,
+              let dev = devices.first(where: { $0.uid == uid }), let nowMs = Self.transportLatencyMs(dev) else {
+            if let old = c.calibratedReportedLatencyMs, abs(reportedMs - old) > 2.0 {
+                let name = devices.first { $0.uid == uid }?.name ?? "Bluetooth speaker"
+                resyncPrompt = String(format: "%@ latency shifted by %+.0f ms — run Quick Sync.", name, reportedMs - old)
+            }
+            return
+        }
+        let delta = nowMs - calMs
+        guard abs(delta) > 2.0 else { return }
+        let name = devices.first { $0.uid == uid }?.name ?? "Bluetooth speaker"
+        guard abs(delta) <= 250 else {
+            resyncPrompt = String(format: "%@ latency shifted by %+.0f ms — run Quick Sync.", name, delta)
+            return
+        }
+        c.alignMs = ((c.alignMs - delta) * 10).rounded() / 10
+        c.calibratedReportedLatencyMs = reportedMs
+        c.calibratedTransportLatencyMs = nowMs
+        var cfgs = configs
+        cfgs[uid] = c
+        // Keep stored alignments non-negative (effectiveDelays normalises anyway).
+        let minAlign = calibratedSet.compactMap { cfgs[$0]?.alignMs }.min() ?? 0
+        if minAlign < 0 { for u in calibratedSet where cfgs[u] != nil { cfgs[u]!.alignMs = ((cfgs[u]!.alignMs - minAlign) * 10).rounded() / 10 } }
+        configs = cfgs
+        resyncPrompt = String(format: "%@ latency shifted by %+.0f ms — corrected for now; run Quick Sync to confirm.", name, delta)
+        Self.log.notice("latency shift \(name, privacy: .public): \(delta, format: .fixed(precision: 1)) ms applied to alignment")
+    }
+
+    static func transportLatencyMs(_ dev: AudioDeviceInfo) -> Double? {
+        let r = CA.nominalRate(dev.objectID)
+        guard r > 0 else { return nil }
+        return Double(CA.outputLatencyFramesExcludingBuffer(dev.objectID)) / r * 1000
     }
 
     private func refreshHFPWarning() {
@@ -743,7 +795,7 @@ final class AppModel: ObservableObject {
         starting = false
         running = true
         activeUIDs = engine.slots.map(\.uid)
-        if !isCalibrated { applyLatencyEstimate(markUncalibrated: false) }
+        if !isCalibrated { applyLatencyEstimate(markUncalibrated: false) } else { applyReportedLatencyShifts(activeUIDs) }
         silentTapSince = nil
         lastFrame = -1
         lastFrameChange = Date()
@@ -907,7 +959,9 @@ final class AppModel: ObservableObject {
             rs.targetGain[i] = c.muted ? 0 : Float(pow(10, c.gainDB / 20))
             rs.slotIsBluetooth[i] = slotDev?.isBluetooth ?? false
             if slotDev?.isBuiltIn == true && builtInSlot < 0 { builtInSlot = Int32(i) }
-            rs.setBass(slot: i, db: c.bassDB)
+            // The bass speaker's "Bass" control is the bass-lane level (bass.levelDB); its own shelf
+            // stays flat so a stale value can't come back as a boom when Sub-only is turned off.
+            rs.setBass(slot: i, db: bass.on && i == bi ? 0 : Self.clampSlotBass(c.bassDB))
             let frames = Int((eff[uid] ?? 0) / 1000 * rate)
             rs.targetDelay[i] = Int32(min(frames, RenderState.maxDelayFrames))
         }
@@ -1034,12 +1088,33 @@ final class AppModel: ObservableObject {
         CA.setOutputVolume(r.dev, r.volume)
     }
 
+    /// Per-speaker bass shelf range: ±6 dB (more turns a "bass" control into a boxy 100–250 Hz boost).
+    static let slotBassRange: ClosedRange<Double> = -6...6
+    static func clampSlotBass(_ db: Double) -> Double { max(slotBassRange.lowerBound, min(slotBassRange.upperBound, db)) }
+
+    /// True when `uid` is the speaker playing the managed bass lane.
+    func isBassSpeaker(_ uid: String) -> Bool { bass.on && bassSpeakerUID == uid }
+
+    /// A speaker's "Bass" control: on the bass speaker it sets the bass-lane level (the shelf would be
+    /// skipped on a sub-only speaker), elsewhere the speaker's own low shelf, clamped to ±6 dB.
+    func setSlotBass(_ uid: String, _ db: Double) {
+        if isBassSpeaker(uid) {
+            var b = bass
+            b.levelDB = max(-12, min(12, (db * 2).rounded() / 2))
+            bass = b
+        } else {
+            configs[uid]?.bassDB = Self.clampSlotBass(db)
+        }
+    }
+
     private var bassSlotIndex: Int? {
         guard let u = bassSpeakerUID, let i = activeUIDs.firstIndex(of: u), i < RenderState.maxSlots else { return nil }
         return i
     }
 
-    /// Measured alignment + manual nudge per speaker, shifted so the earliest is 0 ms.
+    /// Measured alignment + manual nudge per speaker, normalised to the active speakers so the
+    /// least-delayed one is always at 0 ms: relative alignment is unchanged, and a delay left over
+    /// from a speaker that is now off (MacBook-only after calibrating with Bluetooth) is removed.
     /// A negative nudge on the slowest speaker therefore delays all the others instead.
     func effectiveDelays() -> [String: Double] {
         let uids = running ? activeUIDs : activeDevices.map(\.uid)
@@ -1048,8 +1123,19 @@ final class AppModel: ObservableObject {
             let c = configs[u] ?? SpeakerConfig()
             raw[u] = c.alignMs + c.trimMs
         }
-        let shift = min(0, raw.values.min() ?? 0)
+        let shift = raw.values.min() ?? 0
         return raw.mapValues { min($0 - shift, Double(RenderState.maxDelayFrames) / max(engine.sampleRate, 1) * 1000) }
+    }
+
+    /// How long the wired / built-in speakers wait for the Bluetooth ones (their alignment delay),
+    /// i.e. roughly how much lower the latency would be without Bluetooth. nil unless both kinds play.
+    var bluetoothAddedMs: Double? {
+        let uids = running ? activeUIDs : activeDevices.map(\.uid)
+        let isBT: (String) -> Bool = { uid in self.devices.first { $0.uid == uid }?.isBluetooth == true }
+        guard uids.contains(where: isBT), uids.contains(where: { !isBT($0) }) else { return nil }
+        let eff = effectiveDelays()
+        guard let m = uids.filter({ !isBT($0) }).compactMap({ eff[$0] }).max(), m >= 1 else { return nil }
+        return m
     }
 
     // MARK: Video lip-sync
@@ -1075,11 +1161,10 @@ final class AppModel: ObservableObject {
             }.max() ?? (builtIn?.latencyMs ?? 0)
         }
         let rate = max(engine.sampleRate, 1)
-        // Tap -> engine -> speaker costs ~2 IO cycles + 5 ms brickwall lookahead limiter; 3D mode adds STFT window.
-        var pipeline = 2 * Double(engine.ioBufferFrames) / rate * 1000 + RenderState.limiterLookaheadMs + 5
-        if upmix.mode == .surround && !source.isSurround {
-            pipeline += Double(RenderState.processingLatency) / rate * 1000
-        }
+        // Tap -> engine -> speaker costs ~2 IO cycles + 5 ms brickwall lookahead limiter. The 3D upmix
+        // is time-domain and adds no latency (its ring is written at `inCount - N` and read at
+        // `now - processingLatency`, which cancel), so there is no extra 3D term.
+        let pipeline = 2 * Double(engine.ioBufferFrames) / rate * 1000 + RenderState.limiterLookaheadMs + 5
         return arrival + pipeline
     }
 
@@ -1496,6 +1581,7 @@ final class AppModel: ObservableObject {
                                 cfgs[uid]?.trimMs = 0
                                 if let dev = self.devices.first(where: { $0.uid == uid }) {
                                     cfgs[uid]?.calibratedReportedLatencyMs = dev.latencyMs
+                                    cfgs[uid]?.calibratedTransportLatencyMs = Self.transportLatencyMs(dev)
                                 }
                             }
                             self.configs = cfgs
@@ -1653,6 +1739,7 @@ final class AppModel: ObservableObject {
             cfgs[m.id]?.trimMs = 0
             if let dev = devices.first(where: { $0.uid == m.id }) {
                 cfgs[m.id]?.calibratedReportedLatencyMs = dev.latencyMs
+                cfgs[m.id]?.calibratedTransportLatencyMs = Self.transportLatencyMs(dev)
             }
             if planFromPhone, !plan.useCurrentDelays, let macOff = lastMacDualOffsets[m.id] {
                 cfgs[m.id]?.macMicGeomOffsetMs = ((m.offsetMs - macOff) * 10).rounded() / 10
@@ -1692,8 +1779,44 @@ final class AppModel: ObservableObject {
         let thdBass = ms.map(\.thdBassPct)
         var parts: [String] = []
         let bi = bassSpeakerUID.flatMap { uid in ms.firstIndex { $0.id == uid } }
-        if tone.autoBass, bass.on, let bi,
-           let setup = ToneMatch.bassSetup(responses, bassIndex: bi, thdByBand: thdByBand) {
+        // 1. Crossover first (it only depends on the other speakers' bass reach), so the Room EQ knows
+        // what the bass speaker plays.
+        var setup: (crossoverHz: Double, levelDB: Double)?
+        if tone.autoBass, bass.on, let bi {
+            setup = ToneMatch.bassSetup(responses, bassIndex: bi, thdByBand: thdByBand, sampleRate: engine.sampleRate)
+        }
+        let crossover = setup?.crossoverHz ?? bass.crossoverHz
+        // 2. Room EQ. Front (|azimuth| ≤ 75°) and rear (≥ 100°) roles: the fronts' treble cuts stay
+        // small and the rears' treble aims at the fronts.
+        var filters: [[ParametricBand]?] = []
+        if tone.on {
+            var front = Set<Int>(), rear = Set<Int>()
+            for (k, m) in ms.enumerated() {
+                guard let az = cfgs[m.id]?.azimuth else { continue }
+                let a = abs(Placement.normalize(az))
+                if a <= 75 { front.insert(k) } else if a >= 100 { rear.insert(k) }
+            }
+            filters = ToneMatch.parametricCorrections(
+                responses: responses,
+                fineResponses: ms.map { $0.ok ? $0.fineResponseDB : nil },
+                thdBassPct: thdBass,
+                thdByBand: thdByBand,
+                bassIndex: bass.on ? bi : nil,
+                crossoverHz: bass.on && bi != nil ? crossover : nil,
+                target: tone.targetCurve,
+                frontIndices: front,
+                rearIndices: rear,
+                sampleRate: engine.sampleRate
+            )
+        }
+        // 3. Bass level after the bass speaker's own room-boom cuts, so the level accounts for them.
+        // Only what the bass lane actually applies: cuts below crossover x 1.3 (RenderState).
+        if let s0 = setup, let bi, bi < filters.count,
+           let bf = filters[bi]?.filter({ $0.gainDB < -0.05 && $0.freq < s0.crossoverHz * 1.3 }), !bf.isEmpty {
+            setup = ToneMatch.bassSetup(responses, bassIndex: bi, thdByBand: thdByBand, bassFilters: bf,
+                                        sampleRate: engine.sampleRate) ?? setup
+        }
+        if let setup, let bi {
             var b = bass
             b.crossoverHz = setup.crossoverHz
             b.levelDB = setup.levelDB
@@ -1701,19 +1824,9 @@ final class AppModel: ObservableObject {
             parts.append(String(format: "Bass: %@ ≤ %.0f Hz, %+.1f dB", ms[bi].name, setup.crossoverHz, setup.levelDB))
         }
         if tone.on {
-            let filters = ToneMatch.parametricCorrections(
-                responses: responses,
-                fineResponses: ms.map { $0.ok ? $0.fineResponseDB : nil },
-                thdBassPct: thdBass,
-                thdByBand: thdByBand,
-                bassIndex: bass.on ? bi : nil,
-                crossoverHz: bass.on && bi != nil ? bass.crossoverHz : nil,
-                target: tone.targetCurve,
-                sampleRate: engine.sampleRate
-            )
             var n = 0
             for (k, m) in ms.enumerated() {
-                guard let f = filters[k] else { continue }
+                guard k < filters.count, let f = filters[k] else { continue }
                 cfgs[m.id]?.toneFilters = f
                 // Populate legacy 9-band summary for quick bar charts / older remote clients.
                 cfgs[m.id]?.toneDB = ToneMatch.eqBands.map { fc in
@@ -1785,7 +1898,7 @@ final class AppModel: ObservableObject {
         case .setSlotEnabled(let id, let enabled):
             configs[id]?.enabled = enabled
         case .setSlotBass(let id, let db):
-            configs[id]?.bassDB = max(-12, min(12, db))
+            setSlotBass(id, db)
         case .setEQ(let newEQ):
             eq = newEQ
         case .setBass(let newBass):
@@ -1902,7 +2015,7 @@ final class AppModel: ObservableObject {
                 reportedLatencyMs: d.latencyMs,
                 effectiveDelayMs: eff[d.uid],
                 enabled: c.enabled,
-                bassDB: c.bassDB,
+                bassDB: isBassSpeaker(d.uid) ? bass.levelDB : Self.clampSlotBass(c.bassDB),
                 toneDB: c.toneDB,
                 toneFilters: c.toneFilters,
                 responseDB: lastResponsesByUID[d.uid],

@@ -74,6 +74,7 @@ struct AnalyzerTest {
         failures += toneTest()
         failures += passiveRadiatorTest()
         failures += levelMatchTest()
+        failures += storedFilterTest()
         failures += turnAroundTest()
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
         exit(failures == 0 ? 0 : 1)
@@ -629,7 +630,8 @@ struct AnalyzerTest {
                                                     ParametricBand(freq: 125, q: 2, gainDB: -12)], sampleRate: sr)
         let stackedMax = ToneMatch.checkGrid.map { ToneMatch.responseDB(filters: stacked, at: $0, sampleRate: sr) }.max() ?? 0
         let stackedMin = ToneMatch.checkGrid.map { ToneMatch.responseDB(filters: stacked, at: $0, sampleRate: sr) }.min() ?? 0
-        check(stackedMax <= ToneMatch.cascadeMaxBoostHigh + 0.01 && stackedMin >= ToneMatch.cascadeMaxCutModal - 0.01 && stackedMax > 3.5,
+        check(stackedMax <= ToneMatch.cascadeMaxBoostHigh + 0.01 && stackedMin >= ToneMatch.cascadeMaxCutModal - 0.01
+                && stackedMax > ToneMatch.cascadeMaxBoostHigh - 1,
               String(format: "peq: stacked filters scaled into limits (max %+.2f dB, min %+.2f dB)", stackedMax, stackedMin))
 
         // Hard limits: a comb of deep narrow dips and peaks everywhere must still give a cascade inside
@@ -643,6 +645,76 @@ struct AnalyzerTest {
                   String(format: "peq: hard cascade limits (%@): worst excess %+.2f dB, net loudness %+.2f dB, %d bands", target.rawValue, over, net, eq.count))
         }
 
+        return failures
+    }
+
+    // MARK: Room EQ limits (critic review: nasal MacBook, thin rears)
+
+    /// Synthetic responses shaped like the stored calibration the critics measured: the MacBook has a
+    /// seat/desk comb notch near 1.1 kHz plus a broad 2–6 kHz rise (old EQ: +4 dB Q1.5 @1.1 kHz,
+    /// −4 dB @2.2/5.3 kHz), the rear JBL has 125/250 Hz room peaks around a dip (old EQ: −11 dB Q6
+    /// @250 Hz, Q5–6 "fill" boosts) and a dull top (old EQ: +4 dB @3.4 kHz).
+    static func storedFilterTest() -> Int {
+        var failures = 0
+        func check(_ ok: Bool, _ msg: String) { print((ok ? "OK    " : "FAIL  ") + msg); if !ok { failures += 1 } }
+        let sr = 48000.0
+        let bands = ToneMatch.fineBands
+        func g(_ f: Double, _ fc: Double, _ sigOct: Double, _ a: Double) -> Double { let d = log2(f / fc); return a * exp(-d * d / (2 * sigOct * sigOct)) }
+        func hp(_ f: Double, _ fc: Double) -> Double { -10 * log10(1 + pow(fc / f, 4)) }
+        let mac: [Double?] = bands.map { f in hp(f, 160) + g(f, 1100, 0.12, -6) + g(f, 3400, 0.75, 5.5) }
+        let jbl: [Double?] = bands.map { f in hp(f, 95) + g(f, 125, 0.12, 13) + g(f, 250, 0.1, 12) + g(f, 180, 0.05, -4) + g(f, 3400, 0.6, -7) }
+        let spark: [Double?] = bands.map { f in hp(f, 50) + g(f, 165, 0.1, 8) + g(f, 65, 0.08, 7) }
+        let eq = ToneMatch.parametricCorrections(responses: [mac, jbl, spark], bassIndex: 2, crossoverHz: 100,
+                                                 target: .harman, frontIndices: [0], rearIndices: [1, 2],
+                                                 bands: bands, sampleRate: sr)
+        let macEQ = eq[0] ?? [], jblEQ = eq[1] ?? []
+        func r(_ fs: [ParametricBand], _ f: Double) -> Double { ToneMatch.responseDB(filters: fs, at: f, sampleRate: sr) }
+        let grid = ToneMatch.checkGrid
+
+        // 1. Above Schroeder: boosts ≤ +2 dB at Q ≤ 1; the cascade never boosts more than +2.5 dB.
+        let hiBoosts = eq.compactMap { $0 }.flatMap { $0 }.filter { $0.freq >= ToneMatch.schroederHz && $0.gainDB > 0 }
+        let hiCascade = grid.filter { $0 >= ToneMatch.schroederHz }.map { r(macEQ, $0) }.max() ?? 0
+        check(!macEQ.isEmpty && hiBoosts.allSatisfy { $0.gainDB <= 2.0 + 1e-9 && $0.q <= 1.0 + 1e-9 } && hiCascade <= 2.55,
+              String(format: "room EQ: MacBook 1.1 kHz boost %+.1f dB (was +4 dB Q1.5), boosts ≥300 Hz ≤ +2 dB at Q ≤ 1, cascade max %+.1f dB", r(macEQ, 1100), hiCascade))
+        // 2. Front speaker: treble cuts ≤ 3 dB (the presence range of every vocal).
+        let frontTreble = grid.filter { $0 >= 2000 }.map { r(macEQ, $0) }.min() ?? 0
+        check(frontTreble >= -3.1, String(format: "room EQ: MacBook cut ≥2 kHz %+.1f dB (≥ −3, was −4.3)", frontTreble))
+        // 3. 150–300 Hz: cuts ≥ −6 dB at Q ≤ 3, no narrow (Q > 3) modal boosts anywhere.
+        let all = eq.compactMap { $0 }.flatMap { $0 }
+        let upperCuts = all.filter { $0.freq >= 150 && $0.freq < ToneMatch.schroederHz && $0.gainDB < 0 }
+        let narrowBoosts = all.filter { $0.freq < ToneMatch.schroederHz && $0.gainDB > 0 && $0.q > 3.0 + 1e-9 }
+        let jblLowMid = grid.filter { $0 >= 160 && $0 < ToneMatch.schroederHz }.map { r(jblEQ, $0) }.min() ?? 0
+        check(upperCuts.allSatisfy { $0.gainDB >= -6.0 - 1e-9 && $0.q <= 3.0 + 1e-9 } && narrowBoosts.isEmpty && jblLowMid >= -6.6,
+              String(format: "room EQ: JBL 160–300 Hz cascade min %+.1f dB (≥ −6.5, was −10.6), %d upper-modal cuts all ≥ −6 dB Q ≤ 3, %d Q>3 fills",
+                     jblLowMid, upperCuts.count, narrowBoosts.count))
+        // 4. Every cascade inside its (role-dependent) hard limits on the 1/24-octave grid.
+        var worst = -99.0
+        for (k, fs) in eq.enumerated() {
+            guard let fs else { continue }
+            worst = max(worst, ToneMatch.cascadeExcess(fs, boost: true, sampleRate: sr, frontTreble: k == 0),
+                        ToneMatch.cascadeExcess(fs, boost: false, sampleRate: sr, frontTreble: k == 0))
+        }
+        check(worst <= 0.05, String(format: "room EQ: cascades within limits (worst %+.2f dB)", worst))
+
+        // 5. Rears aim at the front's corrected treble: a dull front (can only gain +2 dB) and a flat
+        // rear. Aiming the rear at Harman would leave cymbals ~3 dB brighter behind you.
+        let dullFront: [Double?] = bands.map { f in hp(f, 150) + g(f, 4500, 0.7, -7) }
+        let flatRear: [Double?] = bands.map { f in hp(f, 100) }
+        func trebleGap(_ fs: [[ParametricBand]?]) -> Double {
+            let a = ToneMatch.fitSmooth(ToneMatch.normalized(dullFront, bands: bands)!, bands: bands)
+            let b = ToneMatch.fitSmooth(ToneMatch.normalized(flatRear, bands: bands)!, bands: bands)
+            var w = 0.0
+            for (i, f) in bands.enumerated() where f >= 2500 && f <= 8000 {
+                w = max(w, abs((a[i]! + r(fs[0] ?? [], f)) - (b[i]! + r(fs[1] ?? [], f))))
+            }
+            return w
+        }
+        let harmanOnly = ToneMatch.parametricCorrections(responses: [dullFront, flatRear], target: .harman, bands: bands, sampleRate: sr)
+        let matched = ToneMatch.parametricCorrections(responses: [dullFront, flatRear], target: .harman,
+                                                      frontIndices: [0], rearIndices: [1], bands: bands, sampleRate: sr)
+        let gapH = trebleGap(harmanOnly), gapM = trebleGap(matched)
+        check(gapM <= 1.5 && gapM <= gapH - 1,
+              String(format: "room EQ: rear treble follows the front (2.5–8 kHz gap %.1f dB, aiming at Harman: %.1f dB)", gapM, gapH))
         return failures
     }
 }

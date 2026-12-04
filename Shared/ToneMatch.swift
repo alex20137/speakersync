@@ -45,7 +45,42 @@ enum ToneMatch {
     /// Schroeder transition frequency separating modal room EQ (<300 Hz) from broad tonal EQ (>300 Hz).
     static let schroederHz = 300.0
     static let modalMaxCut = -12.0, modalMaxBoost = 2.5
-    static let highMaxCut = -4.0, highMaxBoost = 4.0
+    /// Above Schroeder the measurement is a mix of the speaker and the seat's comb ripple, so
+    /// boosts stay small and broad (+2 dB, Q ≤ 1): a +4 dB Q1.5 boost into a desk/screen notch
+    /// was heard as a nasal 1 kHz honk. Cuts are broad too.
+    static let highMaxCut = -4.0, highMaxBoost = 2.0
+    static let highMaxQ = 1.0
+    /// Upper modal zone (150 Hz…Schroeder): single-seat modal data is least reliable here and the
+    /// low-mid body lives here, so cuts stay ≥ −6 dB at Q ≤ 3 (no −12 dB Q6 scoops).
+    static let upperModalHz = 150.0, upperModalMaxCut = -6.0, upperModalMaxQ = 3.0
+    /// Narrow modal "fill" boosts (Q > 3) between deep cuts make a jagged comb: boosts stay at Q ≤ 3.
+    static let modalBoostMaxQ = 3.0
+    /// Treble (≥ 2 kHz): front speakers cut at most 3 dB (they carry the vocals' presence);
+    /// rear speakers aim at the front speakers' corrected response, within ±3 dB of the target.
+    static let trebleMatchHz = 2000.0, frontTrebleMaxCut = -3.0, rearTrebleMatchRangeDB = 3.0
+
+    /// Smoothing for room-EQ fitting: Var smoothing in the modal zone, 1/3 octave above Schroeder
+    /// (so the broad tonal filters follow the tonal balance, not comb ripple).
+    static func fitSmooth(_ response: [Double?], bands: [Double] = analysisBands) -> [Double?] {
+        guard response.count == bands.count else { return response }
+        let v = varSmooth(response, bands: bands)
+        let logF = bands.map { log2(max($0, 1.0)) }
+        let linPow: [Double?] = response.map { $0.map { pow(10.0, $0 / 10.0) } }
+        let sigma = (1.0 / 3.0) / 2.35482, cutoff = sigma * 3.5
+        return bands.indices.map { i -> Double? in
+            guard bands[i] >= schroederHz, linPow[i] != nil else { return v[i] }
+            var wSum = 0.0, pSum = 0.0
+            for j in bands.indices {
+                guard let pj = linPow[j] else { continue }
+                let d = abs(logF[j] - logF[i])
+                if d > cutoff { continue }
+                let w = exp(-0.5 * (d / sigma) * (d / sigma))
+                wSum += w; pSum += w * pj
+            }
+            guard wSum > 0, pSum > 0 else { return v[i] }
+            return 10.0 * log10(pSum / wSum)
+        }
+    }
 
     /// A speaker's response relative to its own 300 Hz–3 kHz average, or nil without enough data.
     static func normalized(_ r: [Double?], bands: [Double] = analysisBands) -> [Double?]? {
@@ -170,9 +205,13 @@ enum ToneMatch {
 
     /// Builds up to 9 Schroeder-aware parametric peaking filters per speaker:
     /// - Below 300 Hz (modal zone): up to 5 narrow/medium filters (Q 1.5–6.0), cut-biased down to −12 dB,
-    ///   never boosting narrow non-minimum-phase room cancellation nulls or high-THD bands.
-    /// - Above 300 Hz (transition/ray zone): up to 4 broad tonal filters (Q 0.5–1.5, ±4 dB) pulling
-    ///   broad spectral balance toward `target` without chasing high-frequency comb ripples.
+    ///   never boosting narrow non-minimum-phase room cancellation nulls or high-THD bands. From 150 Hz
+    ///   up, cuts stay ≥ −6 dB at Q ≤ 3; boosts are never narrower than Q 3.
+    /// - Above 300 Hz (transition/ray zone): up to 4 broad tonal filters (Q 0.5–1.0, −4…+2 dB) fitted to
+    ///   the 1/3-octave-smoothed response, pulling broad spectral balance toward `target` without chasing
+    ///   comb ripples.
+    /// - `frontIndices`: their cuts from 2 kHz up stay ≤ 3 dB. `rearIndices`: from 2 kHz up they aim at
+    ///   the front speakers' corrected response (bounded to `target` ± 3 dB) instead of the target.
     ///
     /// `fineResponses` (optional, `DetailedAnalysis.fineResponsesDB`): 1/12-octave FDW responses on
     /// `fineBands`. When given (with `bands == analysisBands`), every speaker is fitted on the fine
@@ -186,6 +225,8 @@ enum ToneMatch {
         bassIndex: Int? = nil,
         crossoverHz: Double? = nil,
         target: TargetCurve = .harman,
+        frontIndices: Set<Int> = [],
+        rearIndices: Set<Int> = [],
         bands: [Double] = analysisBands,
         sampleRate: Double = 48000
     ) -> [[ParametricBand]?] {
@@ -199,10 +240,11 @@ enum ToneMatch {
             }
             return parametricCorrections(responses: merged, fineResponses: nil, thdBassPct: thdBassPct, thdByBand: thdFine,
                                          bassIndex: bassIndex, crossoverHz: crossoverHz, target: target,
+                                         frontIndices: frontIndices, rearIndices: rearIndices,
                                          bands: fineBands, sampleRate: sampleRate)
         }
         let norm = responses.map { $0.flatMap { normalized($0, bands: bands) } }
-        let smooth = norm.map { $0.map { varSmooth($0, bands: bands) } }
+        let smooth = norm.map { $0.map { fitSmooth($0, bands: bands) } }
         let ranges = smooth.map { $0.map { usableRange($0, bands: bands) } }
 
         func plays(_ k: Int, _ b: Int) -> Bool {
@@ -231,8 +273,10 @@ enum ToneMatch {
 
         let logF = bands.map { log2(max($0, 1.0)) }
 
-        return smooth.indices.map { k -> [ParametricBand]? in
+        // Fronts first: the rears' treble aims at the fronts' corrected response.
+        func fitSpeaker(_ k: Int, frontPost: [Double?]?) -> [ParametricBand]? {
             guard let s = smooth[k] else { return nil }
+            let isFront = frontIndices.contains(k)
             let bassTHD = (thdBassPct != nil && k < thdBassPct!.count) ? thdBassPct![k] : nil
             let bandTHD = (thdByBand != nil && k < thdByBand!.count) ? thdByBand![k] : nil
 
@@ -261,8 +305,12 @@ enum ToneMatch {
             var want = [Double?](repeating: nil, count: bands.count)
             for b in bands.indices where plays(k, b) {
                 guard let v = s[b] else { continue }
-                var c = targetVals[b] - v
                 let f = bands[b]
+                var t = targetVals[b]
+                if f >= trebleMatchHz, let fp = frontPost, b < fp.count, let fv = fp[b] {
+                    t = max(t - rearTrebleMatchRangeDB, min(t + rearTrebleMatchRangeDB, fv))
+                }
+                var c = t - v
                 let highTHD = (bandTHD != nil && b < bandTHD!.count && (bandTHD![b] ?? 0) > 8.0)
                     || (f < 160.0 && (bassTHD ?? 0) > 10.0)
 
@@ -281,16 +329,34 @@ enum ToneMatch {
                     } else {
                         c = max(modalMaxCut, min(modalMaxBoost, c))
                     }
+                    if f >= upperModalHz { c = max(upperModalMaxCut, c) }
                 } else {
                     if c > 0 && f > 8000.0 && v < -4.0 { c = 0.0 }
                     if highTHD && c > 0 { c = 0.0 }
                     c = max(highMaxCut, min(highMaxBoost, c))
+                    if isFront && f >= trebleMatchHz { c = max(frontTrebleMaxCut, c) }
                 }
                 want[b] = c
             }
 
-            return fitParametricFilters(want: want, isNarrowNull: isNarrowNull, bands: bands, sampleRate: sampleRate)
+            return fitParametricFilters(want: want, isNarrowNull: isNarrowNull, bands: bands, sampleRate: sampleRate,
+                                        frontTreble: isFront)
         }
+
+        var out = [[ParametricBand]?](repeating: nil, count: smooth.count)
+        for k in smooth.indices where !rearIndices.contains(k) { out[k] = fitSpeaker(k, frontPost: nil) }
+        // The fronts' corrected treble (power average over the front speakers that play each band).
+        let fronts = frontIndices.filter { $0 < smooth.count && smooth[$0] != nil && !rearIndices.contains($0) }
+        let frontPost: [Double?]? = fronts.isEmpty ? nil : bands.indices.map { b -> Double? in
+            guard bands[b] >= trebleMatchHz else { return nil }
+            let p = fronts.compactMap { k -> Double? in
+                guard plays(k, b), let v = smooth[k]?[b] else { return nil }
+                return pow(10, (v + responseDB(filters: out[k] ?? [], at: bands[b], sampleRate: sampleRate)) / 10)
+            }
+            return p.isEmpty ? nil : 10 * log10(p.reduce(0, +) / Double(p.count))
+        }
+        for k in smooth.indices where rearIndices.contains(k) { out[k] = fitSpeaker(k, frontPost: frontPost) }
+        return out
     }
 
     /// A response on `fineBands`: the fine (1/12-oct) values where measured, else the 1/3-octave
@@ -321,7 +387,8 @@ enum ToneMatch {
         want: [Double?],
         isNarrowNull: [Bool],
         bands: [Double],
-        sampleRate: Double
+        sampleRate: Double,
+        frontTreble: Bool = false
     ) -> [ParametricBand] {
         let logF = bands.map { log2(max($0, 1.0)) }
         let activeIdx = bands.indices.filter { want[$0] != nil }
@@ -338,11 +405,26 @@ enum ToneMatch {
         let zones = [
             ZoneSpec(maxCount: 5, fMin: 40, fMax: schroederHz - 1, qMin: 1.5, qMax: 6.0,
                      gMin: modalMaxCut, gMax: modalMaxBoost, minTriggerDB: 1.2, minOctaveSep: 0.25),
-            ZoneSpec(maxCount: 4, fMin: schroederHz, fMax: 16000, qMin: 0.5, qMax: 1.5,
+            ZoneSpec(maxCount: 4, fMin: schroederHz, fMax: 16000, qMin: 0.5, qMax: highMaxQ,
                      gMin: highMaxCut, gMax: highMaxBoost, minTriggerDB: 1.0, minOctaveSep: 0.55),
         ]
 
         var filters: [(band: ParametricBand, zone: Int)] = []
+
+        /// Per-filter limits, which depend on where the filter sits and whether it boosts or cuts.
+        func clampBand(_ input: ParametricBand, zone zi: Int) -> ParametricBand {
+            let z = zones[zi]
+            var b = input
+            b.freq = max(z.fMin, min(z.fMax, b.freq))
+            var gMin = z.gMin
+            if zi == 0 && b.freq >= upperModalHz { gMin = max(gMin, upperModalMaxCut) }
+            if zi == 1 && frontTreble && b.freq >= trebleMatchHz { gMin = max(gMin, frontTrebleMaxCut) }
+            b.gainDB = max(gMin, min(z.gMax, b.gainDB))
+            var qMax = z.qMax
+            if zi == 0 && (b.gainDB > 0 || b.freq >= upperModalHz) { qMax = min(qMax, b.gainDB > 0 ? modalBoostMaxQ : upperModalMaxQ) }
+            b.q = max(z.qMin, min(qMax, b.q))
+            return b
+        }
 
         func currentResponse(_ idx: Int) -> Double {
             responseDB(filters: filters.map(\.band), at: bands[idx], sampleRate: sampleRate)
@@ -369,10 +451,14 @@ enum ToneMatch {
                 if isNarrowNull[b] && actual > 0.3 {
                     err += 12.0 * (actual - 0.3) * (actual - 0.3)
                 }
-                // Strongly penalize cumulative cascade boost exceeding safe headroom (+4.5 dB broad / +3.5 dB modal).
-                let maxBoost = bands[b] >= schroederHz ? 4.4 : 3.4
-                if actual > maxBoost {
-                    let over = actual - maxBoost
+                // Strongly penalize the cascade leaving its hard limits (see `cascadeCaps`).
+                let caps = cascadeCaps(at: bands[b], frontTreble: frontTreble)
+                if actual > caps.boost {
+                    let over = actual - caps.boost
+                    err += 80.0 * over * over
+                }
+                if actual < caps.cut {
+                    let over = caps.cut - actual
                     err += 80.0 * over * over
                 }
                 // Slightly emphasize modal peak cuts (<300 Hz) for cleaner bass.
@@ -386,7 +472,11 @@ enum ToneMatch {
         for (zi, z) in zones.enumerated() {
             let zoneIdx = activeIdx.filter { bands[$0] >= z.fMin && bands[$0] <= z.fMax }
             guard !zoneIdx.isEmpty else { continue }
-            for _ in 0..<z.maxCount {
+            // A band the zone's limits can't usefully correct (e.g. a very narrow upper-modal peak at
+            // Q ≤ 3) is skipped instead of ending the zone, so the next mode still gets its filter.
+            var skipped = Set<Int>()
+            var added = 0
+            for _ in 0..<(z.maxCount * 3) where added < z.maxCount {
                 var bestB = -1
                 var bestScore = 0.0
                 var bestRes = 0.0
@@ -394,6 +484,7 @@ enum ToneMatch {
                 let existingZones = filters.map(\.zone)
                 for b in zoneIdx {
                     if isNarrowNull[b] && (want[b] ?? 0) >= 0 { continue }
+                    if skipped.contains(b) { continue }
                     if !respectsSpacing(bands[b], zoneIndex: zi, in: existingBands, zonesOfExisting: existingZones) { continue }
                     let r = want[b]! - currentResponse(b)
                     // Prioritize cutting modal peaks slightly over modest boosts.
@@ -428,20 +519,24 @@ enum ToneMatch {
                 let qEst = max(z.qMin, min(z.qMax, qRaw))
                 let gEst = max(z.gMin, min(z.gMax, bestRes))
                 let fEst = max(z.fMin, min(z.fMax, bands[bestB]))
-                let seed = ParametricBand(freq: fEst, q: qEst, gainDB: gEst)
+                let seed = clampBand(ParametricBand(freq: fEst, q: qEst, gainDB: gEst), zone: zi)
 
                 let baseErr = objective(filters.map(\.band))
                 var cand = filters.map(\.band) + [seed]
                 if objective(cand) < baseErr - 0.5 {
-                    filters.append((seed, zi))
+                    filters.append((seed, zi)); added += 1
                 } else {
                     // Try tighter Q if broad seed spilled onto neighboring null/error.
-                    cand[cand.count - 1].q = min(z.qMax, max(z.qMin, qEst * 1.6))
-                    cand[cand.count - 1].gainDB = gEst * 0.7
+                    cand[cand.count - 1] = clampBand(ParametricBand(freq: fEst, q: qEst * 1.6, gainDB: gEst * 0.7), zone: zi)
                     if objective(cand) < baseErr - 0.5 {
-                        filters.append((cand.last!, zi))
+                        filters.append((cand.last!, zi)); added += 1
                     } else {
-                        break
+                        cand[cand.count - 1] = clampBand(ParametricBand(freq: fEst, q: qEst * 1.6, gainDB: gEst * 0.4), zone: zi)
+                        if objective(cand) < baseErr - 0.5 {
+                            filters.append((cand.last!, zi)); added += 1
+                        } else {
+                            for j in zoneIdx where abs(logF[j] - logF[bestB]) < 0.13 { skipped.insert(j) }
+                        }
                     }
                 }
             }
@@ -463,34 +558,29 @@ enum ToneMatch {
             let fFac = fFactors[min(pass, fFactors.count - 1)]
             for i in filters.indices {
                 let zi = filterZones[i]
-                let z = zones[zi]
+                // Each trial is clamped to the per-filter limits (which depend on freq and sign).
+                func tryBand(_ b: ParametricBand) {
+                    let t = clampBand(b, zone: zi)
+                    guard abs(t.gainDB - curBands[i].gainDB) > 1e-4 || abs(t.q - curBands[i].q) > 1e-4
+                            || abs(t.freq - curBands[i].freq) > 1e-3 else { return }
+                    if abs(t.freq - curBands[i].freq) > 1e-3,
+                       !respectsSpacing(t.freq, zoneIndex: zi, in: curBands, zonesOfExisting: filterZones, skipIndex: i) { return }
+                    let old = curBands[i]
+                    curBands[i] = t
+                    let e = objective(curBands)
+                    if e < curErr { curErr = e } else { curBands[i] = old }
+                }
                 // Refine gain
                 for dir in [-1.0, 1.0] {
-                    let gTry = max(z.gMin, min(z.gMax, curBands[i].gainDB + dir * gStep))
-                    guard abs(gTry - curBands[i].gainDB) > 1e-4 else { continue }
-                    let old = curBands[i].gainDB
-                    curBands[i].gainDB = gTry
-                    let e = objective(curBands)
-                    if e < curErr { curErr = e } else { curBands[i].gainDB = old }
+                    var b = curBands[i]; b.gainDB += dir * gStep; tryBand(b)
                 }
                 // Refine Q
                 for mult in [qFac, 1.0 / qFac] {
-                    let qTry = max(z.qMin, min(z.qMax, curBands[i].q * mult))
-                    guard abs(qTry - curBands[i].q) > 1e-4 else { continue }
-                    let old = curBands[i].q
-                    curBands[i].q = qTry
-                    let e = objective(curBands)
-                    if e < curErr { curErr = e } else { curBands[i].q = old }
+                    var b = curBands[i]; b.q *= mult; tryBand(b)
                 }
                 // Refine center frequency (enforcing minimum octave spacing within zone)
                 for mult in [fFac, 1.0 / fFac] {
-                    let fTry = max(z.fMin, min(z.fMax, curBands[i].freq * mult))
-                    guard abs(fTry - curBands[i].freq) > 1e-3 else { continue }
-                    guard respectsSpacing(fTry, zoneIndex: zi, in: curBands, zonesOfExisting: filterZones, skipIndex: i) else { continue }
-                    let old = curBands[i].freq
-                    curBands[i].freq = fTry
-                    let e = objective(curBands)
-                    if e < curErr { curErr = e } else { curBands[i].freq = old }
+                    var b = curBands[i]; b.freq *= mult; tryBand(b)
                 }
             }
         }
@@ -514,11 +604,11 @@ enum ToneMatch {
 
         // 4. Hard limits on the whole cascade (the objective only penalizes at the band centres):
         // checked on a 1/24-octave grid, scaling boosts / cuts down until it fits.
-        curBands = enforceCascadeCaps(curBands, sampleRate: sampleRate)
+        curBands = enforceCascadeCaps(curBands, sampleRate: sampleRate, frontTreble: frontTreble)
 
-        // Prune negligible bands and sort by frequency.
+        // Prune negligible bands (and any narrow modal fill boost) and sort by frequency.
         return curBands
-            .filter { abs($0.gainDB) >= 0.4 }
+            .filter { abs($0.gainDB) >= 0.4 && !($0.gainDB > 0 && $0.freq < schroederHz && $0.q > modalBoostMaxQ + 1e-6) }
             .sorted { $0.freq < $1.freq }
             .map {
                 ParametricBand(
@@ -529,10 +619,19 @@ enum ToneMatch {
             }
     }
 
-    /// Cascade limits for Room EQ: boosts ≤ +4.4 dB (≥ Schroeder) / +3.4 dB (modal zone);
-    /// cuts ≥ −6 dB (≥ Schroeder) / −13 dB (modal zone).
-    static let cascadeMaxBoostHigh = 4.4, cascadeMaxBoostModal = 3.4
-    static let cascadeMaxCutHigh = -6.0, cascadeMaxCutModal = -13.0
+    /// Cascade limits for Room EQ: boosts ≤ +2.5 dB (≥ Schroeder) / +3.4 dB (modal zone);
+    /// cuts ≥ −6 dB (≥ Schroeder) / −6.5 dB (150 Hz…Schroeder) / −13 dB (below 150 Hz);
+    /// on a front speaker, cuts ≥ −3 dB from 2 kHz up.
+    static let cascadeMaxBoostHigh = 2.5, cascadeMaxBoostModal = 3.4
+    static let cascadeMaxCutHigh = -6.0, cascadeMaxCutUpperModal = -6.5, cascadeMaxCutModal = -13.0
+    static let cascadeMaxCutFrontTreble = -3.0
+
+    static func cascadeCaps(at f: Double, frontTreble: Bool = false) -> (boost: Double, cut: Double) {
+        if f < upperModalHz { return (cascadeMaxBoostModal, cascadeMaxCutModal) }
+        if f < schroederHz { return (cascadeMaxBoostModal, cascadeMaxCutUpperModal) }
+        if frontTreble && f >= trebleMatchHz { return (cascadeMaxBoostHigh, cascadeMaxCutFrontTreble) }
+        return (cascadeMaxBoostHigh, cascadeMaxCutHigh)
+    }
 
     /// 1/24-octave grid, 40 Hz–16 kHz.
     static let checkGrid: [Double] = (0...Int((log2(16000.0 / 40.0) * 24).rounded())).map { 40.0 * pow(2.0, Double($0) / 24.0) }
@@ -542,37 +641,66 @@ enum ToneMatch {
     }
 
     /// Worst excess (dB) of the cascade over its boost (`boost: true`) or cut limit on `checkGrid`.
-    static func cascadeExcess(_ fs: [ParametricBand], boost: Bool, sampleRate: Double, margin: Double = 0) -> Double {
-        var worst = -Double.infinity
-        for f in checkGrid where f < sampleRate * 0.45 {
-            let g = responseDB(filters: fs, at: f, sampleRate: sampleRate)
-            if boost {
-                let cap = (f >= schroederHz ? cascadeMaxBoostHigh : cascadeMaxBoostModal) - margin
-                worst = max(worst, g - cap)
-            } else {
-                let cap = (f >= schroederHz ? cascadeMaxCutHigh : cascadeMaxCutModal) + margin
-                worst = max(worst, cap - g)
-            }
-        }
-        return worst
+    static func cascadeExcess(_ fs: [ParametricBand], boost: Bool, sampleRate: Double, margin: Double = 0,
+                              frontTreble: Bool = false) -> Double {
+        worstExcess(fs, boost: boost, sampleRate: sampleRate, margin: margin, frontTreble: frontTreble).excess
     }
 
-    /// Scales positive / negative filter gains down until the cascade respects the limits everywhere.
-    static func enforceCascadeCaps(_ input: [ParametricBand], sampleRate: Double) -> [ParametricBand] {
+    private static func worstExcess(_ fs: [ParametricBand], boost: Bool, sampleRate: Double, margin: Double,
+                                     frontTreble: Bool) -> (excess: Double, freq: Double) {
+        var worst = -Double.infinity, at = 1000.0
+        for f in checkGrid where f < sampleRate * 0.45 {
+            let g = responseDB(filters: fs, at: f, sampleRate: sampleRate)
+            let caps = cascadeCaps(at: f, frontTreble: frontTreble)
+            let e = boost ? g - (caps.boost - margin) : (caps.cut + margin) - g
+            if e > worst { worst = e; at = f }
+        }
+        return (worst, at)
+    }
+
+    /// Scales boosts / cuts down until the cascade respects the limits everywhere. Only the filters
+    /// that cause the worst violation are scaled, so a capped low-mid region doesn't weaken an
+    /// unrelated deep modal cut; a final global pass guarantees the limits.
+    static func enforceCascadeCaps(_ input: [ParametricBand], sampleRate: Double, frontTreble: Bool = false) -> [ParametricBand] {
         var fs = input
-        for _ in 0..<3 {
+        let margin = 0.08
+        for _ in 0..<24 {
             var changed = false
-            for boost in [true, false] where cascadeExcess(fs, boost: boost, sampleRate: sampleRate, margin: 0.08) > 0 {
+            for boost in [true, false] {
+                let w = worstExcess(fs, boost: boost, sampleRate: sampleRate, margin: margin, frontTreble: frontTreble)
+                guard w.excess > 0 else { continue }
+                let sel = Set(fs.indices.filter { i in
+                    (fs[i].gainDB > 0) == boost &&
+                        abs(responseDB(filters: [fs[i]], at: w.freq, sampleRate: sampleRate)) > 0.2
+                })
+                guard !sel.isEmpty else { continue }
+                let cap = cascadeCaps(at: w.freq, frontTreble: frontTreble)
+                func scaled(_ k: Double) -> [ParametricBand] {
+                    fs.indices.map { i in sel.contains(i) ? ParametricBand(freq: fs[i].freq, q: fs[i].q, gainDB: fs[i].gainDB * k) : fs[i] }
+                }
+                func over(_ t: [ParametricBand]) -> Bool {
+                    let g = responseDB(filters: t, at: w.freq, sampleRate: sampleRate)
+                    return boost ? g > cap.boost - margin : g < cap.cut + margin
+                }
                 var lo = 0.0, hi = 1.0
                 for _ in 0..<14 {
                     let mid = 0.5 * (lo + hi)
-                    let t = boost ? scaleGains(fs, positive: mid, negative: 1) : scaleGains(fs, positive: 1, negative: mid)
-                    if cascadeExcess(t, boost: boost, sampleRate: sampleRate, margin: 0.08) > 0 { hi = mid } else { lo = mid }
+                    if over(scaled(mid)) { hi = mid } else { lo = mid }
                 }
-                fs = boost ? scaleGains(fs, positive: lo, negative: 1) : scaleGains(fs, positive: 1, negative: lo)
+                fs = scaled(lo)
                 changed = true
             }
             if !changed { break }
+        }
+        // Guarantee: global scaling for anything the local passes left over.
+        for boost in [true, false] where cascadeExcess(fs, boost: boost, sampleRate: sampleRate, margin: margin, frontTreble: frontTreble) > 0 {
+            var lo = 0.0, hi = 1.0
+            for _ in 0..<14 {
+                let mid = 0.5 * (lo + hi)
+                let t = boost ? scaleGains(fs, positive: mid, negative: 1) : scaleGains(fs, positive: 1, negative: mid)
+                if cascadeExcess(t, boost: boost, sampleRate: sampleRate, margin: margin, frontTreble: frontTreble) > 0 { hi = mid } else { lo = mid }
+            }
+            fs = boost ? scaleGains(fs, positive: lo, negative: 1) : scaleGains(fs, positive: 1, negative: lo)
         }
         return fs
     }

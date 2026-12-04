@@ -22,6 +22,8 @@ struct Rig {
         }
         rs.bufferCount = slots.count
         rs.masterTarget = 1
+        // Routing tests check absolute levels; the per-mode A/B level match is tested on its own (section 35).
+        rs.levelMatchModes = false
         rs.setLayout(slots, settings: settings)
         outABL = AudioBufferList.allocate(maximumBuffers: slots.count)
         bufs = slots.map { UnsafeMutablePointer<Float>.allocate(capacity: 512 * max($0.channels, 1)) }
@@ -96,6 +98,46 @@ func noise(_ count: Int, seed: UInt32) -> [Float] {
 }
 
 func energy(_ a: [Float], from: Int) -> Double { a[from...].reduce(0) { $0 + Double($1 * $1) } }
+
+/// Pink-ish noise (Paul Kellet's 3-pole filter on white).
+func pinkNoise(_ count: Int, seed: UInt32) -> [Float] {
+    var s = seed
+    var b0: Float = 0, b1: Float = 0, b2: Float = 0
+    return (0..<count).map { _ in
+        s = s &* 1664525 &+ 1013904223
+        let w = Float(s >> 8) / Float(1 << 24) - 0.5
+        b0 = 0.99765 * b0 + w * 0.0990460; b1 = 0.96300 * b1 + w * 0.2965164; b2 = 0.57000 * b2 + w * 1.0526913
+        return (b0 + b1 + b2 + w * 0.1848) * 0.25
+    }
+}
+
+/// Mean K-weighted (BS.1770) power of `x[from..<to]`.
+func kPower(_ x: [Float], from: Int, to: Int? = nil) -> Double {
+    let s1 = RenderState.shelfCoefs(lowShelf: false, freq: 1681.97445, gainDB: 4.0, slope: 1.0, sampleRate: 48000)
+    let s2 = RenderState.biquadFilter(lowPass: false, freq: 38.13547, q: 0.500327, sampleRate: 48000)
+    var z = [0.0, 0.0, 0.0, 0.0]
+    var sum = 0.0
+    let end = min(to ?? x.count, x.count)
+    for i in 0..<end {
+        let v = Double(x[i])
+        let y1 = s1[0] * v + z[0]; z[0] = s1[1] * v - s1[3] * y1 + z[1]; z[1] = s1[2] * v - s1[4] * y1
+        let y2 = s2[0] * y1 + z[2]; z[2] = s2[1] * y1 - s2[3] * y2 + z[3]; z[3] = s2[2] * y1 - s2[4] * y2
+        if i >= from { sum += y2 * y2 }
+    }
+    return sum / Double(max(1, end - from))
+}
+
+/// Single-bin DFT: (level dB re full-scale sine, phase degrees).
+func toneAt(_ x: ArraySlice<Float>, _ f: Double) -> (db: Double, ph: Double) {
+    var re = 0.0, im = 0.0
+    var k = 0
+    for v in x {
+        let w = 2 * Double.pi * f * Double(k) / 48000
+        re += Double(v) * cos(w); im -= Double(v) * sin(w); k += 1
+    }
+    let a = 2 * (re * re + im * im).squareRoot() / Double(max(1, x.count))
+    return (20 * log10(a + 1e-15), atan2(im, re) * 180 / Double.pi)
+}
 
 @main
 struct RenderTest {
@@ -349,12 +391,14 @@ struct RenderTest {
                     check(abs(on2k[k] - off2k[k]) < 0.3, String(format: "%@: 2 kHz on the %@ unchanged (%+.2f dB)", m, names[k], on2k[k] - off2k[k]))
                 }
             }
-            // Sub Assist (keepFrontBass: true): MacBook keeps full-range 50 Hz front bass while Spark boosts deep sub-bass!
+            // Sub Assist (keepFrontBass: true): MacBook keeps its bass (above its 55 Hz BW2 subsonic: 50 Hz ~-4 dB)
+            // while the Spark plays the deep sub-bass.
             do {
                 let off50 = levels(sine(50), mode: .surround, bassOn: false, keepFrontBass: true)
                 let assist50 = levels(sine(50), mode: .surround, bassOn: true, keepFrontBass: true)
-                check(abs(assist50[0] - off50[0]) < 1.5 && assist50[2] > off50[0] - 2.0,
-                      String(format: "Sub Assist (keepFrontBass): MacBook keeps 50 Hz (%+.1f dB), Spark plays sub (%+.1f dB vs Mac)", assist50[0] - off50[0], assist50[2] - off50[0]))
+                let d = assist50[0] - off50[0]
+                check(d > -5.5 && d < -2.5 && assist50[2] > off50[0] - 2.0,
+                      String(format: "Sub Assist (keepFrontBass): MacBook keeps 50 Hz (%+.1f dB, 55 Hz BW2 subsonic), Spark plays sub (%+.1f dB vs Mac)", d, assist50[2] - off50[0]))
             }
             // Timing: the bass lane lines up with the FRONT speakers (plus LR8 + 42 Hz BW4 group delay < 15 ms).
             for mode in [UpmixMode.stereo, .surround] {
@@ -496,7 +540,7 @@ struct RenderTest {
             let amb0 = stepOnset(l: ambL, r: ambR, rearDelayMs: 0)
             let amb20 = stepOnset(l: ambL, r: ambR, rearDelayMs: 20)
             let ambShiftMs = Double(amb20 - amb0) / 48.0
-            check(ambShiftMs > 6.5 && ambShiftMs < 9.5, String(format: "rear delay shifts rear ambience by %+.1f ms (capped at 8 ms in .cinema)", ambShiftMs))
+            check(ambShiftMs > 13.5 && ambShiftMs < 16.5, String(format: "rear delay shifts rear ambience by %+.1f ms (20 ms asked, capped at 15 ms)", ambShiftMs))
         }
 
         // Helper: user's exact 3-speaker asymmetric layout (MacBook ±15°, JBL Go 4 -150°, Spark MINI +120°).
@@ -805,8 +849,9 @@ struct RenderTest {
                        settings: st, sampleRate: 48000)
             let boostDB = 20 * log10(Double(asym.rearGain[2] / max(asym.rearGain[3], 1e-9)))
             let delayDiffMs = Double(asym.extraDelay[3] - asym.extraDelay[2]) / 48.0
-            check(abs(asym.rearGain[3] - 1.0) < 1e-5 && abs(boostDB - 1.8) < 0.15 && abs(delayDiffMs - 1.2) < 0.15,
-                  String(format: "asymmetric rear (-145/+115): +115°=%.4f (want 1.0), -145° boosted %+.2f dB (want +1.80), +115° delayed %+.2f ms (want +1.20)",
+            // Level compensation only: an extra 1.2 ms on the +115° rear pulled the rear phantom to the back-left.
+            check(abs(asym.rearGain[3] - 1.0) < 1e-5 && abs(boostDB - 1.8) < 0.15 && abs(delayDiffMs) < 0.01,
+                  String(format: "asymmetric rear (-145/+115): +115°=%.4f (want 1.0), -145° boosted %+.2f dB (want +1.80), +115° delayed %+.2f ms (want 0)",
                          asym.rearGain[3], boostDB, delayDiffMs))
         }
 
@@ -966,9 +1011,11 @@ struct RenderTest {
                          eMacL, eJBL, eMacR, eSpark))
         }
 
-        // 26. Globally-linked limiter spatial stability + Auto-Leveler EBU R128 relative gate & quiet-intro -> loud-drop guard.
+        // 26. Per-speaker limiter + Auto-Leveler EBU R128 relative gate & quiet-intro -> loud-drop guard.
         do {
-            // (a) Globally-linked limiter: Slot 0 (+12 dB) + Slot 1 (0 dB), loud 0.9 transient -> Slot 0/Slot 1 ratio stays +12.0 ± 0.5 dB!
+            // (a) Per-speaker limiter: Slot 0 (+12 dB) is limited to its ceiling; Slot 1 (0 dB, 0.9 peak, under its
+            //     ceiling) is NOT ducked by Slot 0's peaks (speakers play at different sync delays, so a shared
+            //     gain would land at the wrong moment in the music).
             var st = UpmixSettings(); st.mode = .stereo; st.bassToAll = false
             let lay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2),
                        SlotLayout(azimuth: -145, stereoPair: false, spread: 0, channels: 1)]
@@ -979,12 +1026,11 @@ struct RenderTest {
                 (i >= 10000 && i < 16000) ? Float(0.9 * sin(2 * Double.pi * 200 * Double(i) / 48000)) : 0
             }
             let outLim = rigLim.run(left: tr, right: tr, cycles: 50)
-            let e0 = energy(Array(outLim[0][0][12000..<15000]), from: 0)
             let e1 = energy(Array(outLim[1][0][12000..<15000]), from: 0)
-            let ratioDB = 10 * log10(e0 / max(e1, 1e-20))
+            let slot1DB = 10 * log10(e1 / 3000) - 20 * log10(0.9 / 2.0.squareRoot())
             let pk0 = outLim[0][0].map { abs($0) }.max() ?? 0
-            check(pk0 <= 0.946 && abs(ratioDB - 12.0) < 0.5,
-                  String(format: "globally-linked limiter: Slot0 peak=%.4f (<=0.944), Slot0/Slot1 ratio=%.2f dB (want 12.0 ± 0.5)", pk0, ratioDB))
+            check(pk0 <= 0.946 && abs(slot1DB) < 0.05,
+                  String(format: "per-speaker limiter: Slot0 peak=%.4f (<=0.944), Slot1 level %+.2f dB vs unlimited (want 0: not ducked by Slot0)", pk0, slot1DB))
 
             // (b) Quiet-intro (-28 LUFS, 4 s) -> loud-drop (-10 LUFS, 1 s): max boost <= +6.0 dB, drops < 0 dB within 0.5 s!
             let frontLay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2)]
@@ -1061,17 +1107,22 @@ struct RenderTest {
                   String(format: "auto-level EDM drop->6s breakdown->drop: drop=%+.2f dB, spread=%.3f dB (<0.5)",
                          gainDrop1, edmSpread))
 
-            // (c) Track-change with real 0.5 s silence gap (-10 LUFS -> 0.5 s silence -> -22 LUFS): locks within 2.0 s!
-            var rigGap = Rig(slots: frontLay, settings: st)
-            rigGap.rs.setAutoLevel(on: true, targetLUFS: -16.0)
-            _ = rigGap.run(left: dropSig, right: dropSig, cycles: 280) // 3.0 s
+            // (c) -10 LUFS -> silence gap -> -22 LUFS. A 0.5 s gap may be a stop-time break inside a song: the quick
+            //     lock may rise at most 3 dB over the pre-gap gain. A 3.5 s gap is a track change: full quick lock.
             let silence = [Float](repeating: 0, count: 48000)
-            _ = rigGap.run(left: silence, right: silence, cycles: 47) // 0.50 s silence gap
-            _ = rigGap.run(left: brkSig, right: brkSig, cycles: 188) // 2.0 s quiet track
-            let gainAfterGap = rigGap.rs.autoLevelGainDB
-            check(gainAfterGap > 4.0,
-                  String(format: "auto-level 0.5s gap track-change (-10 -> -22 LUFS): +2.0s=%+.2f dB (want >+4.0)",
-                         gainAfterGap))
+            func gapRun(_ gapCycles: Int) -> (pre: Float, after: Float) {
+                var rigGap = Rig(slots: frontLay, settings: st)
+                rigGap.rs.setAutoLevel(on: true, targetLUFS: -16.0)
+                _ = rigGap.run(left: dropSig, right: dropSig, cycles: 280) // 3.0 s
+                let pre = rigGap.rs.autoLevelGainDB
+                _ = rigGap.run(left: silence, right: silence, cycles: gapCycles)
+                _ = rigGap.run(left: brkSig, right: brkSig, cycles: 188) // 2.0 s quiet track
+                return (pre, rigGap.rs.autoLevelGainDB)
+            }
+            let short = gapRun(47), long = gapRun(330)
+            check(short.after - short.pre > 2.0 && short.after - short.pre < 3.1 && long.after > 4.0,
+                  String(format: "auto-level gap -> quiet (-10 -> -22 LUFS): 0.5 s gap rises %+.2f dB (want +2..+3 cap), 3.5 s gap locks to %+.2f dB (want > +4)",
+                         short.after - short.pre, long.after))
         }
 
         // 28. Bass loud, treble matched: the bass lane on the bass speaker ignores that speaker's level-matching gain.
@@ -1217,6 +1268,344 @@ struct RenderTest {
             let back = rig.run(left: silent, right: silent, cycles: 2)
             let stale = back[1][0].map { abs($0) }.max() ?? 0
             check(stale == 0, String(format: "re-activated slot after A/B bypass: no stale audio (peak %.2e)", stale))
+        }
+
+
+        // 35. A/B level match: Stereo (clean), the 3D presets and Original play at the same loudness
+        //     (K-weighted power summed over the speakers, typical correlated stereo music), and switching the
+        //     master EQ on doesn't drop the level (the leveler measures after the EQ, offset fed forward).
+        do {
+            let len = 12 * 48000
+            let c = pinkNoise(len, seed: 1), dL = pinkNoise(len, seed: 7), dR = pinkNoise(len, seed: 9)
+            let L = (0..<len).map { 0.8 * c[$0] + 0.5 * dL[$0] }, R = (0..<len).map { 0.8 * c[$0] + 0.5 * dR[$0] }
+            func modePower(_ mode: UpmixMode, _ preset: UpmixPreset, original: Bool) -> Double {
+                var st = UpmixSettings(); st.mode = mode; st.bassToAll = false
+                var rig = Rig(slots: asymLayout, settings: st)
+                rig.rs.levelMatchModes = true
+                rig.rs.upmixPreset = preset
+                rig.rs.setMasterEQ(EQSettings(), sampleRate: 48000)        // "Warm & open", -5 dB preamp
+                rig.rs.setAutoLevel(on: true, targetLUFS: -16)
+                rig.rs.setBassManagement(on: true, slot: 2, crossoverHz: 85, levelDB: 0, sampleRate: 48000)
+                if original { rig.rs.bypassToBuiltInSlot = 0 }
+                let out = rig.run(left: L, right: R, cycles: len / 512)
+                let from = 8 * 48000
+                return 10 * log10(kPower(out[0][0], from: from) + kPower(out[0][1], from: from)
+                                  + kPower(out[1][0], from: from) + kPower(out[2][0], from: from))
+            }
+            let ref = modePower(.surround, .balanced, original: false)
+            var worst = 0.0
+            var line = ""
+            for (name, mode, preset, orig) in [("Music", UpmixMode.surround, UpmixPreset.music, false),
+                                               ("Cinema", .surround, .cinema, false),
+                                               ("Stereo", .stereo, .balanced, false),
+                                               ("Original", .surround, .balanced, true)] {
+                let d = modePower(mode, preset, original: orig) - ref
+                worst = max(worst, abs(d))
+                line += String(format: " %@ %+.2f", name, d)
+            }
+            check(worst < 0.5, "A/B level match vs 3D Balanced (dB):" + line + " (want all within 0.5 dB; was Stereo +1.8, Original +2.7)")
+
+            // EQ switched on mid-song with the leveler on: the vocal band must not drop (was -5.3 dB).
+            let st = { () -> UpmixSettings in var u = UpmixSettings(); u.mode = .stereo; u.bassToAll = false; return u }()
+            var rig = Rig(slots: [SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2)], settings: st)
+            var eqOff = EQSettings(); eqOff.on = false
+            rig.rs.setMasterEQ(eqOff, sampleRate: 48000)
+            rig.rs.setAutoLevel(on: true, targetLUFS: -16)
+            let before = rig.run(left: L, right: R, cycles: 1000)[0][0]
+            rig.rs.setMasterEQ(EQSettings(), sampleRate: 48000)
+            let after = rig.run(left: L, right: R, cycles: 100)[0][0]
+            let b1k = toneAt(before[(before.count - 24000)...], 1000).db, a1k = toneAt(after[4800..<28800], 1000).db
+            let bK = 10 * log10(kPower(before, from: before.count - 24000)), aK = 10 * log10(kPower(after, from: 4800, to: 28800))
+            check(abs(aK - bK) < 1.0,
+                  String(format: "EQ switched on (leveler on): loudness %+.2f dB at the switch (want |loudness| < 1 dB; was about -5 dB); 1 kHz moves %+.2f dB (EQ curve shape)", aK - bK, a1k - b1k))
+        }
+
+        // 36. Original (A/B bypass) plays at the processed path's delayed point and crossfades without a click.
+        do {
+            var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+            let lay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2),
+                       SlotLayout(azimuth: -145, stereoPair: false, spread: 0, channels: 1)]
+            func clickAt(_ original: Bool) -> Int {
+                var rig = Rig(slots: lay, settings: st, delays: [9600, 0])            // MacBook waits 200 ms for Bluetooth
+                rig.rs.bypassToBuiltInSlot = original ? 0 : -1
+                var x = [Float](repeating: 0, count: 48000 * 2)
+                x[48000] = 0.5
+                let y = rig.run(left: x, right: x, cycles: 180)[0][0]
+                return y.indices.max { abs(y[$0]) < abs(y[$1]) }!
+            }
+            let proc = clickAt(false), orig = clickAt(true)
+            check(proc == orig && proc == 48000 + 9600 + 240,
+                  String(format: "Original plays time-aligned with the processed path: click at %+.1f ms vs %+.1f ms (was 200 ms early)",
+                         Double(orig - 48000) / 48, Double(proc - 48000) / 48))
+            // Switch to Original and back on a 440 Hz tone: no step larger than ~2x the tone's own slope.
+            var rig = Rig(slots: lay, settings: st, delays: [9600, 0])
+            let sine = (0..<48000).map { Float(0.3 * sin(2 * Double.pi * 440 * Double($0) / 48000)) }
+            var y = rig.run(left: sine, right: sine, cycles: 60)[0][0]
+            rig.rs.bypassToBuiltInSlot = 0
+            // keep feeding from the rig directly: run() would restart the file
+            var maxStep: Float = 0
+            func feed(_ cycles: Int) {
+                for _ in 0..<cycles {
+                    rig.rs.render(UnsafePointer(rig.inABL.unsafePointer), rig.outABL.unsafeMutablePointer)
+                    for i in 0..<512 { y.append(rig.bufs[0][i * 2]) }
+                }
+            }
+            feed(40)
+            rig.rs.bypassToBuiltInSlot = -1
+            feed(40)
+            for i in (60 * 512)..<y.count { maxStep = max(maxStep, abs(y[i] - y[i - 1])) }
+            let slope = Float(2 * Double.pi * 440 / 48000) * (y[(40 * 512)..<(60 * 512)].map { abs($0) }.max() ?? 0)
+            check(maxStep < 2.0 * slope,
+                  String(format: "A/B switch crossfades (15 ms equal-power): max step %.4f vs tone slope %.4f (was a 200 ms jump)", maxStep, slope))
+        }
+
+        // 37. Rear precedence delay: the 12 ms default applies in every 3D preset and in Stereo (clean).
+        do {
+            let lay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2),
+                       SlotLayout(azimuth: -145, stereoPair: false, spread: 0, channels: 1)]
+            let nL = pinkNoise(48000, seed: 21).map { $0 * 3 }, z = [Float](repeating: 0, count: 48000)
+            var line = ""
+            var ok = true
+            for (name, mode, preset) in [("Music", UpmixMode.surround, UpmixPreset.music), ("Balanced", .surround, .balanced),
+                                         ("Cinema", .surround, .cinema), ("Stereo", .stereo, .balanced)] {
+                var st = UpmixSettings(); st.mode = mode; st.bassToAll = false    // rearDelayMs default 12
+                var rig = Rig(slots: lay, settings: st)
+                rig.rs.upmixPreset = preset
+                let o = rig.run(left: nL, right: z, cycles: 80)
+                let a = Array(o[0][0][24000..<36000]), b = Array(o[1][0][24000..<36000])
+                var best = 0.0, lag = 0
+                for l in 0...900 {
+                    var acc = 0.0
+                    for i in 0..<(a.count - 900) { acc += Double(a[i]) * Double(b[i + l]) }
+                    if abs(acc) > abs(best) { best = acc; lag = l }
+                }
+                let ms = Double(lag) / 48
+                if abs(ms - 12) > 0.1 { ok = false }
+                line += String(format: " %@ %.2f", name, ms)
+            }
+            check(ok, "rear speaker lags the front by (ms):" + line + " (want 12 everywhere; was 3/5/8 and 0 in Stereo)")
+        }
+
+        // 38. Bass-speaker room EQ reaches the bass lane (cut-only, below crossover x 1.3).
+        do {
+            let lay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2),
+                       SlotLayout(azimuth: 115, stereoPair: false, spread: 0, channels: 1)]
+            func spark60(_ bands: [(freq: Double, q: Double, gainDB: Double)]) -> Double {
+                var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+                var rig = Rig(slots: lay, settings: st)
+                rig.rs.setBassManagement(on: true, slot: 1, crossoverHz: 85, levelDB: 0, virtualBass: 0, sampleRate: 48000)
+                if !bands.isEmpty { rig.rs.setToneFilters(slot: 1, bands: bands, sampleRate: 48000) }
+                let s60 = (0..<48000).map { Float(0.1 * sin(2 * Double.pi * 60 * Double($0) / 48000)) }
+                let y = rig.run(left: s60, right: s60, cycles: 140)[1][0]
+                return toneAt(y[(y.count - 48000)...], 60).db
+            }
+            let flat = spark60([]), cut = spark60([(60, 4, -10)]), boost = spark60([(60, 4, 6)])
+            // The boost only reaches the speaker's own (high-passed) surround feed, never the bass lane.
+            check(abs((cut - flat) + 10) < 1.0 && abs(boost - flat) < 1.0,
+                  String(format: "bass-lane room EQ: -10 dB cut at 60 Hz -> %+.2f dB on the bass speaker (was +0.5), +6 dB boost kept out of the lane (%+.2f dB)",
+                         cut - flat, boost - flat))
+        }
+
+        // 39. Sub assist: the front runs through the crossover all-pass + 55 Hz BW2, phase-coherent with the bass lane.
+        do {
+            let lay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2),
+                       SlotLayout(azimuth: 115, stereoPair: false, spread: 0, channels: 1)]
+            func run(_ x: [Float]) -> [[[Float]]] {
+                var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+                var rig = Rig(slots: lay, settings: st)
+                rig.rs.setBassManagement(on: true, slot: 1, crossoverHz: 85, levelDB: 0, virtualBass: 0, keepFrontBass: true, sampleRate: 48000)
+                return rig.run(left: x, right: x, cycles: x.count / 512)
+            }
+            var worst = 0.0, line = ""
+            for f in [60.0, 85, 100] {
+                let x = (0..<(192 * 512)).map { Float(0.1 * sin(2 * Double.pi * f * Double($0) / 48000)) }
+                let o = run(x)
+                let m = toneAt(o[0][0][48000..<96000], f), k = toneAt(o[1][0][48000..<96000], f)
+                var d = k.ph - m.ph
+                while d > 180 { d -= 360 }
+                while d < -180 { d += 360 }
+                worst = max(worst, abs(d))
+                line += String(format: " %.0f Hz %+.0f°", f, d)
+            }
+            var kick = [Float](repeating: 0, count: 4 * 48000)
+            for i in kick.indices {
+                let t = Double(i) / 48000, bt = t.truncatingRemainder(dividingBy: 0.5)
+                kick[i] = Float(0.9 * sin(2 * Double.pi * (50 * bt + 2.1 * (1 - exp(-bt / 0.03)))) * exp(-bt / 0.18))
+            }
+            let pk = run(kick)[0][0][48000...].map { abs($0) }.max() ?? 0
+            check(worst < 40 && pk < 0.85,
+                  String(format: "Sub assist bass speaker vs MacBook phase:%@ (want < 40°; was +124/-17/-100), MacBook kick peak %.2f (was 0.94)", line, pk))
+        }
+
+        // 40. Per-speaker limiter, in content time: a hot kick on the bass speaker no longer ducks the MacBook
+        //     200 ms early (the MacBook waits 200 ms for Bluetooth).
+        do {
+            let lay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 20, channels: 2),
+                       SlotLayout(azimuth: -145, stereoPair: false, spread: 0, channels: 1),
+                       SlotLayout(azimuth: 115, stereoPair: false, spread: 0, channels: 1)]
+            let len = 5 * 48000
+            var x = [Float](repeating: 0, count: len)
+            for i in 0..<len {
+                let t = Double(i) / 48000, bt = t.truncatingRemainder(dividingBy: 0.5)
+                x[i] = Float(0.9 * sin(2 * Double.pi * 50 * bt) * exp(-bt / 0.15) + 0.1 * sin(2 * Double.pi * 1000 * t))
+            }
+            func macOut(_ sig: [Float]) -> [Float] {
+                var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+                var rig = Rig(slots: lay, settings: st, delays: [9600, 0, 0])
+                rig.rs.slotIsBluetooth[1] = true; rig.rs.slotIsBluetooth[2] = true
+                rig.rs.setBassManagement(on: true, slot: 2, crossoverHz: 85, levelDB: 8, virtualBass: 0, sampleRate: 48000)
+                return rig.run(left: sig, right: sig, cycles: len / 512)[0][0]
+            }
+            let hi = macOut(x), lo = macOut(x.map { $0 * 0.1 })
+            // Mac gain (dB) in 2.5 ms windows over music time 2.70-2.97 s, i.e. the 200 ms before the kick at 3.0 s.
+            let off = 9600 + 240
+            var worstEarly = 0.0
+            for k in 0..<108 {
+                let a = Int(2.70 * 48000) + k * 120 + off
+                var e1 = 0.0, e0 = 0.0
+                for i in a..<(a + 120) { e1 += Double(hi[i] * hi[i]); e0 += Double(lo[i] * lo[i]) * 100 }
+                worstEarly = min(worstEarly, 10 * log10(e1 / max(e0, 1e-30)))
+            }
+            check(worstEarly > -0.2, String(format: "bass-speaker kicks don't duck the MacBook ahead of the beat: %+.2f dB in the 200 ms before a kick (was -2.8 dB)", worstEarly))
+        }
+
+        // 41. Virtual bass: Chebyshev T3 gives a real 3rd harmonic, and the harmonics sit ~12-15 dB under the programme.
+        do {
+            let lay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2),
+                       SlotLayout(azimuth: 115, stereoPair: false, spread: 0, channels: 1)]
+            let len = 6 * 48000
+            let pk = pinkNoise(len, seed: 5)
+            let x = (0..<len).map { 0.35 * Float(sin(2 * Double.pi * 45 * Double($0) / 48000)) + pk[$0] * 0.25 }
+            func mac(_ vb: Double) -> [Float] {
+                var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+                var rig = Rig(slots: lay, settings: st)
+                rig.rs.setBassManagement(on: true, slot: 1, crossoverHz: 85, levelDB: 0, virtualBass: vb, sampleRate: 48000)
+                return rig.run(left: x, right: x, cycles: len / 512)[0][0]
+            }
+            let withVB = mac(0.35), noVB = mac(0)
+            let a = len - 3 * 48000
+            let d = zip(withVB, noVB).map { $0 - $1 }
+            let h2 = toneAt(d[a...], 90).db, h3 = toneAt(d[a...], 135).db
+            let underDB = 10 * log10(energy(d, from: a) / max(energy(noVB, from: a), 1e-30))
+            check(abs(h3 - h2) < 6 && underDB > -15 && underDB < -11,
+                  String(format: "virtual bass on a 45 Hz 808: H2 %.1f / H3 %.1f dB (want within 6 dB; H3 was ~25 dB down), harmonics %.1f dB under the programme (want -15..-11; was -26)",
+                         h2, h3, underDB))
+        }
+
+        // 42. Auto-leveler trajectories on dynamic music (MacBook + 2 Bluetooth speakers, 3D, EQ and bass on).
+        do {
+            func drums(_ len: Int, bpm: Double, kick: Float, snare: Float, bass: Float, vocal: Float, hat: Float,
+                       seed: UInt32, swing: Bool = false) -> ([Float], [Float]) {
+                var s = seed
+                func rnd() -> Float { s = s &* 1664525 &+ 1013904223; return Float(s >> 8) / Float(1 << 24) * 2 - 1 }
+                var l = [Float](repeating: 0, count: len), r = l
+                let beat = 60 / bpm
+                for i in 0..<len {
+                    let t = Double(i) / 48000, bt = t.truncatingRemainder(dividingBy: beat), bi = Int(t / beat)
+                    var x: Float = 0
+                    if !swing || bi % 2 == 0 { x += kick * Float(sin(2 * Double.pi * (50 * bt + 2.1 * (1 - exp(-bt / 0.03)))) * exp(-bt / 0.18)) }
+                    if bi % 2 == 1 { x += snare * rnd() * Float(exp(-bt / 0.07)) + snare * 0.5 * Float(sin(2 * Double.pi * 190 * bt) * exp(-bt / 0.05)) }
+                    let hv = hat * rnd() * Float(exp(-t.truncatingRemainder(dividingBy: beat / 2) / 0.02))
+                    let bf = Int(t / (beat * 4)) % 2 == 0 ? 55.0 : 73.4
+                    let bv = bass * Float(sin(2 * Double.pi * bf * t) * (0.6 + 0.4 * exp(-bt / 0.25)))
+                    var v = 0.0
+                    for k in 1...8 { v += sin(2 * Double.pi * Double(k) * 220 * t * (1 + 0.004 * sin(2 * Double.pi * 5 * t))) / Double(k) }
+                    let vo = vocal * Float(v) * 0.3
+                    l[i] = x + bv + hv * 0.7 + vo; r[i] = x + bv + hv + vo
+                }
+                return (l, r)
+            }
+            func lufs(_ l: [Float], _ r: [Float], _ t0: Double, _ t1: Double) -> Double {
+                let a = Int(t0 * 48000), b = Int(t1 * 48000)
+                return -0.691 + 10 * log10(kPower(Array(l[a..<b]), from: 0) + kPower(Array(r[a..<b]), from: 0) + 1e-20)
+            }
+            func scale(_ l: inout [Float], _ r: inout [Float], by db: Double) {
+                let g = Float(pow(10, db / 20))
+                for i in l.indices { l[i] = max(-0.98, min(0.98, l[i] * g)); r[i] = max(-0.98, min(0.98, r[i] * g)) }
+            }
+            let lay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2),
+                       SlotLayout(azimuth: -145, stereoPair: false, spread: 0, channels: 2),
+                       SlotLayout(azimuth: 115, stereoPair: false, spread: 0, channels: 2)]
+            let D = 9600 + 240                                     // MacBook waits 200 ms for Bluetooth
+            func level(_ l: [Float], _ r: [Float]) -> (out: [Float], gain: [Float]) {
+                var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+                var rig = Rig(slots: lay, settings: st, delays: [9600, 0, 720])
+                rig.rs.slotIsBluetooth[1] = true; rig.rs.slotIsBluetooth[2] = true
+                rig.rs.masterTarget = Float(pow(10, -3.0 / 20))
+                rig.rs.setBassManagement(on: true, slot: 2, crossoverHz: 85, levelDB: 0, virtualBass: 0.35, keepFrontBass: true, sampleRate: 48000)
+                rig.rs.setMasterEQ(EQSettings(), sampleRate: 48000)
+                rig.rs.setAutoLevel(on: true, targetLUFS: -16)
+                rig.rs.setFile(left: l, right: r)
+                rig.rs.source = .file
+                var out: [Float] = [], gain: [Float] = []
+                out.reserveCapacity(l.count)
+                for _ in 0..<(l.count / 512) {
+                    rig.rs.render(UnsafePointer(rig.inABL.unsafePointer), rig.outABL.unsafeMutablePointer)
+                    for i in 0..<512 { out.append(rig.bufs[0][i * 2]) }
+                    gain.append(rig.rs.autoLevelGainDB)
+                }
+                return (out, gain)
+            }
+            func g(_ tr: [Float], _ t: Double) -> Double { Double(tr[min(tr.count - 1, Int(t * 48000 / 512))]) }
+            func seg(_ y: [Float], _ t0: Double, _ t1: Double) -> Double {
+                let a = Int(t0 * 48000) + D, b = Int(t1 * 48000) + D
+                return 10 * log10(energy(Array(y[a..<b]), from: 0) / Double(b - a) + 1e-20)
+            }
+            // (a) Pop: verse 20 s / chorus 15 s (+4 dB) at -10 LUFS. The chorus keeps its lift.
+            do {
+                let len = 72 * 48000
+                let pa = pinkNoise(len, seed: 3), pb = pinkNoise(len, seed: 4)
+                var l = [Float](repeating: 0, count: len), r = l
+                for i in 0..<len {
+                    let gg: Float = (Double(i) / 48000).truncatingRemainder(dividingBy: 35) >= 20 ? 1.0 : 0.63
+                    l[i] = (pa[i] * 0.8 + pb[i] * 0.5) * gg; r[i] = (pa[i] * 0.8 - pb[i] * 0.5) * gg
+                }
+                scale(&l, &r, by: -10 - lufs(l, r, 0, 70))
+                let res = level(l, r)
+                let sag = seg(res.out, 68.5, 70) - seg(res.out, 55.2, 56.5)
+                check(sag > -1.9, String(format: "leveler, pop chorus: sags %+.2f dB over 13 s (was -2.4; want > -1.9)", sag))
+            }
+            // (b) EDM: drop 20 s / breakdown 30 s (-7.4 LU) / drop 15 s at -9 LUFS.
+            do {
+                let len = 65 * 48000
+                var (l, r) = drums(len, bpm: 124, kick: 0.9, snare: 0.5, bass: 0.35, vocal: 0.25, hat: 0.2, seed: 5)
+                let (bl, br) = drums(len, bpm: 124, kick: 0, snare: 0, bass: 0.2, vocal: 0.3, hat: 0.1, seed: 6)
+                for i in Int(20 * 48000)..<Int(50 * 48000) { l[i] = bl[i] * 0.9; r[i] = br[i] * 0.9 }
+                scale(&l, &r, by: -9 - lufs(l, r, 0, 65))
+                let res = level(l, r)
+                let creep = g(res.gain, 49.9) - g(res.gain, 22)
+                let sag = seg(res.out, 59, 60.5) - seg(res.out, 50.2, 51.5)
+                check(creep < 1.5 && sag > -1.0,
+                      String(format: "leveler, EDM: breakdown creeps %+.2f dB over 28 s (was +5.2), drop sags %+.2f dB over 10 s (was -4.2)", creep, sag))
+            }
+            // (c) 0.6 s stop: loud chorus -> silence -> quiet verse (-11 LU) -> chorus again at 35 s.
+            do {
+                let len = 45 * 48000
+                var (l, r) = drums(len, bpm: 120, kick: 0.9, snare: 0.5, bass: 0.35, vocal: 0.25, hat: 0.2, seed: 5)
+                let (vl, vr) = drums(len, bpm: 120, kick: 0, snare: 0, bass: 0.2, vocal: 0.3, hat: 0.05, seed: 6)
+                for i in Int(20 * 48000)..<Int(35 * 48000) {
+                    let t = Double(i) / 48000
+                    if t < 20.6 { l[i] = 0; r[i] = 0 } else { l[i] = vl[i] * 0.65; r[i] = vr[i] * 0.65 }
+                }
+                scale(&l, &r, by: -9 - lufs(l, r, 0, 20))
+                let res = level(l, r)
+                let pre = g(res.gain, 19.9)
+                let verseRise = g(res.gain, 22.6) - pre
+                let back = g(res.gain, 38) - pre
+                check(verseRise < 3.1 && back < 1.5,
+                      String(format: "leveler, 0.6 s stop: quiet verse rises %+.2f dB in 2 s (was +10), chorus %+.2f dB over its old gain 3 s after it returns (was +6.3)", verseRise, back))
+            }
+            // (d) Quiet, peaky jazz at -23 LUFS (swing kick, loud snare): keeps its boost instead of ratcheting down.
+            do {
+                let len = 50 * 48000
+                var (l, r) = drums(len, bpm: 140, kick: 0.15, snare: 0.9, bass: 0.18, vocal: 0.05, hat: 0.25, seed: 9, swing: true)
+                scale(&l, &r, by: -23 - lufs(l, r, 0, 50))
+                let res = level(l, r)
+                var drops = 0
+                for k in 1..<res.gain.count where res.gain[k - 1] - res.gain[k] > 0.05 { drops += 1 }
+                check(g(res.gain, 45) > 4.0 && drops == 0,
+                      String(format: "leveler, quiet jazz: %+.2f dB boost after 45 s, %d single-block down-steps (was 0.0 dB, 32 ratchet steps)", g(res.gain, 45), drops))
+            }
         }
 
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")

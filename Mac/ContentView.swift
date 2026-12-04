@@ -257,7 +257,7 @@ struct TransportBar: ToolbarContent {
             }
             .pickerStyle(.segmented)
             .frame(width: 184)
-            .help("Instantly compare 3D Surround, Clean Stereo, and Original raw built-in speakers")
+            .help("Compare 3D Surround, Stereo, and Original (the Mac's own speakers alone, without the upmix, Room EQ or the other speakers). All modes are level-matched, so the comparison is fair.")
 
             // Profile switcher
             Menu {
@@ -493,11 +493,21 @@ struct SpeakerRow: View {
                                     .help("Fine-tune 1 ms at a time")
                                 Text(String(format: "%+.0f ms", c.trimMs)).monospacedDigit().frame(width: 56, alignment: .trailing)
                             }
-                            labeled("Bass") {
-                                Slider(value: config.bassDB, in: -12...12, step: 0.5)
-                                Text(String(format: "%+.0f dB", c.bassDB)).monospacedDigit().frame(width: 48, alignment: .trailing)
+                            if model.isBassSpeaker(device.uid) {
+                                labeled("Bass") {
+                                    Slider(value: Binding(get: { model.bass.levelDB },
+                                                          set: { model.setSlotBass(device.uid, $0) }),
+                                           in: -12...12, step: 0.5)
+                                    Text(String(format: "%+.1f dB", model.bass.levelDB)).monospacedDigit().frame(width: 48, alignment: .trailing)
+                                }
+                                .help("This is the bass speaker: this sets the level of the deep bass it plays for everyone (the same control as Bass level in Calibration).")
+                            } else {
+                                labeled("Bass") {
+                                    Slider(value: config.bassDB, in: AppModel.slotBassRange, step: 0.5)
+                                    Text(String(format: "%+.0f dB", c.bassDB)).monospacedDigit().frame(width: 48, alignment: .trailing)
+                                }
+                                .help("This speaker's low end below ~250 Hz (±6 dB). Turn it down if the speaker sounds boomy or boxy, up if it sounds thin.")
                             }
-                            .help("This speaker's low end below ~250 Hz. Turn it down if the speaker sounds boomy or boxy, up if it sounds thin.")
                         }
                         HStack(spacing: 12) {
                             Text("Delay applied: ")

@@ -45,6 +45,13 @@ struct UpmixLayout {
     /// Clean stereo mode: how much L and R each virtual speaker plays (full level, no FFT).
     let stereoL: UnsafeMutablePointer<Float>
     let stereoR: UnsafeMutablePointer<Float>
+    /// Static A/B level match: expected output power (sum over speakers) of typical stereo music
+    /// (pink, L/R correlation 0.7) in 3D Balanced, and the makeup gains that bring Stereo (clean),
+    /// 3D Music and 3D Cinema to that same level. Original's makeup is derived from `powBalanced`.
+    var powBalanced: Float = 1
+    var makeupStereo: Float = 1
+    var makeupMusic: Float = 1
+    var makeupCinema: Float = 1
 
     static func allocate() -> UpmixLayout {
         let mv = UpmixLayout.maxVirtual
@@ -278,7 +285,8 @@ struct UpmixLayout {
         }
         let wl = sideWeights(true), wr = sideWeights(false)
         // Rear/side surround gains normalized to unity (100% = 1.0, 200% = 2.0) with additive
-        // asymmetric pinna boost (+1.80 dB on -145° over +115°) and +1.21 ms precedence delay on +115°.
+        // asymmetric pinna boost (+1.80 dB on -145° over +115°). No extra delay between the rears:
+        // arrival-time sync already aligns them, and a 1.2 ms lead pulled the rear phantom to the back-left.
         let rearPresence = Float(settings.surroundLevel)
         let rearLeftIdx = (0..<n).filter { az[$0] <= -65 && az[$0] > -165 }
         let rearRightIdx = (0..<n).filter { az[$0] >= 65 && az[$0] < 165 }
@@ -287,17 +295,15 @@ struct UpmixLayout {
         let normRR = rearRightIdx.isEmpty ? Float(0) : rearPresence / Float(rearRightIdx.count).squareRoot()
         let normRB = rearBackIdx.isEmpty ? Float(0) : rearPresence / Float(rearBackIdx.count).squareRoot()
 
-        // Asymmetric rear angle pinna & precedence compensation:
-        // Closer-to-side rear (+115°) stays at 0 dB (1.0x) with +1.2 ms Haas precedence delay;
-        // deeper rear (-145°) gets boosted (+1.80 dB) so both rears sound equally loud & spacious.
+        // Asymmetric rear angle pinna compensation (level only):
+        // closer-to-side rear (+115°) stays at 0 dB (1.0x); deeper rear (-145°) gets boosted (+1.80 dB)
+        // so both rears sound equally loud. `asymDelay` stays 0 (kept in the layout for the delay maths).
         var minRearAz: Double = 0
-        var meanRearAz: Double = 0
         let hasAsymPair = !rearLeftIdx.isEmpty && !rearRightIdx.isEmpty
         if hasAsymPair {
             let meanL = rearLeftIdx.reduce(0.0) { $0 + abs(az[$1]) } / Double(rearLeftIdx.count)
             let meanR = rearRightIdx.reduce(0.0) { $0 + abs(az[$1]) } / Double(rearRightIdx.count)
             minRearAz = min(meanL, meanR)
-            meanRearAz = 0.5 * (meanL + meanR)
         }
 
         for v in 0..<n {
@@ -305,12 +311,11 @@ struct UpmixLayout {
             ambR[v] = Float(wr.allSatisfy({ $0 == 0 }) ? wl[v] : wr[v])
             isRear[v] = abs(az[v]) >= 65
             let baseRearDelayMs = abs(az[v]) >= 95 ? settings.rearDelayMs : 0
-            var asymDelayMs = 0.0
+            let asymDelayMs = 0.0
             var asymGain: Float = 1.0
             if hasAsymPair && abs(az[v]) >= 65 && abs(az[v]) < 165 {
                 let db = max(0.0, min(3.0, (abs(az[v]) - minRearAz) * 0.06))
                 asymGain = Float(pow(10.0, db / 20.0))
-                asymDelayMs = max(0.0, min(3.0, (meanRearAz - abs(az[v])) * 0.08))
             }
             asymDelay[v] = Int32((asymDelayMs / 1000.0 * sampleRate).rounded())
             extraDelay[v] = Int32(((baseRearDelayMs + asymDelayMs) / 1000.0 * sampleRate).rounded())
@@ -344,6 +349,59 @@ struct UpmixLayout {
             stereoL[v] = Float(cos(th))
             stereoR[v] = Float(sin(th))
         }
+
+        // Static per-mode loudness: power of each speaker's feed for pink-spectrum stereo music with
+        // L/R correlation 0.7 (sigma^2 = 1 per channel). Fronts play stereoL/R in every mode; in 3D the
+        // rears play the preset's matrix through the 90 Hz rear HPF (and Cinema's 11 kHz softener).
+        let rho = 0.7
+        func lr(_ a: Double, _ b: Double) -> Double { a * a + b * b + 2 * rho * a * b }    // power of a·L + b·R
+        var hpFrac = 0.0, lpFrac = 0.0
+        do {
+            var c = [Double](repeating: 0, count: 5)
+            c.withUnsafeMutableBufferPointer { RenderState.butterworth(lowPass: false, freq: 90, sampleRate: sampleRate, into: $0.baseAddress!) }
+            let aLP = 1.0 - exp(-2.0 * Double.pi * 11000.0 / sampleRate)
+            let pts = 120
+            var cnt = 0.0
+            for k in 0..<pts {
+                let f = 20 * pow(1000, Double(k) / Double(pts - 1))
+                if f >= sampleRate * 0.45 { break }
+                let h = RenderState.biquadPowerGain(c, freq: f, sampleRate: sampleRate)
+                let w = 2 * Double.pi * f / sampleRate
+                let lp = aLP * aLP / (1 - 2 * (1 - aLP) * cos(w) + (1 - aLP) * (1 - aLP))
+                hpFrac += h
+                lpFrac += h * lp
+                cnt += 1
+            }
+            hpFrac /= max(1, cnt); lpFrac /= max(1, cnt)
+        }
+        let panoMix = max(0.0, min(1.0, (settings.stageWidth - 60) / 60))
+        let wide = (1 - rho) / 2
+        let backGate = max(panoMix * 0.55, max(0, min(1, (wide - 0.35) / 0.35)))
+        var pStereo = 0.0, pFront = 0.0, pBack = 0.0
+        var pBal = 0.0, pMus = 0.0, pCin = 0.0
+        for v in 0..<n {
+            let sl = Double(stereoL[v]), sr = Double(stereoR[v])
+            let pst = lr(sl, sr)
+            pStereo += pst
+            if !isRear[v] { pFront += pst; continue }
+            let rg2 = Double(rearGain[v]) * Double(rearGain[v])
+            if abs(az[v]) >= 165 {
+                pBack += rg2 * (1 - rho) * (backGate * 1.8) * (backGate * 1.8) * lpFrac
+            } else {
+                pBal += rg2 * 1.15 * 1.15 * lr(0.64, -0.36) * hpFrac
+                pMus += rg2 * lr(0.75, -0.25) * hpFrac
+                pCin += rg2 * 1.2 * 1.2 * lr(0.54, -0.46) * lpFrac
+            }
+        }
+        let refP = pFront + pBack + pBal
+        func makeup(_ p: Double) -> Float {
+            guard p > 1e-9, refP > 1e-9 else { return 1 }
+            return Float(max(0.5011872, min(1.4125375, (refP / p).squareRoot())))   // -6 ... +3 dB
+        }
+        powBalanced = Float(max(refP, 1e-9))
+        makeupStereo = makeup(pStereo)
+        makeupMusic = makeup(pFront + pBack + pMus)
+        makeupCinema = makeup(pFront + pBack + pCin)
         count = n
     }
 }
@@ -384,6 +442,21 @@ final class RenderState {
     /// Pre-EQ / pre-upmix raw stereo copy for instant A/B Original bypass (`bypassToBuiltInSlot`).
     private let rawL = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxFrames)
     private let rawR = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxFrames)
+    /// The Original (bypass) stereo on the same time base as `vring`, so it is read at the same delayed
+    /// point as the processed path (now - latency - slot delay) and switching never skips or repeats audio.
+    private let rawRingL = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.ringSize)
+    private let rawRingR = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.ringSize)
+    /// Master-EQ loudness applied to the Original copy (so EQ on/off doesn't change the A/B level).
+    private var rawEqGainCur: Float = 1
+    /// A/B crossfade: 0 = processed, 1 = Original; the slot the Original plays on while fading.
+    private var bypassMixCur: Float = 0
+    private var bypassActiveSlot: Int32 = -1
+    private var bpX0: Float = 0, bpX1: Float = 0
+    /// Per-mode level-match makeup (processed path / Original), smoothed over ~20 ms; per-block ramps.
+    private var procMakeupCur: Float = 1, origMakeupCur: Float = 1
+    private var omk0: Float = 1, omk1: Float = 1
+    /// Render thread: true while Stereo (clean) renders this block.
+    private var rtDirect = false
 
     /// Output frames rendered since start (audio thread writes, UI reads).
     private(set) var frameCounter: Int64 = 0
@@ -431,14 +504,19 @@ final class RenderState {
     private static let hkCount = 4 + 2 * RenderState.maxSlots
     private let hSeq = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.hkCount)
     private let hSeen = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.hkCount)
-    private let stageD = UnsafeMutablePointer<Double>.allocate(capacity: 64)
+    private let stageD = UnsafeMutablePointer<Double>.allocate(capacity: 80)
     private let stageB = UnsafeMutablePointer<Bool>.allocate(capacity: 16)
 
     // Global parameters
     var masterTarget: Float = 1
     var masterMuted = false
     /// Seamless A/B Original bypass: -1 = normal SpeakerSync processing; >= 0 = route raw stereo directly to that slot only.
+    /// The switch is a 15 ms equal-power crossfade, time-aligned with the processed path.
     var bypassToBuiltInSlot: Int32 = -1
+    /// Static A/B level match: Stereo (clean), the 3D presets and Original play at the 3D Balanced loudness
+    /// (expected for typical stereo music on the current layout; makeup limited to -6...+3 dB).
+    /// Original also gets the leveler gain, the master EQ's loudness change and the speaker's level trim.
+    var levelMatchModes = true
     /// Upmix voicing preset (.balanced / .music / .cinema).
     var upmixPreset: UpmixPreset = .balanced
 
@@ -454,6 +532,9 @@ final class RenderState {
     private var meqOn = false
     private var meqGain: Float = 1
     private var meqGainCur: Float = 1
+    /// K-weighted pink-noise loudness change of the master EQ incl. preamp (dB): pending / adopted.
+    private var meqPendingLoudDB: Double = 0
+    private var meqLoudDB: Double = 0
 
     // ISO 226 Dynamic Loudness Compensation (DynEQ): low-shelf @ 100 Hz + high-shelf @ 6 kHz driven by masterTarget.
     var dynEQ = false
@@ -471,8 +552,19 @@ final class RenderState {
     //  10..<15: HP sec A (Q1 or 0.7071) 15..<20: HP sec B (Q2)
     //  20..<25: 42 Hz BW4 subsonic A    25..<30: 42 Hz BW4 subsonic B
     //  30..<35: 120 Hz LR4 LFE LP
-    private let bmCoef = UnsafeMutablePointer<Double>.allocate(capacity: 35)
-    private let bmPending = UnsafeMutablePointer<Double>.allocate(capacity: 35)
+    //  35..<40: 55 Hz BW2 subsonic for the FRONT path in Sub assist (keepFrontBass)
+    static let bmCoefCount = 40
+    private let bmCoef = UnsafeMutablePointer<Double>.allocate(capacity: RenderState.bmCoefCount)
+    private let bmPending = UnsafeMutablePointer<Double>.allocate(capacity: RenderState.bmCoefCount)
+    /// Sub assist: the front path runs through the crossover's all-pass (LP + HP of the same LR filter) so it
+    /// stays in phase with the bass lane around the crossover; this holds the LP half's state (8 Doubles/ch).
+    private let bmAPLPState = UnsafeMutablePointer<Double>.allocate(capacity: (RenderState.maxInputChannels + 2) * 8)
+    /// Bass-speaker room EQ on the bass lane: cut-only tone bands of `bassSlot` below crossover x 1.3.
+    private let bmLaneState = UnsafeMutablePointer<Double>.allocate(capacity: RenderState.maxToneBands * 2)
+    private let bmLaneFreq = UnsafeMutablePointer<Double>.allocate(capacity: RenderState.maxToneBands)
+    private let bmLaneIdx = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxToneBands)
+    private var bmPendingXo: Double = 85
+    private var bmXo: Double = 85
     /// Mains HPF state (4 biquads x 2 = 8 Doubles/ch) + matched 42 Hz subsonic HPF state (2 biquads x 2 = 4 Doubles/ch).
     private let bmHPState = UnsafeMutablePointer<Double>.allocate(capacity: (RenderState.maxInputChannels + 2) * 8)
     private let bmMainSubState = UnsafeMutablePointer<Double>.allocate(capacity: (RenderState.maxInputChannels + 2) * 4)
@@ -491,6 +583,8 @@ final class RenderState {
     // State: 30 Hz HP (2), 65 Hz LP (2), 65 Hz LR4 HP (4), 160 Hz LR4 LP (4) = 12 Doubles
     private let vbState = UnsafeMutablePointer<Double>.allocate(capacity: 12)
     private var vbEnv: Double = 0
+    /// Virtual-bass output scale: at the default amount (0.35) the harmonics sit ~12-15 dB under the programme.
+    static let vbOutputGain: Float = 1.2
 
     /// Ambience rings:
     /// - `ambRingL/R`: extracted stereo ambience for front speakers (zero extra delay).
@@ -571,6 +665,16 @@ final class RenderState {
     private var alSilenceSec: Double = 0
     private var alFastLockSec: Double = 0
     private var alJumpSec: Double = 0
+    private var alUpGatedSec: Double = 0
+    private var alQuietSongRise = false
+    /// 400 ms momentary loudness power (K-weighted), shared by the guards and detectors.
+    private var alMomPower: Double = 0
+    /// Gain when the last silence began, and the cap on the quick-lock rise after a short gap.
+    private var alPreGapGainDB: Double = 0
+    private var alRiseCapDB: Double = 99
+    /// Loudness change (dB) of a master-EQ switch, applied to the leveler state at its next block.
+    private var alEqShiftDB: Double = 0
+    private var alLoudDropOn = false
     var autoLevelGainDB: Float = 0
     var autoLevelLUFS: Float = -70
 
@@ -667,13 +771,18 @@ final class RenderState {
     /// when it is reassigned to a different frequency.
     private let tonePendingFreq = UnsafeMutablePointer<Double>.allocate(capacity: RenderState.maxSlots * RenderState.maxToneBands)
     private let toneFreq = UnsafeMutablePointer<Double>.allocate(capacity: RenderState.maxSlots * RenderState.maxToneBands)
+    /// Gain (dB) of each tone band (pending / active): the bass lane only takes the bass speaker's cuts.
+    private let tonePendingGain = UnsafeMutablePointer<Double>.allocate(capacity: RenderState.maxSlots * RenderState.maxToneBands)
+    private let toneGain = UnsafeMutablePointer<Double>.allocate(capacity: RenderState.maxSlots * RenderState.maxToneBands)
     private let toneState = UnsafeMutablePointer<Double>.allocate(capacity: RenderState.maxSlots * 8 * RenderState.maxToneBands * 2)
     private let slotTmp = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxFrames)
     private let slotBlocks = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxSlots * RenderState.maxLimChannels * RenderState.maxFrames)
     private let slotActiveCh = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxSlots)
     private let noiseBuf = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxFrames)
 
-    // Globally-linked O(1) 5 ms lookahead brickwall limiter across all active speaker slots.
+    // O(1) 5 ms lookahead brickwall limiter, one per speaker (its channels linked). Speakers are NOT linked
+    // to each other: their sync delays differ by up to ~200 ms, so a shared gain would duck one speaker at
+    // the wrong moment in the music (e.g. the MacBook's vocals ~200 ms before a kick on the bass speaker).
     static let limCap = 512
     private let limMask = RenderState.limCap - 1
     private(set) var limiterLookaheadFrames: Int = 240
@@ -682,15 +791,17 @@ final class RenderState {
     private let limDelay = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxSlots * RenderState.maxLimChannels * RenderState.limCap)
     private var limWritePos: Int32 = 0
     private var limSampleIdx: Int64 = 0
-    private let limDequeIdx = UnsafeMutablePointer<Int64>.allocate(capacity: RenderState.limCap)
-    private let limDequeVal = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.limCap)
-    private var limDequeHead: Int32 = 0
-    private var limDequeTail: Int32 = 0
-    private var limEnv: Float = 0
-    private var limHoldRem: Int32 = 0
-    private let limBoxRing = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.limCap)
-    private var limBoxPos: Int32 = 0
-    private var limBoxSum: Double = 0
+    // Per-speaker state: deque / boxcar ring at [slot * limCap], scalars at [slot].
+    private let limDequeIdx = UnsafeMutablePointer<Int64>.allocate(capacity: RenderState.maxSlots * RenderState.limCap)
+    private let limDequeVal = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxSlots * RenderState.limCap)
+    private let limDequeHead = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxSlots)
+    private let limDequeTail = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxSlots)
+    private let limEnv = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxSlots)
+    private let limHoldRem = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxSlots)
+    private let limBoxRing = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxSlots * RenderState.limCap)
+    private let limBoxPos = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxSlots)
+    private let limBoxSum = UnsafeMutablePointer<Double>.allocate(capacity: RenderState.maxSlots)
+    /// Deepest gain reduction across speakers (dB, UI telemetry).
     var limiterGainReductionDB: Float = 0
 
     /// Chirp level: follows the volume slider (40% of it), between -34 and -6 dBFS.
@@ -813,14 +924,18 @@ final class RenderState {
         meqState.initialize(repeating: 0, count: (RenderState.maxInputChannels + 2) * 10 * 2)
         dynCoef.initialize(repeating: 0, count: 10)
         dynState.initialize(repeating: 0, count: (RenderState.maxInputChannels + 2) * 4)
-        bmCoef.initialize(repeating: 0, count: 35)
-        bmPending.initialize(repeating: 0, count: 35)
+        bmCoef.initialize(repeating: 0, count: RenderState.bmCoefCount)
+        bmPending.initialize(repeating: 0, count: RenderState.bmCoefCount)
+        bmAPLPState.initialize(repeating: 0, count: (RenderState.maxInputChannels + 2) * 8)
+        bmLaneState.initialize(repeating: 0, count: RenderState.maxToneBands * 2)
+        bmLaneFreq.initialize(repeating: 0, count: RenderState.maxToneBands)
+        bmLaneIdx.initialize(repeating: 0, count: RenderState.maxToneBands)
         bmHPState.initialize(repeating: 0, count: (RenderState.maxInputChannels + 2) * 8)
         bmMainSubState.initialize(repeating: 0, count: (RenderState.maxInputChannels + 2) * 4)
         bmLPState.initialize(repeating: 0, count: 8)
         bmSubState.initialize(repeating: 0, count: 4)
         bmLFELPState.initialize(repeating: 0, count: 4)
-        for p in [lowRing, vbRing, ambRingL, ambRingR, ambRearRingL, ambRearRingR] {
+        for p in [lowRing, vbRing, ambRingL, ambRingR, ambRearRingL, ambRearRingR, rawRingL, rawRingR] {
             p.initialize(repeating: 0, count: RenderState.ringSize)
         }
         vbCoef.initialize(repeating: 0, count: 20)
@@ -866,9 +981,15 @@ final class RenderState {
         sideAPFBuf.initialize(repeating: 0, count: 2 * RenderState.sideAPFCap)
         sideAPFPos.initialize(repeating: 0, count: 2)
         limDelay.initialize(repeating: 0, count: RenderState.maxSlots * RenderState.maxLimChannels * RenderState.limCap)
-        limDequeIdx.initialize(repeating: 0, count: RenderState.limCap)
-        limDequeVal.initialize(repeating: 0, count: RenderState.limCap)
-        limBoxRing.initialize(repeating: 1, count: RenderState.limCap)
+        limDequeIdx.initialize(repeating: 0, count: RenderState.maxSlots * RenderState.limCap)
+        limDequeVal.initialize(repeating: 0, count: RenderState.maxSlots * RenderState.limCap)
+        limBoxRing.initialize(repeating: 1, count: RenderState.maxSlots * RenderState.limCap)
+        limDequeHead.initialize(repeating: 0, count: RenderState.maxSlots)
+        limDequeTail.initialize(repeating: 0, count: RenderState.maxSlots)
+        limEnv.initialize(repeating: 0, count: RenderState.maxSlots)
+        limHoldRem.initialize(repeating: 0, count: RenderState.maxSlots)
+        limBoxPos.initialize(repeating: 0, count: RenderState.maxSlots)
+        limBoxSum.initialize(repeating: 0, count: RenderState.maxSlots)
         snapGain.initialize(repeating: 0, count: RenderState.maxSlots)
         for (k, e) in RenderState.bandEdges.enumerated() { bandEdgeP[k] = Int32(e) }
         snapDelay.initialize(repeating: 0, count: RenderState.maxSlots)
@@ -876,10 +997,12 @@ final class RenderState {
         limPrevCh.initialize(repeating: 0, count: RenderState.maxSlots)
         hSeq.initialize(repeating: 0, count: RenderState.hkCount)
         hSeen.initialize(repeating: 0, count: RenderState.hkCount)
-        stageD.initialize(repeating: 0, count: 64)
+        stageD.initialize(repeating: 0, count: 80)
         stageB.initialize(repeating: false, count: 16)
         tonePendingFreq.initialize(repeating: 0, count: RenderState.maxSlots * RenderState.maxToneBands)
         toneFreq.initialize(repeating: 0, count: RenderState.maxSlots * RenderState.maxToneBands)
+        tonePendingGain.initialize(repeating: 0, count: RenderState.maxSlots * RenderState.maxToneBands)
+        toneGain.initialize(repeating: 0, count: RenderState.maxSlots * RenderState.maxToneBands)
 
         configureRateDependentDSP()
     }
@@ -893,29 +1016,32 @@ final class RenderState {
                   bandGL, bandGR, bandResLL, bandResLR, bandResRR,
                   bandRearLL, bandRearLR, bandRearRL, bandRearRR, bandAmbGain, binFrac, bassW,
                   sL.realp, sL.imagp, sR.realp, sR.imagp, sY.realp, sY.imagp,
-                  vring, lowRing, vbRing, ambRingL, ambRingR, ambRearRingL, ambRearRingR,
+                  vring, lowRing, vbRing, ambRingL, ambRingR, ambRearRingL, ambRearRingR, rawRingL, rawRingR,
                   ambOlaL, ambOlaR, ambRearOlaL, ambRearOlaR,
                   ovnBufL, ovnBufR, ovnGainL, ovnGainR,
                   scratchL, scratchR, rawL, rawR, targetGain, curGain, slotPeak,
                   eqCoef, eqPending, eqState, inHistL, inHistR, window, frame, ola,
                   chirp, sweep, slotTmp, slotBlocks, noiseBuf, mcIn, chAzimuth, chGain, inChPeak, mix,
                   radarDirect, walkAz, walkGain, hgtAPFBuf, sideAPFBuf,
-                  limDelay, limDequeVal, limBoxRing, snapGain] {
+                  limDelay, limDequeVal, limBoxRing, snapGain, limEnv] {
             p.deallocate()
         }
         for p in [binB0, binB1, bufferSlot, bufferChanOffset, targetDelay, curDelay, slotChannels, slotActiveCh,
                   calibOrder, chKind, toneCount, tonePendingCount, ovnDelayL, ovnDelayR, walkKind,
-                  hgtAPFPos, hgtAPFDelay, sideAPFPos, snapDelay, limPrevCh, hSeq, hSeen, bandEdgeP] {
+                  hgtAPFPos, hgtAPFDelay, sideAPFPos, snapDelay, limPrevCh, hSeq, hSeen, bandEdgeP, bmLaneIdx] {
             p.deallocate()
         }
         limDequeIdx.deallocate()
+        limBoxSum.deallocate()
+        for p in [limDequeHead, limDequeTail, limHoldRem, limBoxPos] { p.deallocate() }
         slotDoneMask.deallocate()
         for p in [meqCoef, meqPending, meqState, dynCoef, dynState,
                   bmCoef, bmPending, bmHPState, bmMainSubState, bmLPState, bmSubState, bmLFELPState,
+                  bmAPLPState, bmLaneState, bmLaneFreq,
                   vbCoef, vbState, ambFiltCoef, ambFiltState, tdHpCoef, tdHpState,
                   alS1Coef, alS2Coef, alS1State, alS2State,
                   toneCoef, tonePending, toneState, walkBPCoef, walkBPState,
-                  hgtCoef, hgtEqState, stageD, tonePendingFreq, toneFreq] {
+                  hgtCoef, hgtEqState, stageD, tonePendingFreq, toneFreq, tonePendingGain, toneGain] {
             p.deallocate()
         }
         for p in [eqOn, eqPendingOn, meqBandOn, meqPendingBandOn,
@@ -1146,16 +1272,21 @@ final class RenderState {
         limDelay.update(repeating: 0, count: RenderState.maxSlots * RenderState.maxLimChannels * RenderState.limCap)
         limWritePos = 0
         limSampleIdx = 0
-        limDequeIdx.update(repeating: 0, count: RenderState.limCap)
-        limDequeVal.update(repeating: 0, count: RenderState.limCap)
-        limDequeHead = 0
-        limDequeTail = 0
-        limEnv = 0
-        limHoldRem = 0
-        limBoxRing.update(repeating: 1, count: RenderState.limCap)
-        limBoxPos = 0
-        limBoxSum = Double(limiterLookaheadFrames)
+        for s in 0..<RenderState.maxSlots { resetSlotLimiter(s) }
         limiterGainReductionDB = 0
+    }
+
+    /// Clears one speaker's limiter detector/gain state (its delay lines are handled by the caller).
+    private func resetSlotLimiter(_ s: Int) {
+        (limDequeIdx + s * RenderState.limCap).update(repeating: 0, count: RenderState.limCap)
+        (limDequeVal + s * RenderState.limCap).update(repeating: 0, count: RenderState.limCap)
+        limDequeHead[s] = 0
+        limDequeTail[s] = 0
+        limEnv[s] = 0
+        limHoldRem[s] = 0
+        (limBoxRing + s * RenderState.limCap).update(repeating: 1, count: RenderState.limCap)
+        limBoxPos[s] = 0
+        limBoxSum[s] = Double(limiterLookaheadFrames)
     }
 
     /// Called (engine stopped) before each start.
@@ -1174,9 +1305,14 @@ final class RenderState {
         calibActive = false
         identifySlot = -1
         vring.update(repeating: 0, count: mv * RenderState.ringSize)
-        for p in [lowRing, vbRing, ambRingL, ambRingR, ambRearRingL, ambRearRingR] {
+        for p in [lowRing, vbRing, ambRingL, ambRingR, ambRearRingL, ambRearRingR, rawRingL, rawRingR] {
             p.update(repeating: 0, count: RenderState.ringSize)
         }
+        rawEqGainCur = 1
+        bypassMixCur = 0
+        bypassActiveSlot = -1
+        procMakeupCur = 1
+        origMakeupCur = 1
         ola.update(repeating: 0, count: mv * N)
         for p in [ambOlaL, ambOlaR, ambRearOlaL, ambRearOlaR, inHistL, inHistR] {
             p.update(repeating: 0, count: N)
@@ -1208,6 +1344,13 @@ final class RenderState {
         alSilenceSec = 0
         alFastLockSec = 0
         alJumpSec = 0
+        alUpGatedSec = 0
+        alQuietSongRise = false
+        alMomPower = 0
+        alPreGapGainDB = 0
+        alRiseCapDB = 99
+        alEqShiftDB = 0
+        alLoudDropOn = false
         autoLevelGainDB = 0
         autoLevelLUFS = -70
         hasAmbience = false
@@ -1339,7 +1482,44 @@ final class RenderState {
         }
         meqPendingGain = Float(pow(10, eq.preampDB / 20))
         meqPendingOn = eq.on
+        meqPendingLoudDB = eq.on ? RenderState.eqLoudnessDB(eq, sampleRate: sampleRate) : 0
         endWrite(RenderState.hkMeq)
+    }
+
+    /// |H(e^jw)|^2 of one biquad [b0, b1, b2, a1, a2] at `freq`.
+    static func biquadPowerGain(_ c: UnsafePointer<Double>, freq: Double, sampleRate: Double) -> Double {
+        let w = 2 * Double.pi * freq / sampleRate
+        let c1 = cos(w), s1 = sin(w), c2 = cos(2 * w), s2 = sin(2 * w)
+        let nr = c[0] + c[1] * c1 + c[2] * c2, ni = -(c[1] * s1 + c[2] * s2)
+        let dr = 1 + c[3] * c1 + c[4] * c2, di = -(c[3] * s1 + c[4] * s2)
+        return (nr * nr + ni * ni) / max(1e-30, dr * dr + di * di)
+    }
+
+    /// Loudness change (dB, K-weighted, pink spectrum 20 Hz-20 kHz) of a master-EQ setting incl. its preamp.
+    /// Main thread only (allocates). Used to keep EQ on/off and preset switches level-matched.
+    static func eqLoudnessDB(_ eq: EQSettings, sampleRate sr: Double) -> Double {
+        var kS = [Double](repeating: 0, count: 5), kH = kS
+        kS.withUnsafeMutableBufferPointer { shelfCoefs(lowShelf: false, freq: 1681.97445, gainDB: 4.0, slope: 1.0, sampleRate: sr, into: $0.baseAddress!) }
+        kH.withUnsafeMutableBufferPointer { biquadFilter(lowPass: false, freq: 38.13547, q: 0.500327, sampleRate: sr, into: $0.baseAddress!) }
+        var bands: [[Double]] = []
+        for b in 0..<eqBandCount {
+            let g = b < eq.gainsDB.count ? eq.gainsDB[b] : 0
+            if abs(g) >= 0.05 { bands.append(peakingCoefs(freq: EQSettings.bands[b], gainDB: g, sampleRate: sr)) }
+        }
+        let pre = pow(10, eq.preampDB / 10)
+        var num = 0.0, den = 0.0
+        // 1/12-octave grid; equal weight per point = pink (equal power per octave).
+        let points = 120
+        for k in 0..<points {
+            let f = 20 * pow(1000, Double(k) / Double(points - 1))
+            if f >= sr * 0.45 { break }
+            let kw = biquadPowerGain(kS, freq: f, sampleRate: sr) * biquadPowerGain(kH, freq: f, sampleRate: sr)
+            var g = pre
+            for c in bands { g *= biquadPowerGain(c, freq: f, sampleRate: sr) }
+            num += kw * g
+            den += kw
+        }
+        return 10 * log10(max(1e-12, num / max(1e-12, den)))
     }
 
     private func applyMasterEQ(_ x: UnsafeMutablePointer<Float>, _ n: Int, _ stateIndex: Int, _ g0: Float, _ g1: Float) {
@@ -1365,7 +1545,7 @@ final class RenderState {
         if let seq = readBegin(RenderState.hkMeq) {
             stageD.update(from: meqPending, count: 10 * 5)
             stageB.update(from: meqPendingBandOn, count: 10)
-            let pOn = meqPendingOn, pGain = meqPendingGain
+            let pOn = meqPendingOn, pGain = meqPendingGain, pLoud = meqPendingLoudDB
             if readValidate(RenderState.hkMeq, seq) {
                 meqCoef.update(from: stageD, count: 10 * 5)
                 meqBandOn.update(from: stageB, count: 10)
@@ -1375,6 +1555,10 @@ final class RenderState {
                 }
                 meqOn = pOn
                 meqGain = pGain
+                // Hand the EQ's loudness change to the leveler as an exact offset (no-op when it is off).
+                let eff = pOn ? pLoud : 0
+                alEqShiftDB += eff - meqLoudDB
+                meqLoudDB = eff
             }
         }
         if meqOn {
@@ -1395,7 +1579,6 @@ final class RenderState {
             }
             meqGainCur = g1
         }
-        runDynEQ(n)
     }
 
     /// ISO 226 dynamic loudness compensation (low-shelf 100 Hz + high-shelf 6 kHz scaled by volume attenuation).
@@ -1472,6 +1655,9 @@ final class RenderState {
         let subB = RenderState.biquadFilter(lowPass: false, freq: 42, q: q2, sampleRate: sr)
         // Independent 120 Hz LR4 LPF for discrete LFE so LFE keeps full 42–120 Hz cinema punch even at 80 Hz main xover.
         let lfeLP = RenderState.butterworth(lowPass: true, freq: 120, sampleRate: sr)
+        // Sub assist front subsonic: 55 Hz BW2 keeps the small front speakers from spending headroom on
+        // 30-50 Hz they can't play (the bass speaker still gets the full lane down to its 42 Hz protection).
+        let frontSub = RenderState.butterworth(lowPass: false, freq: 55, sampleRate: sr)
         beginWrite(RenderState.hkBm)
         for k in 0..<5 {
             bmPending[k] = lpA[k]
@@ -1481,7 +1667,9 @@ final class RenderState {
             bmPending[20 + k] = subA[k]
             bmPending[25 + k] = subB[k]
             bmPending[30 + k] = lfeLP[k]
+            bmPending[35 + k] = frontSub[k]
         }
+        bmPendingXo = crossoverHz
         bmPendingOn = on && slot >= 0 && slot < RenderState.maxSlots
         bmPendingSlot = Int32(bmPendingOn ? slot : -1)
         bmPendingLevel = Float(pow(10, levelDB / 20))
@@ -1527,11 +1715,12 @@ final class RenderState {
     /// writes compressed deep mono bass to `lowRing`, and writes MaxxBass harmonics to front-only `vbRing`.
     private func runBassManagement(_ n: Int, discrete: Bool, zeroLatency: Bool, _ m0: Float, _ mt: Float) {
         if let seq = readBegin(RenderState.hkBm) {
-            stageD.update(from: bmPending, count: 35)
+            stageD.update(from: bmPending, count: RenderState.bmCoefCount)
             let pOn = bmPendingOn, pSlot = bmPendingSlot, pLevel = bmPendingLevel, pSub = bmPendingSubOnly
-            let pSteep = bmPendingSteep, pKeep = bmPendingKeepFront, pVB = bmPendingVB
+            let pSteep = bmPendingSteep, pKeep = bmPendingKeepFront, pVB = bmPendingVB, pXo = bmPendingXo
             if readValidate(RenderState.hkBm, seq) {
                 adoptBassManagement(pOn, pSlot, pLevel, pSub, pSteep, pKeep, pVB)
+                bmXo = pXo
             }
         }
         runBassManagementBody(n, discrete: discrete, zeroLatency: zeroLatency, m0, mt)
@@ -1541,9 +1730,11 @@ final class RenderState {
     private func adoptBassManagement(_ pOn: Bool, _ pSlot: Int32, _ pLevel: Float, _ pSub: Bool,
                                      _ pSteep: Bool, _ pKeep: Bool, _ pVB: Float) {
         do {
-            bmCoef.update(from: stageD, count: 35)
-            if (pOn && !bmOn) || (pSteep != bmSteep) {
+            bmCoef.update(from: stageD, count: RenderState.bmCoefCount)
+            if (pOn && !bmOn) || (pSteep != bmSteep) || (pKeep != bmKeepFront) {
                 bmHPState.update(repeating: 0, count: (RenderState.maxInputChannels + 2) * 8)
+                bmAPLPState.update(repeating: 0, count: (RenderState.maxInputChannels + 2) * 8)
+                bmLaneState.update(repeating: 0, count: RenderState.maxToneBands * 2)
                 bmMainSubState.update(repeating: 0, count: (RenderState.maxInputChannels + 2) * 4)
                 bmLPState.update(repeating: 0, count: 8)
                 bmSubState.update(repeating: 0, count: 4)
@@ -1578,6 +1769,7 @@ final class RenderState {
         let hpA = bmCoef + 10, hpB = bmCoef + 15
         let subA = bmCoef + 20, subB = bmCoef + 25
         let lfeLPC = bmCoef + 30
+        let frontSubC = bmCoef + 35
         let steep = bmSteep
         let keepFront = bmKeepFront
         let invN = 1 / Float(n)
@@ -1595,12 +1787,46 @@ final class RenderState {
         let vbRel = 1.0 - exp(-1.0 / (0.080 * rtRate))
         bmSubPeak = 0
 
+        // Bass-speaker room EQ on the lane: that speaker's CUT bands below crossover x 1.3 (never boosts).
+        // Uses the tone filters the slot adopted last block; a band's lane state is cleared on reassignment.
+        var nLane = 0
+        let bs = Int(bassSlot)
+        if bs >= 0 && bs < RenderState.maxSlots && toneOn[bs] {
+            let tb = RenderState.maxToneBands
+            let fMax = bmXo * 1.3
+            for b in 0..<min(tb, Int(toneCount[bs])) {
+                let f = toneFreq[bs * tb + b]
+                if f > 0 && f < fMax && toneGain[bs * tb + b] <= -0.05 {
+                    if bmLaneFreq[b] != f {
+                        bmLaneState[b * 2] = 0; bmLaneState[b * 2 + 1] = 0
+                        bmLaneFreq[b] = f
+                    }
+                    bmLaneIdx[nLane] = Int32(b)
+                    nLane += 1
+                }
+            }
+        }
+        for b in 0..<RenderState.maxToneBands {
+            var used = false
+            for k in 0..<nLane where Int(bmLaneIdx[k]) == b { used = true }
+            if !used && bmLaneFreq[b] != 0 {
+                bmLaneFreq[b] = 0
+                bmLaneState[b * 2] = 0; bmLaneState[b * 2 + 1] = 0
+            }
+        }
+        let laneCoef = toneCoef + max(0, bs) * RenderState.maxToneBands * 5
+
         @inline(__always)
         func stepLowAndVB(_ mainSum: Double, _ lfeRaw: Double, _ g: Float, _ idx: Int) {
             let mainLow = steep ? lr8(mainSum, lpA, lpB, bmLPState) : lr4(mainSum, lpA, bmLPState)
             // Always run the LFE low-pass (even on exact zeros) so its state keeps ringing out correctly.
             let lfeLow = lr4(lfeRaw, lfeLPC, bmLFELPState)
-            let subProt = bw4(mainLow + lfeLow, subA, subB, bmSubState)
+            var subProt = bw4(mainLow + lfeLow, subA, subB, bmSubState)
+            // Room-mode cuts for the bass speaker, before the excursion compressor so it sees the corrected level.
+            for k in 0..<nLane {
+                let b = Int(bmLaneIdx[k])
+                subProt = biquad(subProt, laneCoef + b * 5, bmLaneState + b * 2)
+            }
             var lowOut = Float(subProt) * lvl * g
             // Soft dynamic compressor on lowRing protects small bass speaker excursion without ducking mains.
             let aLow = abs(lowOut)
@@ -1612,7 +1838,9 @@ final class RenderState {
             lowRing[idx] = lowOut
             bmSubPeak = max(bmSubPeak, abs(lowOut))
 
-            // MaxxBass missing-fundamental generator (30–65 Hz -> 2nd + mild 3rd harmonics -> 65–160 Hz).
+            // MaxxBass missing-fundamental generator (30–65 Hz -> 2nd + 3rd harmonics -> 65–160 Hz).
+            // Chebyshev polynomials on the envelope-normalised signal give exact harmonics of a sine:
+            // T2 = 2u^2 - 1 (2f), T3 = 4u^3 - 3u (3f). The 3rd matters most: small speakers play 3f far better.
             if doVB {
                 let vbIn = mainSum + lfeRaw * 0.5
                 let sub30 = biquad(vbIn, vbCoef, vbState)
@@ -1620,13 +1848,13 @@ final class RenderState {
                 let aSub = abs(subBP)
                 vbEnv += (aSub > vbEnv ? vbAtk : vbRel) * (aSub - vbEnv)
                 let norm = max(vbEnv, 1e-4)
-                let u = max(-2.0, min(2.0, subBP / norm))
-                let harm2 = (u * u) * norm
-                let harm3 = (tanh(1.5 * u) - 0.85 * u) * norm
-                let rawH = 0.78 * harm2 + 0.22 * harm3
+                let u = max(-1.0, min(1.0, subBP / norm))
+                let harm2 = (2 * u * u - 1) * norm
+                let harm3 = (4 * u * u - 3) * u * norm
+                let rawH = 0.5 * harm2 + 0.5 * harm3
                 let shapedHP = lr4(rawH, vbCoef + 10, vbState + 4)
                 let shapedBP = lr4(shapedHP, vbCoef + 15, vbState + 8)
-                let vbRaw = Float(shapedBP) * 0.45 * vbGain * g
+                let vbRaw = Float(shapedBP) * RenderState.vbOutputGain * vbGain * g
                 vbRing[idx] = vbRaw / (1.0 + 2.5 * abs(vbRaw))
             } else {
                 vbRing[idx] = 0
@@ -1650,8 +1878,13 @@ final class RenderState {
                     } else {
                         mainSum += Double(p.pointee * chGain[j]) * mainScale
                         if keepFront {
-                            // Sub Assist: keep full-range mains bass with 42 Hz BW4 subsonic protection.
-                            p.pointee = Float(bw4(Double(p.pointee), subA, subB, bmMainSubState + (2 + j) * 4))
+                            // Sub Assist: full-range mains through the crossover all-pass (phase-coherent with the
+                            // bass lane) and a 55 Hz BW2 subsonic.
+                            let x = Double(p.pointee)
+                            let ap = steep
+                                ? lr8(x, lpA, lpB, bmAPLPState + (2 + j) * 8) + lr8(x, hpA, hpB, bmHPState + (2 + j) * 8)
+                                : lr4(x, lpA, bmAPLPState + (2 + j) * 8) + lr4(x, hpA, bmHPState + (2 + j) * 8)
+                            p.pointee = Float(biquad(ap, frontSubC, bmMainSubState + (2 + j) * 4))
                         } else {
                             let xHP = steep
                                 ? lr8(Double(p.pointee), hpA, hpB, bmHPState + (2 + j) * 8)
@@ -1671,8 +1904,14 @@ final class RenderState {
                 let l = Double(scratchL[i]), r = Double(scratchR[i])
                 let mainSum = (l + r) * 0.7071067811865476
                 if keepFront {
-                    scratchL[i] = Float(bw4(l, subA, subB, bmMainSubState))
-                    scratchR[i] = Float(bw4(r, subA, subB, bmMainSubState + 4))
+                    // Sub Assist: crossover all-pass (LP + HP of the same LR filter) keeps the front in phase with
+                    // the bass lane around the crossover; 55 Hz BW2 subsonic instead of the lane's 42 Hz BW4.
+                    let lAP = steep ? lr8(l, lpA, lpB, bmAPLPState) + lr8(l, hpA, hpB, bmHPState)
+                                    : lr4(l, lpA, bmAPLPState) + lr4(l, hpA, bmHPState)
+                    let rAP = steep ? lr8(r, lpA, lpB, bmAPLPState + 8) + lr8(r, hpA, hpB, bmHPState + 8)
+                                    : lr4(r, lpA, bmAPLPState + 8) + lr4(r, hpA, bmHPState + 8)
+                    scratchL[i] = Float(biquad(lAP, frontSubC, bmMainSubState))
+                    scratchR[i] = Float(biquad(rAP, frontSubC, bmMainSubState + 4))
                 } else {
                     let lHP = steep ? lr8(l, hpA, hpB, bmHPState) : lr4(l, hpA, bmHPState)
                     let rHP = steep ? lr8(r, hpA, hpB, bmHPState + 8) : lr4(r, hpA, bmHPState + 8)
@@ -1701,8 +1940,10 @@ final class RenderState {
             if b < coefs.count {
                 for k in 0..<5 { tonePending[i * 5 + k] = coefs[b][k] }
                 tonePendingFreq[i] = ToneMatch.eqBands[b]
+                tonePendingGain[i] = b < g.count ? g[b] : 0
             } else {
                 tonePendingFreq[i] = 0
+                tonePendingGain[i] = 0
             }
         }
         tonePendingCount[s] = Int32(RenderState.toneBands)
@@ -1723,8 +1964,10 @@ final class RenderState {
                 RenderState.peakingCoefs(freq: band.freq, gainDB: band.gainDB, sampleRate: sr,
                                          q: max(0.3, min(12.0, band.q)), into: tonePending + i * 5)
                 tonePendingFreq[i] = band.freq
+                tonePendingGain[i] = band.gainDB
             } else {
                 tonePendingFreq[i] = 0
+                tonePendingGain[i] = 0
             }
         }
         tonePendingCount[s] = Int32(active.count)
@@ -1860,6 +2103,13 @@ final class RenderState {
                 alSilenceSec = 0
                 alFastLockSec = 0
                 alJumpSec = 0
+                alUpGatedSec = 0
+                alQuietSongRise = false
+                alMomPower = 0
+                alPreGapGainDB = 0
+                alRiseCapDB = 99
+                alEqShiftDB = 0
+                alLoudDropOn = false
             }
             alOn = pOn
             alTargetLUFS = pTarget
@@ -1874,6 +2124,7 @@ final class RenderState {
             if !alOn {
                 autoLevelGainDB = 0
                 alGainDB = 0
+                alEqShiftDB = 0
                 if abs(alGainCur - 1.0) > 1e-5 {
                     let g0 = alGainCur, g1: Float = 1.0
                     let invN = 1 / Float(n)
@@ -1881,6 +2132,8 @@ final class RenderState {
                         let g = g0 + (g1 - g0) * Float(i) * invN
                         scratchL[i] *= g
                         scratchR[i] *= g
+                        rawL[i] *= g
+                        rawR[i] *= g
                     }
                     if levelMC {
                         let maxF = RenderState.maxFrames
@@ -1932,12 +2185,31 @@ final class RenderState {
         let instLUFS = -0.691 + 10.0 * log10(instPower + 1e-12)
         let dt = Double(n) / rtRate
 
+        // One ITU-R BS.1770 momentary meter (400 ms) feeds every decision that used to react to a single
+        // ~10 ms block: the loud-drop guard, the upward-jump detector, the anchor and the gates. A rimshot or
+        // a kick no longer ratchets the gain down, and a returning chorus is detected reliably.
+        alMomPower += (1.0 - exp(-dt / 0.4)) * (instPower - alMomPower)
+
+        // A deterministic EQ loudness change (EQ toggled / preset changed) arrives as an exact offset, so the
+        // level stays put at the switch instead of waiting for the slow leveler. Not a detector reaction.
+        if alEqShiftDB != 0 {
+            let sh = alEqShiftDB
+            alEqShiftDB = 0
+            let k = pow(10.0, sh / 10.0)
+            alPower *= k
+            alMomPower *= k
+            if alLoudLUFS > -65.0 { alLoudLUFS += sh }
+            alGainDB = max(-12.0, min(6.0, alGainDB - sh))
+            alPreGapGainDB = max(-12.0, min(6.0, alPreGapGainDB - sh))
+        }
+
         if instLUFS < -45.0 {
             // Instantaneous silence: decay power normally, but FREEZE gain immediately so a fading
             // integrator tail never pumps gain up at the end of a track!
             alPower += (1.0 - exp(-dt / 1.2)) * (instPower - alPower)
             let lufs = -0.691 + 10.0 * log10(alPower + 1e-12)
             autoLevelLUFS = Float(max(-70.0, min(0.0, lufs)))
+            if alSilenceSec == 0 { alPreGapGainDB = alGainDB }
             alSilenceSec += dt
             alJumpSec = 0
             if alSilenceSec >= 1.5 { alLoudLUFS = -70.0 }
@@ -1945,33 +2217,47 @@ final class RenderState {
                 alGainDB += (1.0 - exp(-dt / 6.0)) * (0.0 - alGainDB)
             }
         } else {
-            if (alLoudLUFS < -65.0 || alSilenceSec >= 0.4) && instLUFS > -38.0 {
+            let gapSec = alSilenceSec
+            if (alLoudLUFS < -65.0 || gapSec >= 0.4) && instLUFS > -38.0 {
                 alFastLockSec = 2.0
                 alLoudLUFS = instLUFS
+                alMomPower = instPower
+                // A stop-time break inside a song (gap < 3 s) is indistinguishable from a short track gap.
+                // Let the quick lock pull down freely, but cap its rise at the pre-gap gain + 3 dB so a quiet
+                // verse after a hard stop doesn't swell ~10 dB. Longer gaps keep the full quick lock.
+                alRiseCapDB = (gapSec >= 0.4 && gapSec < 3.0) ? alPreGapGainDB + 3.0 : 99.0
             }
             alSilenceSec = 0
+            let momLUFS = -0.691 + 10.0 * log10(alMomPower + 1e-12)
             // Upward-only instant-skip detector: if a much louder song starts without silence
-            // (> +8 LU above anchor for >= 0.4 s), pull down cleanly; NEVER fast-lock on downward drops
-            // so EDM breakdowns never pump.
-            if alLoudLUFS > -40.0 && instLUFS > alLoudLUFS + 8.0 {
+            // (> +8 LU above anchor for >= 0.4 s of momentary loudness), pull down cleanly; NEVER fast-lock
+            // on downward drops so EDM breakdowns never pump.
+            if alLoudLUFS > -40.0 && momLUFS > alLoudLUFS + 8.0 {
                 alJumpSec += dt
                 if alJumpSec >= 0.4 {
                     alFastLockSec = 1.2
-                    alLoudLUFS = instLUFS
+                    alLoudLUFS = momLUFS
                     alJumpSec = 0
+                    alRiseCapDB = 99.0
                 }
             } else {
                 alJumpSec = 0
             }
             let fast = alFastLockSec > 0
-            if fast { alFastLockSec = max(0, alFastLockSec - dt) }
-
-            // Track slow loud-passage anchor (1.5 s rise, 45.0 s decay) for EBU R128 -10 LU relative gate.
-            if alLoudLUFS < -65.0 {
-                alLoudLUFS = instLUFS
+            if fast {
+                alFastLockSec = max(0, alFastLockSec - dt)
             } else {
-                let lTau = instLUFS > alLoudLUFS ? 1.5 : 45.0
-                alLoudLUFS += (1.0 - exp(-dt / lTau)) * (instLUFS - alLoudLUFS)
+                alRiseCapDB = 99.0
+            }
+
+            // Slow loud-passage anchor (1.5 s rise, 45 s decay) on the momentary loudness, for the gates.
+            // While a jump is being confirmed the anchor holds, so the detector compares against the level
+            // from before the jump instead of chasing it.
+            if alLoudLUFS < -65.0 {
+                alLoudLUFS = momLUFS
+            } else if alJumpSec == 0 {
+                let lTau = momLUFS > alLoudLUFS ? 1.5 : 45.0
+                alLoudLUFS += (1.0 - exp(-dt / lTau)) * (momLUFS - alLoudLUFS)
             }
 
             // True EBU R128 3.0 s short-term window in cruise mode; snappy 0.35 s lock after real track gaps.
@@ -1981,19 +2267,52 @@ final class RenderState {
             let lufs = -0.691 + 10.0 * log10(alPower + 1e-12)
             autoLevelLUFS = Float(max(-70.0, min(0.0, lufs)))
 
-            // Sudden loud-drop guard ONLY to prevent clipping when boosted: smoothly pull back in 0.20 s.
-            let loudDrop = instLUFS > alTargetLUFS + 5.0 && alGainDB > 0.0
-            let relGated = !fast && !loudDrop && alLoudLUFS > -40.0 && instLUFS < alLoudLUFS - 10.0
+            // Loud-drop guard ONLY to prevent clipping when boosted: if the boosted momentary output runs
+            // more than 5 LU over target, smoothly pull back in 0.20 s, until the boost is gone or the output
+            // is back within 1 LU of target. (Measured after the EQ, where the gain is applied, on 400 ms of
+            // audio: single drum hits no longer trip it.)
+            let outMom = momLUFS + alGainDB
+            if alGainDB <= 0.0 || outMom < alTargetLUFS + 1.0 {
+                alLoudDropOn = false
+            } else if outMom > alTargetLUFS + 5.0 {
+                alLoudDropOn = true
+            }
+            let loudDrop = alLoudDropOn
+            // EBU R128-style relative gate: a passage 10 LU under the anchor freezes the gain; one 6 LU under
+            // it may still pull the gain down but never pushes it up (breakdowns and quiet verses don't creep up).
+            let relGated = !fast && !loudDrop && alLoudLUFS > -40.0 && momLUFS < alLoudLUFS - 10.0
+            var upGated = !fast && alLoudLUFS > -40.0 && momLUFS < alLoudLUFS - 6.0
+            // A gate held for 40 s straight is a quieter song, not a breakdown: re-anchor to it and let the
+            // gain rise again (at the normal 18 s rate).
+            alUpGatedSec = upGated ? alUpGatedSec + dt : 0
+            if alUpGatedSec >= 40.0 {
+                alLoudLUFS = momLUFS
+                alUpGatedSec = 0
+                alQuietSongRise = true
+                upGated = false
+            }
             if !relGated {
-                let effLUFS = loudDrop ? max(lufs, instLUFS) : lufs
+                let effLUFS = loudDrop ? max(lufs, momLUFS) : lufs
                 let targetDB = max(-12.0, min(6.0, alTargetLUFS - effLUFS))
-                let tau: Double
                 if targetDB < alGainDB {
-                    tau = loudDrop ? 0.20 : (fast ? 0.35 : 3.5)
-                } else {
-                    tau = fast ? 0.55 : 18.0
+                    alQuietSongRise = false
+                    // Inside a song the leveler only drifts down (15 s); the quick 3.5 s rate is reserved for
+                    // output that is clearly hot (a louder song), so choruses and climaxes keep their lift.
+                    // Graded: <= +2.5 LU over target (a chorus) drifts at 15 s; >= +4 LU (a louder song) at 3.5 s.
+                    let over = lufs + alGainDB - alTargetLUFS
+                    let w = max(0.0, min(1.0, (over - 2.5) / 1.5))
+                    let slowTau = 15.0 + w * (3.5 - 15.0)
+                    let tau = loudDrop ? 0.20 : (fast ? 0.35 : slowTau)
+                    alGainDB += (1.0 - exp(-dt / tau)) * (targetDB - alGainDB)
+                } else if !upGated {
+                    let capped = min(targetDB, alRiseCapDB)
+                    if capped > alGainDB {
+                        // A just-detected quieter song catches up at 5 s instead of the in-song 18 s.
+                        if alQuietSongRise && capped - alGainDB < 1.0 { alQuietSongRise = false }
+                        let tau = fast ? 0.55 : (alQuietSongRise ? 5.0 : 18.0)
+                        alGainDB += (1.0 - exp(-dt / tau)) * (capped - alGainDB)
+                    }
                 }
-                alGainDB += (1.0 - exp(-dt / tau)) * (targetDB - alGainDB)
             }
         }
 
@@ -2004,6 +2323,8 @@ final class RenderState {
             let g = g0 + (g1 - g0) * Float(i) * invN
             scratchL[i] *= g
             scratchR[i] *= g
+            rawL[i] *= g
+            rawR[i] *= g
         }
         if levelMC {
             let maxF = RenderState.maxFrames
@@ -2055,12 +2376,16 @@ final class RenderState {
 
         fillSource(inData, n)
         let rawDiscrete = (source == .multichannel && discreteActive) || source == .channelWalk
-        applyAutoLevel(n: n, multichannel: rawDiscrete)
-        // Snapshot raw pre-EQ stereo for instant A/B Original bypass.
+        // Snapshot raw pre-EQ stereo for the A/B Original bypass (the leveler gain is applied to it too).
         rawL.update(from: scratchL, count: n)
         rawR.update(from: scratchR, count: n)
 
         runMasterEQ(n)
+        // The leveler measures AFTER the master EQ (and before the volume-dependent DynEQ), so switching
+        // the EQ or its preset doesn't move the level; it also scales the raw copy.
+        applyAutoLevel(n: n, multichannel: rawDiscrete)
+        writeRawRing(n)
+        runDynEQ(n)
 
         let mt: Float = masterMuted ? 0 : masterTarget
         let m0 = masterCur
@@ -2069,24 +2394,62 @@ final class RenderState {
         let discrete = rawDiscrete && !direct
         let orbit = !discrete && !direct && source == .orbit
         hasAmbience = !discrete && !direct && !orbit
+        rtDirect = direct
+
+        // Static per-mode level match + A/B crossfade state for this block.
+        let musicSrc = source == .tap || source == .file || source == .multichannel
+        let smoothA = Float(1.0 - exp(-Double(n) / (0.020 * rtRate)))
+        var pmkT: Float = 1
+        if levelMatchModes && musicSrc && !discrete {
+            if direct {
+                pmkT = lay.pointee.makeupStereo
+            } else {
+                switch upmixPreset {
+                case .balanced: pmkT = 1
+                case .music: pmkT = lay.pointee.makeupMusic
+                case .cinema: pmkT = lay.pointee.makeupCinema
+                }
+            }
+        }
+        let pmk0 = procMakeupCur
+        let pmk1 = pmk0 + (pmkT - pmk0) * smoothA
+        procMakeupCur = pmk1
+        let bpReq = bypassToBuiltInSlot
+        if bpReq >= 0 && bpReq < Int32(RenderState.maxSlots) { bypassActiveSlot = bpReq }
+        var omkT: Float = 1
+        if levelMatchModes && musicSrc && !discrete && bypassActiveSlot >= 0 {
+            let pOrig = Float(max(1, min(RenderState.maxLimChannels, Int(slotChannels[Int(bypassActiveSlot)]))))
+            omkT = max(0.5011872, min(1.4125375, (lay.pointee.powBalanced / pOrig).squareRoot()))
+        }
+        omk0 = origMakeupCur
+        omk1 = omk0 + (omkT - omk0) * smoothA
+        origMakeupCur = omk1
+        let bpTarget: Float = (bpReq >= 0 && bypassActiveSlot >= 0) ? 1 : 0
+        let bpStep = Float(Double(n) / (0.015 * rtRate))
+        bpX0 = bypassMixCur
+        bpX1 = bpTarget > bpX0 ? min(bpTarget, bpX0 + bpStep) : max(bpTarget, bpX0 - bpStep)
+        bypassMixCur = bpX1
+        if bpX0 == 0 && bpX1 == 0 { bypassActiveSlot = -1 }
+        let pm0 = m0 * pmk0, pmt = mt * pmk1
+
         // All paths write at `inCount - N` (0 ms extra latency).
-        runBassManagement(n, discrete: rawDiscrete, zeroLatency: true, m0, mt)
+        runBassManagement(n, discrete: rawDiscrete, zeroLatency: true, pm0, pmt)
         if rawDiscrete && direct {
             foldDownDiscreteToStereo(n)
         }
         if discrete {
-            renderDiscrete(lay, n, m0, mt)
+            renderDiscrete(lay, n, pm0, pmt)
         } else if direct {
-            renderDirectStereo(lay, n, m0, mt, &ip)
+            renderDirectStereo(lay, n, pm0, pmt, &ip)
         } else if orbit {
-            renderOrbitTimeDomain(lay, n, m0, mt, &ip)
+            renderOrbitTimeDomain(lay, n, pm0, pmt, &ip)
         } else {
             if wasDiscrete {
                 tdEL = 0; tdER = 0; tdEM = 0; tdES = 0
                 tdAirL = 0; tdAirR = 0; tdAirB = 0
                 tdHpState.update(repeating: 0, count: 6)
             }
-            renderSurroundTimeDomain(lay, n, m0, mt, &ip)
+            renderSurroundTimeDomain(lay, n, pm0, pmt, &ip)
         }
         wasDiscrete = discrete || direct
         masterCur = mt
@@ -2094,7 +2457,7 @@ final class RenderState {
         inputPeak = max(ip, inputPeak * 0.8)
 
         let now = frameCounter
-        let bypassSlot = bypassToBuiltInSlot
+        let bypassSlot = bypassActiveSlot
         let maxLim = RenderState.maxLimChannels
         slotActiveCh.update(repeating: 0, count: RenderState.maxSlots)
         slotDoneMask.update(repeating: 0, count: RenderState.maxSlots)
@@ -2166,6 +2529,24 @@ final class RenderState {
         curDelay.update(from: snapDelay, count: RenderState.maxSlots)
         frameCounter = now + Int64(n)
         if calibActive && frameCounter > calibEnd { calibActive = false }
+    }
+
+    /// Writes the Original (bypass) stereo into `rawRingL/R` at the processed path's write position,
+    /// with the master EQ's loudness change so EQ on/off keeps the A/B level-matched.
+    private func writeRawRing(_ n: Int) {
+        let eqApplies = meqOn && (source == .tap || source == .file || source == .multichannel)
+        let gT: Float = eqApplies ? Float(pow(10.0, meqLoudDB / 20.0)) : 1
+        let g0 = rawEqGainCur
+        let invN = 1 / Float(n)
+        let base = inCount - Int64(N)
+        for i in 0..<n {
+            let g = g0 + (gT - g0) * Float(i) * invN
+            let idx = Int(base + Int64(i)) & mask
+            let l = rawL[i], r = rawR[i]
+            rawRingL[idx] = l.isFinite ? l * g : 0
+            rawRingR[idx] = r.isFinite ? r * g : 0
+        }
+        rawEqGainCur = gT
     }
 
     // MARK: Upmixer
@@ -3003,11 +3384,12 @@ final class RenderState {
         }
     }
 
-    // MARK: Per-speaker output & Globally-Linked O(1) Lookahead Brickwall Limiter
+    // MARK: Per-speaker output & per-speaker O(1) Lookahead Brickwall Limiter
 
-    /// Globally-linked O(1) 5 ms lookahead brickwall limiter across ALL active speaker slots.
-    /// Guarantees wired (-0.5 dBFS) & BT (-1.0 dBFS) headroom while applying the exact same gain
-    /// reduction to every active speaker so front-vs-rear imaging never lurches on peaks!
+    /// O(1) 5 ms lookahead brickwall limiter, one per speaker. A speaker's channels share one gain
+    /// (L/R image of a stereo pair stays put); speakers are independent, because each plays the music at
+    /// its own sync delay and a cross-speaker link applied in wall-clock time would duck the others at the
+    /// wrong moment. Ceilings: wired -0.5 dBFS, Bluetooth -1.0 dBFS.
     private func applyGlobalLookaheadLimiter(n: Int) {
         let L = limiterLookaheadFrames
         let lMask = limMask
@@ -3015,109 +3397,106 @@ final class RenderState {
         let rel = limReleaseCoef
         let invL = 1.0 / Double(L)
         let maxF = RenderState.maxFrames
-
-        var wPos = Int(limWritePos)
-        var sIdx = limSampleIdx
-        var dqH = Int(limDequeHead)
-        var dqT = Int(limDequeTail)
-        var pEnv = limEnv
-        var hRem = limHoldRem
-        var bPos = Int(limBoxPos)
-        var bSum = limBoxSum
+        let cap = RenderState.limCap
+        let wStart = Int(limWritePos)
+        let sStart = limSampleIdx
         var minG: Float = 1.0
 
         // Channels that stopped feeding the limiter (slot silenced by A/B bypass, identify noise,
         // muting, layout change) get their delay lines cleared now, so they never replay stale audio
-        // when they come back.
+        // when they come back; a speaker that comes back starts with a clean detector.
         for s in 0..<RenderState.maxSlots {
             let nowCh = Int(slotActiveCh[s]), prev = Int(limPrevCh[s])
             if nowCh < prev {
-                let dBase = limDelay + s * RenderState.maxLimChannels * RenderState.limCap
-                for c in nowCh..<prev { (dBase + c * RenderState.limCap).update(repeating: 0, count: RenderState.limCap) }
+                let dBase = limDelay + s * RenderState.maxLimChannels * cap
+                for c in nowCh..<prev { (dBase + c * cap).update(repeating: 0, count: cap) }
             }
+            if prev == 0 && nowCh > 0 { resetSlotLimiter(s) }
             limPrevCh[s] = Int32(nowCh)
         }
 
-        for i in 0..<n {
-            // 1. Worst-case ceiling-normalized peak across all active slots/channels + NaN sanitizer + delay push.
-            var inNormPeak: Float = 0
-            for s in 0..<RenderState.maxSlots {
-                let chCnt = Int(slotActiveCh[s])
-                if chCnt <= 0 { continue }
-                let ceilInv: Float = slotIsBluetooth[s] ? (1.0 / 0.89125094) : (1.0 / 0.94406088)
-                let srcBase = slotBlocks + s * RenderState.maxLimChannels * maxF
-                let dBase = limDelay + s * RenderState.maxLimChannels * RenderState.limCap
+        for s in 0..<RenderState.maxSlots {
+            let chCnt = Int(slotActiveCh[s])
+            if chCnt <= 0 { continue }
+            let ceilInv: Float = slotIsBluetooth[s] ? (1.0 / 0.89125094) : (1.0 / 0.94406088)
+            let blk = slotBlocks + s * RenderState.maxLimChannels * maxF
+            let dBase = limDelay + s * RenderState.maxLimChannels * cap
+            let dqIdx = limDequeIdx + s * cap, dqVal = limDequeVal + s * cap
+            let box = limBoxRing + s * cap
+            var wPos = wStart
+            var sIdx = sStart
+            var dqH = Int(limDequeHead[s]), dqT = Int(limDequeTail[s])
+            var pEnv = limEnv[s]
+            var hRem = limHoldRem[s]
+            var bPos = Int(limBoxPos[s])
+            var bSum = limBoxSum[s]
+
+            for i in 0..<n {
+                // 1. Ceiling-normalized peak across this speaker's channels + NaN sanitizer + delay push.
+                var inNormPeak: Float = 0
                 for c in 0..<chCnt {
-                    var x = srcBase[c * maxF + i]
+                    var x = blk[c * maxF + i]
                     if !x.isFinite { x = 0 }
-                    dBase[c * RenderState.limCap + wPos] = x
+                    dBase[c * cap + wPos] = x
                     let norm = abs(x) * ceilInv
                     if norm > inNormPeak { inNormPeak = norm }
                 }
-            }
 
-            // 2. O(1) monotonic deque sliding maximum over window [sIdx - L, sIdx].
-            while dqH != dqT {
-                let back = (dqT - 1) & lMask
-                if limDequeVal[back] <= inNormPeak { dqT = back } else { break }
-            }
-            limDequeIdx[dqT] = sIdx
-            limDequeVal[dqT] = inNormPeak
-            dqT = (dqT + 1) & lMask
-            let minValid = sIdx - Int64(L)
-            while dqH != dqT && limDequeIdx[dqH] < minValid { dqH = (dqH + 1) & lMask }
-            let winMax = limDequeVal[dqH]
-
-            // 3. Peak hold + exponential release envelope.
-            if winMax >= pEnv {
-                pEnv = winMax
-                hRem = holdLen
-            } else if hRem > 0 {
-                hRem -= 1
-            } else {
-                pEnv = max(winMax, pEnv * rel)
-            }
-
-            // 4. O(1) boxcar moving average of target gain over L lookahead samples.
-            let gRaw: Float = pEnv > 1.0 ? (1.0 / pEnv) : 1.0
-            let oldG = limBoxRing[bPos]
-            limBoxRing[bPos] = gRaw
-            bSum += Double(gRaw) - Double(oldG)
-            bPos += 1
-            if bPos >= L { bPos = 0 }
-            let gSmooth = Float(min(1.0, max(0.0, bSum * invL)))
-            if gSmooth < minG { minG = gSmooth }
-
-            // 5. Apply exact same `gSmooth` to every active slot's delayed sample (zero image shift!).
-            let rPos = (wPos - L) & lMask
-            for s in 0..<RenderState.maxSlots {
-                let chCnt = Int(slotActiveCh[s])
-                if chCnt <= 0 { continue }
-                let dstBase = slotBlocks + s * RenderState.maxLimChannels * maxF
-                let dBase = limDelay + s * RenderState.maxLimChannels * RenderState.limCap
-                for c in 0..<chCnt {
-                    dstBase[c * maxF + i] = dBase[c * RenderState.limCap + rPos] * gSmooth
+                // 2. O(1) monotonic deque sliding maximum over window [sIdx - L, sIdx].
+                while dqH != dqT {
+                    let back = (dqT - 1) & lMask
+                    if dqVal[back] <= inNormPeak { dqT = back } else { break }
                 }
+                dqIdx[dqT] = sIdx
+                dqVal[dqT] = inNormPeak
+                dqT = (dqT + 1) & lMask
+                let minValid = sIdx - Int64(L)
+                while dqH != dqT && dqIdx[dqH] < minValid { dqH = (dqH + 1) & lMask }
+                let winMax = dqVal[dqH]
+
+                // 3. Peak hold + exponential release envelope.
+                if winMax >= pEnv {
+                    pEnv = winMax
+                    hRem = holdLen
+                } else if hRem > 0 {
+                    hRem -= 1
+                } else {
+                    pEnv = max(winMax, pEnv * rel)
+                }
+
+                // 4. O(1) boxcar moving average of target gain over L lookahead samples.
+                let gRaw: Float = pEnv > 1.0 ? (1.0 / pEnv) : 1.0
+                let oldG = box[bPos]
+                box[bPos] = gRaw
+                bSum += Double(gRaw) - Double(oldG)
+                bPos += 1
+                if bPos >= L { bPos = 0 }
+                let gSmooth = Float(min(1.0, max(0.0, bSum * invL)))
+                if gSmooth < minG { minG = gSmooth }
+
+                // 5. Same gain on every channel of this speaker's delayed sample.
+                let rPos = (wPos - L) & lMask
+                for c in 0..<chCnt {
+                    blk[c * maxF + i] = dBase[c * cap + rPos] * gSmooth
+                }
+                wPos = (wPos + 1) & lMask
+                sIdx += 1
             }
-
-            wPos = (wPos + 1) & lMask
-            sIdx += 1
+            if (sIdx & 4095) < Int64(n) {
+                var exact = 0.0
+                for k in 0..<L { exact += Double(box[k]) }
+                bSum = exact
+            }
+            limDequeHead[s] = Int32(dqH)
+            limDequeTail[s] = Int32(dqT)
+            limEnv[s] = pEnv
+            limHoldRem[s] = hRem
+            limBoxPos[s] = Int32(bPos)
+            limBoxSum[s] = bSum
         }
 
-        if (sIdx & 4095) < Int64(n) {
-            var exact = 0.0
-            for k in 0..<L { exact += Double(limBoxRing[k]) }
-            bSum = exact
-        }
-
-        limWritePos = Int32(wPos)
-        limSampleIdx = sIdx
-        limDequeHead = Int32(dqH)
-        limDequeTail = Int32(dqT)
-        limEnv = pEnv
-        limHoldRem = hRem
-        limBoxPos = Int32(bPos)
-        limBoxSum = bSum
+        limWritePos = Int32((wStart + n) & lMask)
+        limSampleIdx = sStart + Int64(n)
 
         let blockGRDB: Float = minG < 0.999 ? 20.0 * log10f(max(minG, 1e-4)) : 0
         if blockGRDB < limiterGainReductionDB {
@@ -3134,7 +3513,7 @@ final class RenderState {
         let tb = RenderState.maxToneBands
         if let seq = readBegin(RenderState.hkTone + s) {
             stageD.update(from: tonePending + s * tb * 5, count: tb * 5)
-            for b in 0..<tb { stageD[50 + b] = tonePendingFreq[s * tb + b] }
+            for b in 0..<tb { stageD[50 + b] = tonePendingFreq[s * tb + b]; stageD[60 + b] = tonePendingGain[s * tb + b] }
             let pCount = tonePendingCount[s], pOn = tonePendingOn[s]
             if readValidate(RenderState.hkTone + s, seq) {
                 (toneCoef + s * tb * 5).update(from: stageD, count: tb * 5)
@@ -3150,7 +3529,7 @@ final class RenderState {
                         }
                     }
                 }
-                for b in 0..<tb { toneFreq[s * tb + b] = stageD[50 + b] }
+                for b in 0..<tb { toneFreq[s * tb + b] = stageD[50 + b]; toneGain[s * tb + b] = stageD[60 + b] }
                 toneOn[s] = pOn
             }
         }
@@ -3221,25 +3600,23 @@ final class RenderState {
         let limLo = min(chOff, maxLim - 1)
         let limHi = max(limLo + 1, min(chOff + ch, maxLim))
 
-        // Seamless A/B Original bypass: play raw stereo directly on `bypassSlot` only, silence others.
+        // A/B Original bypass: raw stereo on `bypassSlot` only, read at the same delayed point as the
+        // processed path (no time jump), crossfaded equal-power over 15 ms.
         let maxF = RenderState.maxFrames
         let slotBase = slotBlocks + s * maxLim * maxF
-        if bypassSlot >= 0 {
-            let invN = 1 / Float(n)
-            if Int32(s) == bypassSlot {
+        let x0 = bpX0, x1 = bpX1
+        let isBypassSlot = bypassSlot >= 0 && Int32(s) == bypassSlot
+        if bypassSlot >= 0 && x0 >= 1 && x1 >= 1 {
+            if isBypassSlot {
                 for lc in limLo..<limHi where (slotDoneMask[s] & (UInt32(1) << UInt32(lc))) == 0 {
-                    let dst = slotBase + lc * maxF
-                    let src = lc == 0 ? rawL : rawR
-                    for i in 0..<n {
-                        let mg = m0 + (mt - m0) * Float(i) * invN
-                        dst[i] = src[i] * mg
-                    }
+                    addOriginal(s, slotBase + lc * maxF, lc, n, now, m0: m0, mt: mt, w0: 1, w1: 1, replace: true)
                     slotDoneMask[s] |= UInt32(1) << UInt32(lc)
                 }
                 slotActiveCh[s] = max(slotActiveCh[s], Int32(limHi))
             }
             return
         }
+        let fading = bypassSlot >= 0 && (x0 > 0 || x1 > 0)
 
         // Test noise (identify, point-to-place, surround check) on one speaker, silence on the rest.
         let noise = identifySlot >= 0 && now < identifyEnd
@@ -3291,18 +3668,15 @@ final class RenderState {
                 slotTmp.update(repeating: 0, count: n)
             } else {
                 let r = vring + v * RenderState.ringSize
-                let start1 = now - lat - Int64(d1)
-                let start0 = now - lat - Int64(d0)
                 let amb = hasAmbience
                 let rearSpk = lay.pointee.isRear[v]
-                let extra: Int
-                if amb {
-                    let capMs: Double = upmixPreset == .music ? 3.0 : (upmixPreset == .balanced ? 5.0 : 8.0)
-                    let baseCap = Int((capMs / 1000.0 * rtRate).rounded())
-                    extra = min(Int(lay.pointee.extraDelay[v]), baseCap + Int(lay.pointee.asymDelay[v]))
-                } else {
-                    extra = 0
-                }
+                // Rear precedence delay (the user's rearDelayMs, 12 ms default) keeps the front as the anchor.
+                // Capped at 15 ms for every preset, and applied in Stereo (clean) too, where the rears play the
+                // full L/R signal and would otherwise pull the vocal into your head.
+                let capFrames = Int((15.0 / 1000.0 * rtRate).rounded()) + Int(lay.pointee.asymDelay[v])
+                let extra: Int = (amb || rtDirect) ? min(Int(lay.pointee.extraDelay[v]), capFrames) : 0
+                let dStart1 = now - lat - Int64(d1 + (rtDirect ? extra : 0))
+                let dStart0 = now - lat - Int64(d0 + (rtDirect ? extra : 0))
                 let aStart1 = now - lat - Int64(d1 + extra)
                 let aStart0 = now - lat - Int64(d0 + extra)
                 let rGain = lay.pointee.rearGain[v]
@@ -3311,11 +3685,11 @@ final class RenderState {
                 // MaxxBass virtual harmonics strictly on front speakers (never on rear / bassSlot!).
                 let vbW: Float = (bmOn && !isBass) ? lay.pointee.frontBassW[v] : 0
                 for i in 0..<n {
-                    var x = r[Int(start1 + Int64(i)) & mask]
+                    var x = r[Int(dStart1 + Int64(i)) & mask]
                     if d0 != d1 {
                         let t = Float(i) * invN
-                        let x0 = r[Int(start0 + Int64(i)) & mask]
-                        x = x0 + (x - x0) * t
+                        let xo = r[Int(dStart0 + Int64(i)) & mask]
+                        x = xo + (x - xo) * t
                     }
                     if amb && rearSpk && rGain > 0 {
                         var aSig = aRing[Int(aStart1 + Int64(i)) & mask]
@@ -3384,7 +3758,43 @@ final class RenderState {
                     dst[i] += lo * lowShare * (bg0 + (bg1 - bg0) * Float(i) * invN)
                 }
             }
+            // A/B crossfade in progress: processed x cos, Original (bypass slot only) x sin.
+            if fading && !noise {
+                for i in 0..<n {
+                    let x = x0 + (x1 - x0) * Float(i) * invN
+                    dst[i] *= cosf(x * (Float.pi / 2))
+                }
+                if isBypassSlot {
+                    addOriginal(s, dst, lc, n, now, m0: m0, mt: mt, w0: x0, w1: x1, replace: false)
+                }
+            }
         }
         slotActiveCh[s] = max(slotActiveCh[s], Int32(limHi))
+    }
+
+    /// Adds (or writes) the time-aligned Original stereo for slot `s`, limiter channel `lc`, weighted by
+    /// sin(x * pi/2) with x ramping w0 -> w1: master volume, Original's level-match makeup and the slot's trim.
+    @inline(__always)
+    private func addOriginal(_ s: Int, _ dst: UnsafeMutablePointer<Float>, _ lc: Int, _ n: Int, _ now: Int64,
+                             m0: Float, mt: Float, w0: Float, w1: Float, replace: Bool) {
+        let ring = lc == 0 ? rawRingL : rawRingR
+        let lat = Int64(RenderState.processingLatency)
+        let d0 = Int64(curDelay[s]), d1 = Int64(snapDelay[s])
+        let st1 = now - lat - d1, st0 = now - lat - d0
+        let sg0 = curGain[s], sg1 = snapGain[s]
+        let o0 = omk0, o1 = omk1
+        let invN = 1 / Float(n)
+        let full = w0 >= 1 && w1 >= 1
+        for i in 0..<n {
+            let t = Float(i) * invN
+            var x = ring[Int(st1 + Int64(i)) & mask]
+            if d0 != d1 {
+                let xo = ring[Int(st0 + Int64(i)) & mask]
+                x = xo + (x - xo) * t
+            }
+            let g = (m0 + (mt - m0) * t) * (o0 + (o1 - o0) * t) * (sg0 + (sg1 - sg0) * t)
+            let w: Float = full ? 1 : sinf((w0 + (w1 - w0) * t) * (Float.pi / 2))
+            if replace { dst[i] = x * g * w } else { dst[i] += x * g * w }
+        }
     }
 }

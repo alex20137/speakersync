@@ -345,12 +345,18 @@ struct CalibrationPanel: View {
                         Text(m.name).lineLimit(1)
                         Text(String(format: "+%.1f ms", m.offsetMs)).monospacedDigit()
                         Text(String(format: "%.1f dB", m.levelDB)).monospacedDigit()
-                        Image(systemName: m.statusSymbol)
-                            .foregroundStyle(!m.ok ? .red : m.driftMsPerSec != nil ? .yellow : .green)
+                        Image(systemName: m.ok && m.timingWandered ? "exclamationmark.triangle.fill" : m.statusSymbol)
+                            .foregroundStyle(!m.ok ? .red : (m.driftMsPerSec != nil || m.timingWandered) ? .yellow : .green)
                             .help(m.driftNote ?? String(format: "SNR %.0f dB, spread %.1f ms", m.snrDB, m.jitterMs))
                     }
                     .font(.callout)
                 }
+            }
+            ForEach(model.lastMeasurements.compactMap(\.jitterNote), id: \.self) { note in
+                Label(note, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             ForEach(model.lastMeasurements.compactMap(\.driftNote), id: \.self) { note in
                 Label(note, systemImage: "exclamationmark.triangle")
@@ -462,6 +468,12 @@ struct VideoSyncControls: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            if let bt = model.bluetoothAddedMs {
+                Text(String(format: "Bluetooth adds ~%.0f ms: the Mac's speakers wait for the Bluetooth ones. Turn the Bluetooth speakers off when you need low latency (playing along, games).", bt))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if model.lipSyncOn {
                 HStack {
                     Text("Video delay").font(.callout)
@@ -839,5 +851,15 @@ struct SurroundCheckView: View {
         .frame(width: 520)
         .onAppear { model.startSurroundCheck() }
         .onDisappear { model.stopSurroundCheck() }
+    }
+}
+
+private extension SlotMeasurement {
+    /// Timing spread above the normal fit's 6 ms limit: the speaker passed on the median of its
+    /// chirps, but its timing wandered while measuring (often a Bluetooth speaker still waking up).
+    var timingWandered: Bool { ok && driftMsPerSec == nil && jitterMs > 6 }
+    var jitterNote: String? {
+        guard timingWandered else { return nil }
+        return String(format: "%@'s timing wandered ±%.0f ms while measuring — run Quick Sync again (it may still have been waking up).", name, jitterMs / 2)
     }
 }
