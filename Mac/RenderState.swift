@@ -1162,6 +1162,15 @@ final class RenderState {
 
     /// RBJ low- or high-shelf filter (Double precision): [b0, b1, b2, a1, a2].
     static func shelfCoefs(lowShelf: Bool, freq: Double, gainDB: Double, slope: Double = 0.7, sampleRate: Double) -> [Double] {
+        var c = [Double](repeating: 0, count: 5)
+        c.withUnsafeMutableBufferPointer { buf in
+            shelfCoefs(lowShelf: lowShelf, freq: freq, gainDB: gainDB, slope: slope, sampleRate: sampleRate, into: buf.baseAddress!)
+        }
+        return c
+    }
+
+    /// Non-allocating RBJ low- or high-shelf filter: writes [b0, b1, b2, a1, a2] into `c`.
+    static func shelfCoefs(lowShelf: Bool, freq: Double, gainDB: Double, slope: Double = 0.7, sampleRate: Double, into c: UnsafeMutablePointer<Double>) {
         let f = min(freq, sampleRate * 0.45)
         let A = pow(10, gainDB / 40)
         let w0 = 2 * Double.pi * f / sampleRate
@@ -1170,18 +1179,18 @@ final class RenderState {
         let sq = 2 * A.squareRoot() * alpha
         if lowShelf {
             let a0 = (A + 1) + (A - 1) * cs + sq
-            return [A * ((A + 1) - (A - 1) * cs + sq) / a0,
-                    2 * A * ((A - 1) - (A + 1) * cs) / a0,
-                    A * ((A + 1) - (A - 1) * cs - sq) / a0,
-                    -2 * ((A - 1) + (A + 1) * cs) / a0,
-                    ((A + 1) + (A - 1) * cs - sq) / a0]
+            c[0] = A * ((A + 1) - (A - 1) * cs + sq) / a0
+            c[1] = 2 * A * ((A - 1) - (A + 1) * cs) / a0
+            c[2] = A * ((A + 1) - (A - 1) * cs - sq) / a0
+            c[3] = -2 * ((A - 1) + (A + 1) * cs) / a0
+            c[4] = ((A + 1) + (A - 1) * cs - sq) / a0
         } else {
             let a0 = (A + 1) - (A - 1) * cs + sq
-            return [A * ((A + 1) + (A - 1) * cs + sq) / a0,
-                    -2 * A * ((A - 1) + (A + 1) * cs) / a0,
-                    A * ((A + 1) + (A - 1) * cs - sq) / a0,
-                    2 * ((A - 1) - (A + 1) * cs) / a0,
-                    ((A + 1) - (A - 1) * cs - sq) / a0]
+            c[0] = A * ((A + 1) + (A - 1) * cs + sq) / a0
+            c[1] = -2 * A * ((A - 1) + (A + 1) * cs) / a0
+            c[2] = A * ((A + 1) + (A - 1) * cs - sq) / a0
+            c[3] = 2 * ((A - 1) - (A + 1) * cs) / a0
+            c[4] = ((A + 1) - (A - 1) * cs - sq) / a0
         }
     }
 
@@ -1286,9 +1295,8 @@ final class RenderState {
 
         let lowDB = min(9.0, 0.30 * dynCurAttDB)
         let highDB = min(3.5, 0.12 * dynCurAttDB)
-        let loC = RenderState.shelfCoefs(lowShelf: true, freq: 100, gainDB: lowDB, slope: 0.7, sampleRate: sampleRate)
-        let hiC = RenderState.shelfCoefs(lowShelf: false, freq: 6000, gainDB: highDB, slope: 0.7, sampleRate: sampleRate)
-        for k in 0..<5 { dynCoef[k] = loC[k]; dynCoef[5 + k] = hiC[k] }
+        RenderState.shelfCoefs(lowShelf: true, freq: 100, gainDB: lowDB, slope: 0.7, sampleRate: sampleRate, into: dynCoef)
+        RenderState.shelfCoefs(lowShelf: false, freq: 6000, gainDB: highDB, slope: 0.7, sampleRate: sampleRate, into: dynCoef + 5)
 
         func filterChannel(_ x: UnsafeMutablePointer<Float>, _ idx: Int) {
             let z = dynState + idx * 4
@@ -2947,8 +2955,8 @@ final class RenderState {
         // Seamless A/B Original bypass: play raw stereo directly on `bypassSlot` only, silence others.
         let maxF = RenderState.maxFrames
         let slotBase = slotBlocks + s * RenderState.maxLimChannels * maxF
+        let limCh = max(0, min(ch, RenderState.maxLimChannels - chOff))
         if bypassSlot >= 0 {
-            let limCh = min(ch, RenderState.maxLimChannels - chOff)
             let invN = 1 / Float(n)
             if Int32(s) == bypassSlot {
                 for c in 0..<limCh {
@@ -2989,7 +2997,6 @@ final class RenderState {
         let subOnly = isBass && bmSubOnly
         let lowShare: Float = lay.pointee.slotVirtual[s * 2] != lay.pointee.slotVirtual[s * 2 + 1] ? 0.70710678 : 1
         let lStart1 = now - lat - Int64(d1), lStart0 = now - lat - Int64(d0)
-        let limCh = min(ch, RenderState.maxLimChannels - chOff)
 
         for c in 0..<limCh {
             let gc = min(chOff + c, 1)

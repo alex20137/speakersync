@@ -248,8 +248,8 @@ enum SurroundFormat: String, Codable, CaseIterable, Identifiable {
             // psychoacoustic elevation EQ, all-pass decorrelation, and front-rear elevation spread.
             c += [Channel(label: kAudioChannelLabel_VerticalHeightLeft, name: "Ltf", azimuth: -30, kind: .overhead, gain: 0.75),
                   Channel(label: kAudioChannelLabel_VerticalHeightRight, name: "Rtf", azimuth: 30, kind: .overhead, gain: 0.75),
-                  Channel(label: kAudioChannelLabel_TopBackLeft, name: "Ltr", azimuth: -145, kind: .overhead, gain: 0.75),
-                  Channel(label: kAudioChannelLabel_TopBackRight, name: "Rtr", azimuth: 145, kind: .overhead, gain: 0.75)]
+                  Channel(label: kAudioChannelLabel_LeftTopRear, name: "Ltr", azimuth: -145, kind: .overhead, gain: 0.75),
+                  Channel(label: kAudioChannelLabel_RightTopRear, name: "Rtr", azimuth: 145, kind: .overhead, gain: 0.75)]
         }
         return c
     }

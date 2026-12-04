@@ -313,6 +313,10 @@ final class AppModel: ObservableObject {
         }
         server.start()
         meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 15, repeats: true) { [weak self] _ in self?.tickMeters() }
+        // Clean up at quit even when no window ever appeared (menu-bar-only use).
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.shutdown()
+        }
         loading = false
     }
 
@@ -712,7 +716,11 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private var didShutDown = false
+
     func stop() {
+        // Pause playback first so audio doesn't carry on unheard or burst out of the MacBook speakers.
+        if running || starting { MediaControl.pause(reason: "stop") }
         disconnectGraceWorkItem?.cancel()
         reconnectWorkItem?.cancel()
         detachedSpeakers.removeAll()
@@ -733,6 +741,9 @@ final class AppModel: ObservableObject {
 
     /// Called at quit: put the Mac's output back and tear everything down synchronously.
     func shutdown() {
+        guard !didShutDown else { return }
+        didShutDown = true
+        if running || starting { MediaControl.pause(reason: "quit") }
         volumeKeyTap.stop()
         driverVolumeObserver?.invalidate()
         saveNow()
@@ -1306,7 +1317,12 @@ final class AppModel: ObservableObject {
                     return
                 }
                 self.micRecorder = rec
-                self.engine.startCalibration(plan)
+                guard self.engine.startCalibration(plan) else {
+                    _ = rec.stop()
+                    self.micRecorder = nil
+                    self.calibPhase = .failed("A speaker dropped out before calibrating. Try again.")
+                    return
+                }
                 self.calibPhase = .recording(start: Date(), duration: plan.recordDuration, viaPhone: false)
                 DispatchQueue.main.asyncAfter(deadline: .now() + plan.recordDuration) {
                     guard self.micRecorder === rec else { return }
@@ -1358,7 +1374,13 @@ final class AppModel: ObservableObject {
             self.stopSurroundCheck()
             self.quickResyncInProgress = true
             self.micRecorder = rec
-            self.engine.startCalibration(plan)
+            guard self.engine.startCalibration(plan) else {
+                _ = rec.stop()
+                self.micRecorder = nil
+                self.quickResyncInProgress = false
+                self.calibPhase = .failed("A speaker dropped out before re-syncing. Try again.")
+                return
+            }
             let dur = plan.preroll + Double(ids.count * plan.reps) * plan.spacing + 0.65
             self.calibPhase = .recording(start: Date(), duration: dur, viaPhone: false)
             DispatchQueue.main.asyncAfter(deadline: .now() + dur) { [weak self] in
@@ -1641,9 +1663,19 @@ final class AppModel: ObservableObject {
             beginCalibration(verify: verify, phone: conn)
         case .recordingStarted(let id):
             guard let plan = currentPlan, plan.id == id else { return }
+            guard engine.startCalibration(plan) else {
+                let msg = "A speaker dropped out before calibrating. Try again."
+                calibPhase = .failed(msg)
+                conn.send(ServerMessage.error(msg))
+                return
+            }
             startMacDualRecordIfSafe(plan: plan)
-            engine.startCalibration(plan)
             calibPhase = .recording(start: Date(), duration: plan.recordDuration, viaPhone: true)
+            // If the phone vanishes mid-calibration, don't stay stuck "Recording on iPhone".
+            DispatchQueue.main.asyncAfter(deadline: .now() + plan.recordDuration + 30) { [weak self] in
+                guard let self, self.currentPlan?.id == plan.id, case .recording(_, _, true) = self.calibPhase else { return }
+                self.calibPhase = .failed("No result from the iPhone.")
+            }
         case .calibrationResult(let r):
             applyCalibration(r)
         case .calibrationFailed(_, let reason):
@@ -2005,7 +2037,7 @@ final class AppModel: ObservableObject {
             upmixPreset = p
         }
         if d.object(forKey: "masterDB") != nil { masterDB = d.double(forKey: "masterDB") }
-        masterMuted = d.bool(forKey: "masterMuted")
+        masterMuted = false // Launch unmuted so audio never starts silently dead.
         if let f = d.string(forKey: "surroundFormat").flatMap(SurroundFormat.init(rawValue:)) { surroundFormat = f }
         if d.object(forKey: "matchLevels") != nil { matchLevels = d.bool(forKey: "matchLevels") }
         clockUID = d.string(forKey: "clockUID")

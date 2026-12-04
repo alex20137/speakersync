@@ -265,6 +265,7 @@ final class RemoteModel: ObservableObject {
     // MARK: Calibration
 
     func calibrate(verify: Bool) {
+        guard !calib.busy, directionDone == nil else { return }
         calibIsFull = !verify
         MicRecorder.requestPermission { [weak self] ok in
             guard let self else { return }
@@ -272,10 +273,11 @@ final class RemoteModel: ObservableObject {
                 self.calib = .failed(MicRecorder.RecorderError.denied.localizedDescription)
                 return
             }
+            guard !self.calib.busy, self.directionDone == nil else { return }
             self.calib = .requesting
             self.send(.startCalibration(verify: verify))
-            DispatchQueue.main.asyncAfter(deadline: .now() + 14) {
-                if self.calib == .requesting { self.calib = .failed("The Mac didn't respond. Is SpeakerSync running there?") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
+                if self?.calib == .requesting { self?.calib = .failed("The Mac didn't respond. Is SpeakerSync playing there?") }
             }
         }
     }
