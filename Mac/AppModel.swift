@@ -238,6 +238,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var detachedSpeakers: [String: String] = [:]
     /// Undoable toast shown when Bluetooth auto-switching activates a `RoomProfile`.
     @Published var autoSwitchToast: (name: String, previous: RoomProfile)?
+    /// Optional placement tip after the turn-around pass (a wide gap across your left or right side).
+    @Published private(set) var speakerHint: String? { didSet { scheduleBroadcast() } }
     /// True when the native `SpeakerSync.driver` HAL plugin is installed.
     @Published private(set) var driverInstalled = SpeakerSyncDriver.isInstalled
     /// Whether macOS Accessibility trust is granted for the fallback `CGEventTap` volume keys.
@@ -654,7 +656,8 @@ final class AppModel: ObservableObject {
             lipSyncOn: lipSyncOn,
             videoAdjustMs: videoAdjustMs,
             surroundFormat: surroundFormat,
-            lastUsed: Date()
+            lastUsed: Date(),
+            calibratedHere: upmix.seatCalibrated ?? false
         )
     }
 
@@ -664,6 +667,115 @@ final class AppModel: ObservableObject {
         profileStore.markUsed(p.id)
         scheduleBroadcast()
         return p
+    }
+
+    /// Seat picker: saves the current setup as a named seat ("Sofa", "At the Mac"…) and makes it
+    /// active. Seats share the same speakers, so Bluetooth auto-switching stays off for them.
+    /// The "calibrated here" seal carries over only in the "calibrate, then tap +" flow (no seat was
+    /// active). Saving while another seat is active means you moved: that seat's measurements are
+    /// a starting point, not a calibration of this one, so the new seat starts unsealed.
+    @discardableResult
+    func saveSeat(name: String, icon: String = "sofa.fill") -> RoomProfile {
+        if profileStore.activeProfileID != nil, upmix.seatCalibrated == true {
+            upmix.seatCalibrated = false
+            lastDelayCalFromPhone = false
+        }
+        return saveCurrentAsProfile(name: name, icon: icon, autoSwitch: false)
+    }
+
+    /// Deletes a seat / profile and tells the iPhone.
+    func deleteProfile(_ id: UUID) {
+        profileStore.delete(id)
+        scheduleBroadcast()
+    }
+
+    /// Asks first: a seat holds its own measured delays, levels and speaker positions.
+    func confirmDeleteProfile(_ id: UUID) {
+        guard let p = profileStore.profile(for: id) else { return }
+        let a = NSAlert()
+        a.messageText = "Delete \u{201C}\(p.name)\u{201D}?"
+        a.informativeText = "Its delays, levels and speaker positions are removed. This can't be undone."
+        a.alertStyle = .warning
+        a.addButton(withTitle: "Delete").hasDestructiveAction = true
+        a.addButton(withTitle: "Cancel")
+        if a.runModal() == .alertFirstButtonReturn { deleteProfile(id) }
+    }
+
+    /// Whether the delays now in use were measured at the listening seat (iPhone calibration).
+    /// The turn-around pass only seals a seat when they were; after a Mac-mic calibration the delays
+    /// are right for the Mac, not for where you turned around.
+    private var lastDelayCalFromPhone = false
+
+    func renameProfile(_ id: UUID, to name: String) {
+        profileStore.rename(id, to: name)
+        scheduleBroadcast()
+    }
+
+    /// The listener's seat was (re)measured (`calibrated` true), measured somewhere else (false: the
+    /// Mac's own mic), or only re-timed (nil: Quick Re-Sync keeps the flag). Updates
+    /// `UpmixSettings.seatCalibrated` and stores the measured per-speaker configs in the active seat
+    /// profile, so switching away and back restores this calibration rather than an older one.
+    private func recordSeatCalibration(calibrated: Bool?) {
+        if let calibrated, (upmix.seatCalibrated ?? false) != calibrated {
+            upmix.seatCalibrated = calibrated
+        }
+        if let id = profileStore.activeProfileID {
+            profileStore.storeSeatCalibration(id, configs: configs, calibratedHere: calibrated)
+        }
+        scheduleBroadcast()
+    }
+
+    /// After the turn-around pass: if two neighbouring speakers are more than 110° apart and the gap
+    /// covers your left (−90°) or right (+90°), suggest a small speaker there. Same speaker positions
+    /// the renderer uses (stereo pairs at ± spread, Sub-only bass speaker left out).
+    static func speakerHint(azimuths: [Double]) -> String? {
+        let az = azimuths.map(Placement.normalize).sorted()
+        guard az.count >= 2 else { return nil }
+        var left = false, right = false
+        for i in az.indices {
+            let a = az[i]
+            var b = az[(i + 1) % az.count]
+            if b <= a { b += 360 }
+            guard b - a > 110 else { continue }
+            func covers(_ t: Double) -> Bool {
+                let tt = t <= a ? t + 360 : t
+                return tt > a && tt < b
+            }
+            if covers(-90) { left = true }
+            if covers(90) { right = true }
+        }
+        switch (left, right) {
+        case (true, true): return "Small speakers at your left and right (about 90°) would give you real sides."
+        case (true, false): return "A small speaker at your left (about 90°) would give you a real left side."
+        case (false, true): return "A small speaker at your right (about 90°) would give you a real right side."
+        default: return nil
+        }
+    }
+
+    private static let dismissedHintKey = "speakerHintDismissed.v1"
+
+    private func refreshSpeakerHint() {
+        var az: [Double] = []
+        let bi = bassSlotIndex ?? -1
+        for (i, uid) in activeUIDs.enumerated() {
+            let c = configs[uid] ?? SpeakerConfig()
+            if bass.on && bass.subOnly && i == bi { continue }
+            let chs = engine.slots.first { $0.uid == uid }?.outputChannels ?? 2
+            if c.stereoPair && chs >= 2 {
+                az.append(c.azimuth - c.spread); az.append(c.azimuth + c.spread)
+            } else {
+                az.append(c.azimuth)
+            }
+        }
+        let hint = Self.speakerHint(azimuths: az)
+        let dismissed = UserDefaults.standard.string(forKey: Self.dismissedHintKey)
+        speakerHint = hint == dismissed ? nil : hint
+    }
+
+    /// Hides the tip; the same tip doesn't come back after later turn-around passes.
+    func dismissSpeakerHint() {
+        if let h = speakerHint { UserDefaults.standard.set(h, forKey: Self.dismissedHintKey) }
+        speakerHint = nil
     }
 
     func seedStarterProfilesIfEmpty() {
@@ -696,7 +808,12 @@ final class AppModel: ObservableObject {
             }
         }
         configs = merged
-        upmix = profile.upmix
+        // Seat picker: one assignment, so the renderer sees the seat's settings and its
+        // "calibrated at this seat" flag together.
+        var seatUpmix = profile.upmix
+        seatUpmix.seatCalibrated = profile.calibratedHere
+        lastDelayCalFromPhone = profile.calibratedHere
+        upmix = seatUpmix
         eq = profile.eq
         bass = profile.bass
         tone = profile.tone
@@ -960,6 +1077,11 @@ final class AppModel: ObservableObject {
         save()
         pushParams()
         scheduleBroadcast()
+        // A speaker moved by hand: an old "add a speaker" tip may no longer apply (never adds a new tip
+        // outside the turn-around pass).
+        if speakerHint != nil, old.mapValues(\.azimuth) != configs.mapValues(\.azimuth) {
+            refreshSpeakerHint()
+        }
         if running && !starting {
             let enabledNow = Set(activeDevices.map(\.uid))
             if enabledNow != Set(activeUIDs) {
@@ -1347,9 +1469,16 @@ final class AppModel: ObservableObject {
         configs = cfgs
     }
 
-    func identify(_ uid: String, seconds: Double = 1.5) {
+    /// Test-sound style for identify / surround check: chimes (default) or birdsong. Saved under its own key.
+    @Published var testSoundBirds: Bool = UserDefaults.standard.bool(forKey: "testSoundBirds.v1") {
+        didSet { UserDefaults.standard.set(testSoundBirds, forKey: "testSoundBirds.v1") }
+    }
+
+    /// `locate`: the brighter, faster chimes made for placing a speaker by ear.
+    func identify(_ uid: String, seconds: Double = 1.5, locate: Bool = false) {
         guard running, let i = activeUIDs.firstIndex(of: uid) else { return }
         let rs = engine.rs
+        rs.testSoundMode = locate ? 1 : (testSoundBirds ? 2 : 0)
         rs.identifyEnd = rs.frameCounter + Int64(seconds * engine.sampleRate)
         rs.identifySlot = Int32(i)
     }
@@ -1636,6 +1765,9 @@ final class AppModel: ObservableObject {
                             self.status = "Quick re-synced \(offsets.count) speakers in 2.5 s\(geomNote)"
                             self.calibPhase = .done
                             self.save()
+                            // Re-timed only (seat-compensated via the stored seat-to-Mac offsets):
+                            // keep the seat's flag, store the new delays in the active seat.
+                            self.recordSeatCalibration(calibrated: nil)
                             self.scheduleBroadcast()
                         }
                     } catch {
@@ -1809,6 +1941,11 @@ final class AppModel: ObservableObject {
         calibratedSet = Set(good.map(\.id))
         resyncPrompt = nil
         if plan.sweepDuration != nil { lastSetupSummary = summary }
+        // Seat flag: measured at the seat with the iPhone → calibrated here (only if every speaker
+        // was heard). The Mac's own mic measures at the Mac, not necessarily where you sit → not
+        // seat-calibrated, so at-the-seat-only rendering stays off.
+        if !plan.useCurrentDelays { lastDelayCalFromPhone = planFromPhone }
+        recordSeatCalibration(calibrated: planFromPhone ? (bad.isEmpty ? true : nil) : false)
         save()
         calibPhase = bad.isEmpty ? .done
             : .failed("Synced \(good.count) speakers. Couldn't reliably hear \(bad.map(\.name).joined(separator: ", ")) — turn it up and calibrate again.")
@@ -1923,7 +2060,15 @@ final class AppModel: ObservableObject {
                 let name = engine.slots.first { $0.uid == c.slotID }?.name ?? c.slotID
                 Self.log.notice("direction \(name, privacy: .public): azimuth \(c.azimuthDeg ?? .nan) deg, confidence \(c.confidence ?? .nan), turned \(heading)")
             }
-            if currentPlan?.id == id { calibPhase = calibratedSet.isEmpty ? .idle : .done }
+            if currentPlan?.id == id {
+                calibPhase = calibratedSet.isEmpty ? .idle : .done
+                // The azimuths (sent just before this message) were measured at this seat.
+                // Seal the seat only if the delays were also measured here (iPhone); otherwise keep the flag.
+                if cues.contains(where: { $0.azimuthDeg?.isFinite == true }) {
+                    recordSeatCalibration(calibrated: lastDelayCalFromPhone ? true : nil)
+                }
+                refreshSpeakerHint()
+            }
         case .setTrim(let id, let ms):
             configs[id]?.trimMs = max(-400, min(400, ms))
         case .setGain(let id, let db):
@@ -1932,6 +2077,8 @@ final class AppModel: ObservableObject {
             configs[id]?.muted = muted
         case .identify(let id):
             if id.isEmpty { engine.rs.identifySlot = -1 } else { identify(id) }
+        case .identifyToLocate(let id):
+            if id.isEmpty { engine.rs.identifySlot = -1 } else { identify(id, seconds: 2.5, locate: true) }
         case .setAzimuth(let id, let az):
             configs[id]?.azimuth = Placement.normalize(az.rounded())
         case .setMaster(let db):
@@ -1989,10 +2136,19 @@ final class AppModel: ObservableObject {
             autoLevel = a
         case .setRunning(let on):
             if on && !running { start() } else if !on && running { stop() }
-        case .setUpmix(let u):
+        case .setUpmix(var u):
+            // The seat flag is the Mac's (seat picker); older remotes don't send it.
+            u.seatCalibrated = upmix.seatCalibrated
             upmix = u
         case .orbitTest(let on):
             setOrbit(on)
+        case .saveSeat(let name, let icon):
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            saveSeat(name: trimmed.isEmpty ? "Seat" : String(trimmed.prefix(40)), icon: icon)
+        case .renameProfile(let id, let name):
+            renameProfile(id, to: String(name.prefix(40)))
+        case .dismissSpeakerHint:
+            dismissSpeakerHint()
         }
     }
 
@@ -2095,7 +2251,9 @@ final class AppModel: ObservableObject {
             activeTest: activeTestMode,
             filePlaying: filePlaying,
             hfpMicWarning: hfpMicWarning,
-            autoLevel: autoLevel
+            autoLevel: autoLevel,
+            seatCalibratedProfileIDs: profileStore.profiles.filter(\.calibratedHere).map(\.id),
+            speakerHint: speakerHint
         )
     }
 

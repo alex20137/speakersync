@@ -327,16 +327,16 @@ struct RenderTest {
             }
             let spread = (levels.max() ?? 0) - (levels.min() ?? 0)
             check(spread < 3.5, String(format: "circling test loudness varies by %.2f dB around the lap (want < 3.5)", spread))
-            // In step: at the left side (between MacBook-left and the left-rear speaker) both play the
-            // same noise, so with no rear delay they correlate strongly at lag 0.
-            let sideStart = lap + lap * 3 / 4 - lap / 48     // around -90°
+            // In step: front-left (about -45°, before the side snaps to the rear speaker at 60-80°: section 49)
+            // is a MacBook + left-rear phantom; both play the same noise, so they correlate strongly at lag 0.
+            let sideStart = lap + lap * 7 / 8 - lap / 48     // around -45°
             let mac = out[0][0], rear = out[1][0]
             var xy = 0.0, xx = 0.0, yy = 0.0
             for i in sideStart..<(sideStart + lap / 24) {
                 xy += Double(mac[i] * rear[i]); xx += Double(mac[i] * mac[i]); yy += Double(rear[i] * rear[i])
             }
             let corr = xy / max((xx * yy).squareRoot(), 1e-12)
-            check(corr > 0.9, String(format: "circling test front/rear in step at the side: correlation %.2f (want > 0.9)", corr))
+            check(corr > 0.9, String(format: "circling test front/rear in step at front-left: correlation %.2f (want > 0.9)", corr))
         }
 
         // 7. Point-to-place heading math (CoreMotion yaw grows counter-clockwise; azimuth grows to the right).
@@ -481,6 +481,89 @@ struct RenderTest {
             check(ref[0] < -100, String(format: "test noise: only the chosen speaker plays (other %.0f dB)", ref[0]))
             check(abs(quiet[1] - ref[1] + 12.04) < 0.5, String(format: "test noise follows the volume: %+.1f dB at -12 dB", quiet[1] - ref[1]))
             check(abs(trimmed[1] - ref[1] + 6.02) < 0.5, String(format: "test noise follows the speaker's level: %+.1f dB at -6 dB", trimmed[1] - ref[1]))
+        }
+
+        // 10b. Test sound: soft chimes (or birdsong), a tune per speaker, quiet, the same every time.
+        do {
+            let lay = [SlotLayout(azimuth: -45, stereoPair: false, spread: 0, channels: 1),
+                       SlotLayout(azimuth: 45, stereoPair: false, spread: 0, channels: 1)]
+            let cycles = 375                                       // 4 s of 512-frame blocks
+            func capture(mode: Int32) -> (out: [Float], rig: Rig) {
+                var rig = Rig(slots: lay, settings: UpmixSettings())
+                rig.rs.testSoundMode = mode
+                rig.rs.identifySlot = 1
+                rig.rs.identifyEnd = rig.rs.frameCounter + Int64(cycles * 512)
+                let z = [Float](repeating: 0, count: 4800)
+                return (rig.run(left: z, right: z, cycles: cycles)[1][0], rig)
+            }
+            func share(_ x: [Float], hp: Double?, lp: Double?) -> Double {
+                var y = x.map { Double($0) }
+                func pass(_ c: [Double]) { var z1 = 0.0, z2 = 0.0
+                    for i in y.indices { let v = c[0] * y[i] + z1; z1 = c[1] * y[i] - c[3] * v + z2; z2 = c[2] * y[i] - c[4] * v; y[i] = v } }
+                if let f = hp { let c = RenderState.butterworth(lowPass: false, freq: f, sampleRate: 48000); pass(c); pass(c) }
+                if let f = lp { let c = RenderState.butterworth(lowPass: true, freq: f, sampleRate: 48000); pass(c); pass(c) }
+                return y.reduce(0) { $0 + $1 * $1 } / (x.reduce(0) { $0 + Double($1 * $1) } + 1e-30)
+            }
+            func frames10ms(_ x: [Float]) -> [Double] {
+                stride(from: 0, to: x.count - 479, by: 480).map { i in 10 * log10(x[i..<i + 480].reduce(0) { $0 + Double($1 * $1) } / 480 + 1e-20) }
+            }
+            for (mode, name, notes, per) in [(Int32(0), "chimes", 6...7, 0.70), (Int32(1), "locate chimes", 9...11, 0.42)] {
+                let (x, _) = capture(mode: mode)
+                let (x2, _) = capture(mode: mode)
+                check(x == x2, "test sound \(name): identical every time it starts")
+                let lo = share(x, hp: nil, lp: 150), mid = share(x, hp: 300, lp: 3000), hiss = share(x, hp: 10000, lp: nil)
+                check(lo < 0.02 && mid > 0.30 && hiss < 0.04,
+                      String(format: "test sound %@: spectrum <150 Hz %.3f (<0.02), 300-3000 Hz %.2f (>0.30), >10 kHz %.3f (<0.04)", name, lo, mid, hiss))
+                // Brightness where it matters for placing a sound: the first 50 ms of each note.
+                let P = Int(per * 48000)
+                var att: [Float] = []
+                for o in stride(from: 0, to: x.count - 2400, by: P) { att += x[o..<o + 2400] }
+                let hfAtt = share(att, hp: 2000, lp: 10000)
+                check(hfAtt > (mode == 1 ? 0.07 : 0.03),
+                      String(format: "test sound %@: 2-10 kHz in note onsets %.2f (> %.2f)", name, hfAtt, mode == 1 ? 0.07 : 0.03))
+                let peak = x.reduce(0) { max($0, abs($1)) }
+                let f = frames10ms(x), fmax = f.max() ?? -200
+                check(peak < 0.32 && fmax > -32 && fmax < -18,
+                      String(format: "test sound %@: peak %.1f dBFS (< -10), loudest 10 ms %.1f dBFS (-32...-18) at full volume", name, 20 * log10(Double(peak)), fmax))
+                // Notes: an onset is a 10 ms frame >= 6 dB above the one before; each note fades >= 18 dB before the next.
+                var onsets = 0, last = -99
+                for i in 1..<f.count where f[i] > f[i - 1] + 6 && f[i] > fmax - 15 && i - last > 10 { onsets += 1; last = i }
+                let firstLoud = f.firstIndex { $0 > fmax - 12 } ?? 99
+                var minDip = 999.0
+                for o in stride(from: P, to: x.count - 480, by: P) {
+                    let e0 = x[(o - P)..<(o - P + 480)].reduce(0) { $0 + Double($1 * $1) }
+                    let e1 = x[(o - 480)..<o].reduce(0) { $0 + Double($1 * $1) }
+                    minDip = min(minDip, 10 * log10(e0 / (e1 + 1e-30)))
+                }
+                check(notes.contains(onsets) && firstLoud <= 3 && minDip > 18,
+                      String(format: "test sound %@: %d notes in 4 s, first within %d0 ms, each fades %.0f dB (>18) before the next", name, onsets, firstLoud, minDip))
+            }
+            // Each speaker gets its own tune, so they're easy to tell apart.
+            do {
+                var r0 = Rig(slots: lay, settings: UpmixSettings()); r0.rs.identifySlot = 0
+                r0.rs.identifyEnd = r0.rs.frameCounter + Int64(cycles * 512)
+                let z = [Float](repeating: 0, count: 4800)
+                let s0 = r0.run(left: z, right: z, cycles: cycles)[0][0]
+                let (s1, _) = capture(mode: 0)
+                check(s0 != s1 && s0.reduce(0) { max($0, abs($1)) } > 0.01, "test sound: each speaker plays its own tune")
+            }
+            // Birdsong option: high, chirpy, mostly quiet between phrases.
+            do {
+                let (x, _) = capture(mode: 2)
+                let lo = share(x, hp: nil, lp: 1000), f = frames10ms(x), fmax = f.max() ?? -200
+                let quiet = Double(f.filter { $0 < fmax - 30 }.count) / Double(f.count)
+                let peak = x.reduce(0) { max($0, abs($1)) }
+                check(lo < 0.02 && quiet > 0.4 && peak < 0.32 && fmax > -32,
+                      String(format: "test sound birds: <1 kHz %.3f, quiet %.0f%% of the time, peak %.1f dBFS", lo, quiet * 100, 20 * log10(Double(peak))))
+            }
+            // A new test (new end time) restarts the pattern from its first burst.
+            var (first, rig) = capture(mode: 0)
+            rig.rs.identifyEnd = rig.rs.frameCounter + Int64(40 * 512)
+            let z = [Float](repeating: 0, count: 4800)
+            let again = rig.run(left: z, right: z, cycles: 40)[1][0]
+            // (Skip the first 5 ms: the limiter's lookahead still holds the end of the previous test.)
+            let lookahead = 256
+            check(Array(first[lookahead..<(40 * 512)]) == Array(again[lookahead...]), "test sound: a new identify starts the same sound again from its onset")
         }
 
         // 11. Calibration sweeps: after the chirps, one sweep per speaker, in order, at the chirps' level.
@@ -1840,6 +1923,8 @@ struct RenderTest {
 
         // 46. Side channels: the rear speaker's share is all-pass decorrelated (wider MacBook + rear phantom),
         //     the front share is untouched, energy is unchanged; non-side channels are not touched.
+        //     Lss itself snaps to the -145° rear speaker (section 49), so here the check is that it plays there,
+        //     decorrelated and at full energy, with nothing left on the MacBook.
         do {
             var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
             let wn = noise(48000, seed: 51)
@@ -1867,9 +1952,10 @@ struct RenderTest {
             }
             let eA = rearE([4: wn]), eB = rearE([6: wn]), eAB = rearE([4: wn, 6: wn])
             let coh = 10 * log10(eAB / pow(eA.squareRoot() + eB.squareRoot(), 2))
-            check(cFront > 0.9999 && abs(cRear) < 0.6 && bestLag <= 48 && abs(10 * log10(eOut / eIn)) < 0.1 && abs(coh) < 0.3,
-                  String(format: "side Lss: front share untouched (corr %.5f), rear speaker decorrelated (corr %.2f, peak at %.2f ms, want <= 1 ms), energy %+.3f dB; side+rear pan on the rear speaker adds coherently (%+.2f dB vs coherent sum, want 0; no comb)",
-                         cFront, cRear, Double(bestLag) / 48, 10 * log10(eOut / eIn), coh))
+            let frontShare = energy(front, from: 0) / max(eIn, 1e-30)
+            check(frontShare < 1e-4 && abs(cRear) < 0.6 && bestLag <= 48 && abs(10 * log10(eOut / eIn)) < 0.1 && abs(coh) < 0.3,
+                  String(format: "side Lss: snapped to the rear speaker (MacBook share %.5f, corr %.2f), rear speaker decorrelated (corr %.2f, peak at %.2f ms, want <= 1 ms), energy %+.3f dB; side+rear pan on the rear speaker adds coherently (%+.2f dB vs coherent sum, want 0; no comb)",
+                         frontShare, cFront, cRear, Double(bestLag) / 48, 10 * log10(eOut / eIn), coh))
         }
 
         // 47. LFE with bass management off plays from every speaker, band-limited by the 120 Hz LR4 low-pass.
@@ -1901,6 +1987,38 @@ struct RenderTest {
             let l = meas(.s51, 0), ls = meas(.s51, 4), lss = meas(.s71, 4), lrs = meas(.s71, 6)
             check(abs(ls - l - 1.49) < 0.1 && abs(lss - l - 1.49) < 0.1 && abs(lrs - l) < 0.1,
                   String(format: "leveler weights vs L: Ls(110°) %+.2f, Lss(90°) %+.2f, Lrs(145°) %+.2f dB (want +1.49 / +1.49 / 0; Lrs was +1.49)", ls - l, lss - l, lrs - l))
+        }
+
+        // 49. 7.1 rules for wide side gaps (MacBook pair + JBL -145° + Spark +115°): each side snaps to its
+        //     rear speaker, the rear gap favours the nearer speaker, power is constant, and symmetric layouts
+        //     (all gaps <= 90°, or ±30/±110) keep the plain table. The seat flag no longer changes the table.
+        do {
+            func table(_ slots: [SlotLayout], cal: Bool? = nil) -> [[Float]] {
+                var st = UpmixSettings(); st.mode = .surround; st.seatCalibrated = cal
+                var l = UpmixLayout.allocate()
+                l.build(slots: slots, settings: st, sampleRate: 48000)
+                let t = (0..<360).map { d in (0..<4).map { l.pan[d * UpmixLayout.maxVirtual + $0] } }
+                l.deallocate()
+                return t
+            }
+            let mine = [SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2),
+                        SlotLayout(azimuth: -145, stereoPair: false, spread: 0, channels: 1),
+                        SlotLayout(azimuth: 115, stereoPair: false, spread: 0, channels: 1)]
+            let t = table(mine)
+            let pw = t.map { $0.reduce(0) { $0 + Double($1 * $1) } }
+            let maxStep = (0..<360).map { d in (0..<4).map { abs(t[(d + 1) % 360][$0] - t[d][$0]) }.max() ?? 0 }.max() ?? 0
+            check(abs((pw.max() ?? 0) - 1) < 1e-4 && abs((pw.min() ?? 0) - 1) < 1e-4 && maxStep < 0.0785,
+                  String(format: "7.1 rules: constant power (%.5f...%.5f), largest step %.3f per degree (< 0.0785)", pw.min() ?? 0, pw.max() ?? 0, maxStep))
+            check(t[90][3] > 0.99 && t[270][2] > 0.99,
+                  String(format: "7.1 rules: right side plays from the Spark (%.2f), left side from the JBL (%.2f)", t[90][3], t[270][2]))
+            check(t[145][3] > 0.9 && t[215][2] > 0.99,
+                  String(format: "7.1 rules: right rear stays on the nearer Spark (%.2f), left rear on the JBL (%.2f)", t[145][3], t[215][2]))
+            check(t == table(mine, cal: true) && t == table(mine, cal: false), "7.1 rules: the seat flag doesn't change the pan table (hold-out check)")
+            let sym = table([SlotLayout(azimuth: 0, stereoPair: true, spread: 30, channels: 2),
+                             SlotLayout(azimuth: -110, stereoPair: false, spread: 0, channels: 1),
+                             SlotLayout(azimuth: 110, stereoPair: false, spread: 0, channels: 1)])
+            check(abs(sym[180][2] - 0.7071) < 1e-3 && abs(sym[180][3] - 0.7071) < 1e-3 && abs(sym[145][3] - Float(cos(Double.pi / 2 * 35 / 140))) < 1e-3,
+                  String(format: "7.1 rules: ±30/±110 keeps the plain rear crossfade (%.3f / %.3f at 180°)", sym[180][2], sym[180][3]))
         }
 
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")

@@ -42,7 +42,7 @@ if [ "$BUILD_ONLY" -eq 1 ]; then
   echo "To install system-wide:"
   echo "  sudo cp -R $BUNDLE /Library/Audio/Plug-Ins/HAL/"
   echo "  sudo chown -R root:wheel /Library/Audio/Plug-Ins/HAL/SpeakerSync.driver"
-  echo "  sudo launchctl kickstart -kp system/com.apple.audio.coreaudiod"
+  echo "  sudo killall coreaudiod   # launchd restarts it; works with SIP on"
   exit 0
 fi
 
@@ -50,5 +50,10 @@ echo "Installing to /Library/Audio/Plug-Ins/HAL/SpeakerSync.driver (requires adm
 sudo rm -rf /Library/Audio/Plug-Ins/HAL/SpeakerSync.driver
 sudo ditto --norsrc --noextattr --noqtn "$BUNDLE" /Library/Audio/Plug-Ins/HAL/SpeakerSync.driver
 sudo chown -R root:wheel /Library/Audio/Plug-Ins/HAL/SpeakerSync.driver
-sudo launchctl kickstart -kp system/com.apple.audio.coreaudiod
+# Restart Core Audio so it loads the new driver. `launchctl kickstart` on coreaudiod is refused
+# while System Integrity Protection is on (error 150), so stop it with killall instead: launchd
+# restarts it straight away. This works with SIP fully enabled - nothing here touches SIP.
+if ! sudo launchctl kickstart -kp system/com.apple.audio.coreaudiod 2>/dev/null; then
+  sudo killall coreaudiod
+fi
 echo "Installed! Select \"SpeakerSync\" in SpeakerSync or System Settings > Sound."

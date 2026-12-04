@@ -12,7 +12,15 @@ struct CalibrationPanel: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Sync & Setup").font(.title3.weight(.semibold))
 
+                // Seat picker: profile = seat, one tap applies that seat's calibration.
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Seat").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    SeatPicker()
+                }
+
                 phase
+
+                SpeakerHintBanner()
 
                 // Compact iPhone status
                 HStack(spacing: 8) {
@@ -808,9 +816,16 @@ struct SurroundCheckView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Surround check").font(.title2.weight(.semibold))
-            Text("Sit in your listening spot. Noise plays on each speaker in turn. They should all sound **equally loud** and come from **where the map shows**. Use − and + to even them out.")
+            Text("Sit in your listening spot. A few soft notes play on each speaker in turn. They should all sound **equally loud** and come from **where the map shows**. Use − and + to even them out.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            Picker("Test sound", selection: $model.testSoundBirds) {
+                Text("Chimes").tag(false)
+                Text("Birdsong").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 260)
+            .help("Chimes are best for matching levels; birdsong is high and chirpy, good for hearing direction")
 
             VStack(spacing: 6) {
                 ForEach(model.activeDevices) { d in

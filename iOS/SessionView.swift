@@ -196,6 +196,123 @@ private struct MiniTransportBar: View {
     }
 }
 
+// MARK: - Seat picker (room profile = seat)
+
+/// One-tap seat picker: each room profile is a seat ("Sofa", "At the Mac"…). Tapping one makes the
+/// Mac apply that seat's delays, levels and positions together. A seal marks seats calibrated there.
+/// Long-press a seat to rename it; + saves the current setup as a new seat.
+private struct SeatPickerSection: View {
+    @EnvironmentObject var model: RemoteModel
+    let state: SessionState
+    let profiles: [RoomProfileSummary]
+
+    @State private var naming = false
+    @State private var renameTarget: RoomProfileSummary?
+    @State private var draftName = ""
+
+    private var calibratedIDs: Set<UUID> { Set(state.seatCalibratedProfileIDs ?? []) }
+    /// Older Macs don't report seat calibration: then the seat UI stays a plain profile list.
+    private var seatAware: Bool { state.seatCalibratedProfileIDs != nil }
+
+    var body: some View {
+        Section {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(profiles) { p in
+                        let active = state.activeProfileID == p.id
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            model.send(.selectProfile(p.id))
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: p.icon)
+                                Text(p.name)
+                                if calibratedIDs.contains(p.id) {
+                                    Image(systemName: "checkmark.seal.fill")
+                                        .foregroundStyle(active ? .white : .green)
+                                        .accessibilityLabel("calibrated at this seat")
+                                }
+                            }
+                            .font(.subheadline.weight(active ? .semibold : .regular))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(active ? Color.accentColor : Color.secondary.opacity(0.14)))
+                            .foregroundStyle(active ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            if seatAware {
+                                Button("Rename", systemImage: "pencil") {
+                                    draftName = p.name
+                                    renameTarget = p
+                                }
+                            }
+                        }
+                    }
+                    if seatAware {
+                        Button {
+                            draftName = ""
+                            naming = true
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(width: 34, height: 34)
+                                .background(Circle().fill(Color.secondary.opacity(0.14)))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("New seat")
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        } header: {
+            Text(seatAware ? "Seat" : "Room Profiles")
+        } footer: {
+            if seatAware {
+                Text(footer)
+            }
+        }
+        .alert("New seat", isPresented: $naming) {
+            TextField("Sofa, At the Mac…", text: $draftName)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") {
+                let name = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { return }
+                model.send(.saveSeat(name: name, icon: Self.icon(for: name)))
+            }
+        } message: {
+            Text("Saves the current speaker setup as a seat. Calibrate (or turn around once) while sitting there so it's measured at that seat.")
+        }
+        .alert("Rename seat", isPresented: Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })) {
+            TextField("Name", text: $draftName)
+            Button("Cancel", role: .cancel) { renameTarget = nil }
+            Button("Rename") {
+                let name = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let p = renameTarget, !name.isEmpty { model.send(.renameProfile(id: p.id, name: name)) }
+                renameTarget = nil
+            }
+        }
+    }
+
+    private var footer: String {
+        let calibrated = state.upmix.seatCalibrated ?? false
+        if let id = state.activeProfileID, let p = profiles.first(where: { $0.id == id }) {
+            return calibrated ? "\(p.name) was calibrated at this seat. If you move, pick your new seat here so sound stays placed around you."
+                : "\(p.name) isn't calibrated at this seat yet: sit there and calibrate (or turn around once) for the full effect."
+        }
+        return calibrated ? "Calibrated where you sit. Tap + to save it as a seat." : "Tap + to save a seat after calibrating there."
+    }
+
+    private static func icon(for name: String) -> String {
+        let n = name.lowercased()
+        if n.contains("mac") || n.contains("laptop") { return "laptopcomputer" }
+        if n.contains("desk") { return "desktopcomputer" }
+        if n.contains("bed") { return "bed.double.fill" }
+        if n.contains("chair") || n.contains("arm") { return "chair.lounge.fill" }
+        return "sofa.fill"
+    }
+}
+
 // MARK: - Tab 1: Room (360° Interactive Radar Stage, Profiles, Source, Lip-Sync)
 
 private struct RoomTabView: View {
@@ -240,29 +357,8 @@ private struct RoomTabView: View {
                         .listRowInsets(EdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 8))
                 }
 
-                if let profiles = s.profiles, !profiles.isEmpty {
-                    Section("Room Profiles") {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(profiles) { p in
-                                    let active = s.activeProfileID == p.id
-                                    Button {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        model.send(.selectProfile(p.id))
-                                    } label: {
-                                        Label(p.name, systemImage: p.icon)
-                                            .font(.subheadline.weight(active ? .semibold : .regular))
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 7)
-                                            .background(Capsule().fill(active ? Color.accentColor : Color.secondary.opacity(0.14)))
-                                            .foregroundStyle(active ? .white : .primary)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(.vertical, 4)
-                        }
-                    }
+                if let profiles = s.profiles {
+                    SeatPickerSection(state: s, profiles: profiles)
                 }
 
                 Section("Source & Surround Format") {

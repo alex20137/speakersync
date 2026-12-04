@@ -19,6 +19,11 @@ struct RoomProfile: Codable, Identifiable, Equatable {
     var videoAdjustMs: Double = 0
     var surroundFormat: SurroundFormat = .s714
     var lastUsed: Date?
+    /// True once a seat calibration (iPhone calibration / verify, or the turn-around direction pass)
+    /// finished while this profile was active: its delays, levels and positions were measured at this
+    /// seat. Drives `UpmixSettings.seatCalibrated` (seat-dependent rendering) when the profile is
+    /// applied. Profiles saved by older versions decode as false.
+    var calibratedHere: Bool = false
 
     var summary: RoomProfileSummary {
         RoomProfileSummary(
@@ -44,7 +49,8 @@ struct RoomProfile: Codable, Identifiable, Equatable {
         lipSyncOn: Bool = true,
         videoAdjustMs: Double = 0,
         surroundFormat: SurroundFormat = .s714,
-        lastUsed: Date? = nil
+        lastUsed: Date? = nil,
+        calibratedHere: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -60,6 +66,7 @@ struct RoomProfile: Codable, Identifiable, Equatable {
         self.videoAdjustMs = videoAdjustMs
         self.surroundFormat = surroundFormat
         self.lastUsed = lastUsed
+        self.calibratedHere = calibratedHere
     }
 
     // Tolerant decoding so profiles saved by older versions continue to load cleanly.
@@ -79,6 +86,7 @@ struct RoomProfile: Codable, Identifiable, Equatable {
         videoAdjustMs = try c.decodeIfPresent(Double.self, forKey: .videoAdjustMs) ?? 0
         surroundFormat = try c.decodeIfPresent(SurroundFormat.self, forKey: .surroundFormat) ?? .s714
         lastUsed = try c.decodeIfPresent(Date.self, forKey: .lastUsed)
+        calibratedHere = try c.decodeIfPresent(Bool.self, forKey: .calibratedHere) ?? false
     }
 }
 
@@ -86,6 +94,14 @@ struct RoomProfile: Codable, Identifiable, Equatable {
 final class RoomProfileStore: ObservableObject {
     static let profilesKey = "roomProfiles.v1"
     static let activeIDKey = "activeProfileID.v1"
+
+    /// Suggested seat names for the seat picker ("profile = seat").
+    static let seatSuggestions: [(name: String, symbol: String)] = [
+        ("Sofa", "sofa.fill"),
+        ("At the Mac", "laptopcomputer"),
+        ("Desk", "desktopcomputer"),
+        ("Bed", "bed.double.fill"),
+    ]
 
     static let availableIcons: [(name: String, symbol: String)] = [
         ("Speakers", "hifispeaker.2.fill"),
@@ -95,6 +111,8 @@ final class RoomProfileStore: ObservableObject {
         ("Music", "music.note"),
         ("Late Night", "moon.stars.fill"),
         ("Laptop", "laptopcomputer"),
+        ("Bed", "bed.double.fill"),
+        ("Chair", "chair.lounge.fill"),
     ]
 
     @Published private(set) var profiles: [RoomProfile] = []
@@ -148,6 +166,19 @@ final class RoomProfileStore: ObservableObject {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let idx = profiles.firstIndex(where: { $0.id == id }) else { return }
         profiles[idx].name = trimmed
+        persistProfiles()
+    }
+
+    /// Stores a finished seat calibration into profile `id`: the per-speaker configs measured there
+    /// (delays, levels, positions, Room EQ, seat-to-Mac offsets) and, when given, the
+    /// "calibrated at this seat" flag. Other settings (upmix, EQ, bass, lip-sync) are left alone.
+    func storeSeatCalibration(_ id: UUID, configs: [String: SpeakerConfig], calibratedHere: Bool?) {
+        guard let idx = profiles.firstIndex(where: { $0.id == id }) else { return }
+        var p = profiles[idx]
+        for (uid, cfg) in configs { p.configs[uid] = cfg }
+        if let calibratedHere { p.calibratedHere = calibratedHere }
+        guard p != profiles[idx] else { return }
+        profiles[idx] = p
         persistProfiles()
     }
 

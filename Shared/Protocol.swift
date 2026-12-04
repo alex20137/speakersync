@@ -77,6 +77,9 @@ struct UpmixSettings: Codable, Equatable {
     var bassToAll: Bool = true
     /// Extra delay for speakers behind you so the front stays the anchor (ms).
     var rearDelayMs: Double = 12
+    /// True when the active room profile was calibrated at the seat the listener is in now (set by the
+    /// Mac from the seat picker). Enables seat-dependent rendering such as front widening. nil = false.
+    var seatCalibrated: Bool? = nil
 }
 
 struct SlotInfo: Codable, Identifiable, Equatable {
@@ -142,6 +145,11 @@ struct SessionState: Codable, Equatable {
     var filePlaying: Bool? = nil
     var hfpMicWarning: String? = nil
     var autoLevel: AutoLevelSettings? = nil
+    /// Seat picker: IDs of the room profiles ("seats") calibrated at their seat (nil from older Macs).
+    var seatCalibratedProfileIDs: [UUID]? = nil
+    /// Optional, dismissible placement tip after the turn-around pass, e.g. "A small speaker at your
+    /// left (about 90°) would give you a real left side." nil = no tip.
+    var speakerHint: String? = nil
 }
 
 /// Lightweight 12 Hz live telemetry pushed to subscribed iOS remotes while in foreground.
@@ -311,6 +319,9 @@ enum ClientMessage: Codable {
     case setGain(slotID: String, gainDB: Double)
     case setMuted(slotID: String, muted: Bool)
     case identify(slotID: String)
+    /// Like `identify`, with the brighter test sound made for placing a speaker by ear (point-to-place).
+    /// Only sent to Macs that report `seatCalibratedProfileIDs` (same release); older Macs ignore it.
+    case identifyToLocate(slotID: String)
     case setMaster(db: Double)
     case setRunning(Bool)
     case setUpmix(UpmixSettings)
@@ -340,6 +351,12 @@ enum ClientMessage: Codable {
     case quickResync
     case setMeterSubscription(Bool)
     case setAutoLevel(AutoLevelSettings)
+    /// Seat picker: save the current speaker setup as a new named seat (room profile) and make it active.
+    case saveSeat(name: String, icon: String)
+    /// Seat picker: rename a seat (room profile).
+    case renameProfile(id: UUID, name: String)
+    /// Hide the current `SessionState.speakerHint`.
+    case dismissSpeakerHint
 }
 
 /// Mac -> iPhone

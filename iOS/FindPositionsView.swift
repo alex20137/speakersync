@@ -228,7 +228,9 @@ struct FindPositionsView: View {
                     .monospacedDigit()
                 HStack(spacing: 12) {
                     Button {
-                        model.send(.identify(slotID: s.id))
+                        // Brighter chimes for placing by ear, if the Mac knows them.
+                        model.send(model.state?.seatCalibratedProfileIDs != nil
+                                   ? .identifyToLocate(slotID: s.id) : .identify(slotID: s.id))
                     } label: {
                         Label("Identify", systemImage: "speaker.wave.2")
                     }
@@ -265,6 +267,23 @@ struct FindPositionsView: View {
             }
             .padding()
             .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+            if let hint = model.state?.speakerHint {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "lightbulb.fill").foregroundStyle(.yellow)
+                    Text(hint).font(.footnote)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button {
+                        model.send(.dismissSpeakerHint)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Hide tip")
+                }
+                .padding(12)
+                .background(Color.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+            }
             if auto, finalCovered < 300 {
                 Text(String(format: "You turned about %.0f°. A full circle gives the best result.", finalCovered))
                     .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)

@@ -116,30 +116,13 @@ struct MenuBarView: View {
             .labelsHidden()
             .help("Original: the Mac's own speakers alone, without the upmix, Room EQ or the other speakers. All modes are level-matched, so louder never wins by default.")
 
-            // Profile + Source
-            HStack {
-                Text("Profile").font(.caption).foregroundStyle(.secondary).frame(width: 48, alignment: .leading)
-                Menu {
-                    if profileStore.profiles.isEmpty {
-                        Button("Create starter presets") { model.seedStarterProfilesIfEmpty() }
-                    } else {
-                        ForEach(profileStore.profiles) { p in
-                            Button {
-                                model.applyProfile(p.id)
-                            } label: {
-                                Label(p.name, systemImage: p.id == profileStore.activeProfileID ? "checkmark" : p.icon)
-                            }
-                        }
-                    }
-                } label: {
-                    HStack {
-                        Text(profileStore.activeProfile?.name ?? "Custom")
-                            .lineLimit(1)
-                        Spacer()
-                    }
-                }
-                .controlSize(.small)
+            // Seat (room profile) + Source
+            HStack(alignment: .firstTextBaseline) {
+                Text("Seat").font(.caption).foregroundStyle(.secondary).frame(width: 48, alignment: .leading)
+                SeatPicker(compact: true)
             }
+
+            SpeakerHintBanner()
 
             HStack {
                 Text("Source").font(.caption).foregroundStyle(.secondary).frame(width: 48, alignment: .leading)

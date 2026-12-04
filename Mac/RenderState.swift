@@ -130,6 +130,9 @@ struct UpmixLayout {
         // (e.g. -150° left vs +120° right) gets symmetric ±90° phantom side energy splits.
         var leftSideGap: (front: Double, rear: Double, span: Double)? = nil
         var rightSideGap: (front: Double, rear: Double, span: Double)? = nil
+        // Side snap / seat-calibrated widening targets (group index of each side's rear speaker, its signed angle).
+        var leftRear: (gi: Int, az: Double)? = nil
+        var rightRear: (gi: Int, az: Double)? = nil
         if groups.count > 1 {
             for i in 0..<groups.count {
                 let a = groups[i].az
@@ -142,6 +145,7 @@ struct UpmixLayout {
                     let aNorm = Placement.normalize(a), bNorm = Placement.normalize(b)
                     if abs(bNorm) < 70 && abs(aNorm) >= 95 {
                         leftSideGap = (front: abs(bNorm), rear: abs(aNorm), span: span)
+                        leftRear = (gi: i, az: aNorm)
                     }
                 }
                 let p90 = (90.0 < a) ? (90.0 + 360.0) : 90.0
@@ -149,6 +153,7 @@ struct UpmixLayout {
                     let aNorm = Placement.normalize(a), bNorm = Placement.normalize(b)
                     if abs(aNorm) < 70 && abs(bNorm) >= 95 {
                         rightSideGap = (front: abs(aNorm), rear: abs(bNorm), span: span)
+                        rightRear = (gi: (i + 1) % groups.count, az: bNorm)
                     }
                 }
             }
@@ -167,6 +172,37 @@ struct UpmixLayout {
                 targetX90 = (90.0 - fMean) / (rMean - fMean)
             }
         }
+
+        // RULES2 (wide side gaps only; layouts whose gaps are all <= 90° are untouched).
+        // Side snap: a side's rear speaker that is lateral enough (<= 125° from front, e.g. a speaker at
+        // +115°) owns its side: targets 60-80° crossfade into it, from 80° to its own angle it plays alone.
+        // Without a calibration at the current seat, the deeper rear (e.g. -145°) snaps too: it can't make
+        // a true side, but it stops the image falling back onto the front pair or flipping sides off-centre.
+        // Front widening (seat-calibrated only): targets wider than the front speaker (L/R/Ltf/Rtf at ±30°)
+        // also play from that side's rear speaker at -5.5 dB of their power. Off-seat this flips L behind
+        // you, so it is gated on `seatCalibrated`.
+        //
+        // Both seat-dependent parts are OFF (Dec 2026 hold-out check: 120 unseen seats and rooms, speaker angles
+        // ±20°, distances ±30%, Bluetooth timing ±3 ms). Front widening and the lateral-only snap at a calibrated
+        // seat were no better than plain rules there (33 better / 23 worse vs 57 / 12 without them) and clearly
+        // worse when you move without switching seat (37 / 66 vs 95 / 4); the gain on the tuning room was overfit.
+        // `settings.seatCalibrated` is kept in the protocol and the seat UI, but the pan table no longer uses it.
+        let widenPow = 0.0                                   // was 0.28 (-5.5 dB) at a calibrated seat
+        let snapMaxAz = 170.0                                // was 125 at a calibrated seat
+        struct SideRule { var gi: Int; var sign: Double; var front: Double; var rear: Double; var snap: Bool }
+        var sideRules: [SideRule] = []
+        if let g = leftSideGap, let r = leftRear, g.span > 90, r.az <= -95, r.az > -170 {
+            sideRules.append(SideRule(gi: r.gi, sign: -1, front: g.front, rear: -r.az, snap: -r.az <= snapMaxAz))
+        }
+        if let g = rightSideGap, let r = rightRear, g.span > 90, r.az >= 95, r.az < 170 {
+            sideRules.append(SideRule(gi: r.gi, sign: 1, front: g.front, rear: r.az, snap: r.az <= snapMaxAz))
+        }
+        sideRules.removeAll { !$0.snap && widenPow == 0 }
+        /// Smooth 0...1 power ramp (sin²): zero slope at both ends, so gains have no corners.
+        func ramp(_ x: Double) -> Double { let c = max(0, min(1, x)); let s = sin(c * .pi / 2); return s * s }
+        /// Rear-gap crossfade curve favouring the nearer rear speaker (continuous S-curve, slope 2.1x at the
+        /// midpoint). At 30% of the gap it matches the prototype's x^1.6 (Rrs: 0.97 / 0.22 instead of 0.89 / 0.45).
+        let rearGamma = 2.1
 
         let degToRad = Double.pi / 180.0
         for d in 0..<360 {
@@ -246,6 +282,13 @@ struct UpmixLayout {
                                 }
                             } else {
                                 x = (t - a) / span
+                                if abs(aNorm) >= 95 && abs(bNorm) >= 95 && (!sideRules.isEmpty || abs(abs(aNorm) - abs(bNorm)) > 15) {
+                                    // Rear gap between the two rear speakers: favour the nearer one. Only for the
+                                    // layouts it was made for (a side rule is active, or the rear pair is lopsided,
+                                    // e.g. -135 / +115); symmetric layouts like ±30/±110 keep the plain crossfade.
+                                    let pa = pow(x, rearGamma), pb = pow(1 - x, rearGamma)
+                                    x = pa / (pa + pb)
+                                }
                             }
                             gains[i] = cos(x * .pi / 2)
                             gains[(i + 1) % groups.count] = sin(x * .pi / 2)
@@ -253,6 +296,18 @@ struct UpmixLayout {
                         break
                     }
                 }
+            }
+            for r in sideRules {
+                let u = target * r.sign            // degrees from front toward this side
+                guard u >= r.front, u <= r.rear else { continue }
+                let wStart = max(15.0, r.front)
+                let fWide = widenPow * ramp((u - wStart) / 15) * (1 - ramp((u - 60) / 20))
+                let fSnap = r.snap ? ramp((u - max(60.0, r.front)) / 20) : 0
+                let f = fSnap + (1 - fSnap) * fWide
+                if f <= 0 { continue }
+                // Power blend toward the rear speaker: sum of squares stays exactly what it was.
+                for k in 0..<gains.count { gains[k] = (gains[k] * gains[k] * (1 - f)).squareRoot() }
+                gains[r.gi] = (gains[r.gi] * gains[r.gi] + f).squareRoot()
             }
             for (gi, g) in groups.enumerated() {
                 let share = Float(g.members.count).squareRoot()
@@ -740,6 +795,12 @@ final class RenderState {
     var identifySlot: Int32 = -1
     var identifyEnd: Int64 = 0
     private var pink = (b0: Float(0), b1: Float(0), b2: Float(0), seed: UInt32(22222))
+    /// Test sound shape: 0 = gentle (identify, surround check, point-to-place), 1 = locate (by-ear calibration).
+    /// Set it before `identifyEnd` / `identifySlot`.
+    var testSoundMode: Int32 = 0           // 0 chimes (default), 1 brighter/faster chimes for by-ear placing, 2 birdsong
+    private var testSound = TestSound()
+    private var testSoundKey: Int64 = -1      // identifyEnd/slot of the test the pattern was started for
+    private var testSoundBlock: Int64 = -1    // frame of the block `noiseBuf` was last filled for
 
     // Built-in 5.1 / 7.1 / 7.1.4 Channel Walk test generator (zero-alloc on RT thread).
     private let walkAz = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxInputChannels)
@@ -1287,6 +1348,9 @@ final class RenderState {
         // 6. Channel walk pink-noise bandpass (300 Hz–4 kHz).
         RenderState.butterworth(lowPass: false, freq: 300, sampleRate: sr, into: walkBPCoef)
         RenderState.butterworth(lowPass: true, freq: 4000, sampleRate: sr, into: walkBPCoef + 5)
+
+        // 6b. Test sound (identify / surround check / by-ear calibration) filters.
+        testSound.configure(sampleRate: sr)
 
         // 7. Lookahead brickwall limiter timing (5 ms lookahead, 10 ms hold, 80 ms release).
         limiterLookaheadFrames = min(RenderState.limCap - 16, max(16, Int((RenderState.limiterLookaheadMs / 1000.0 * sr).rounded())))
@@ -3971,8 +4035,23 @@ final class RenderState {
                 slotPeak[s] = slotPeak[s] * 0.8
                 return
             }
-            let lvl = 0.6 * max(0.05, min(1, masterTarget))
-            for i in 0..<n { noiseBuf[i] = nextPink() * lvl }
+            // A slot can span several buffers (prepareSlot runs once per buffer): generate once per block,
+            // or the pattern would run faster and differ between the slot's channels.
+            if testSoundBlock != now {
+                testSoundBlock = now
+                let mode: TestSound.Mode = testSoundMode == 2 ? .birds : testSoundMode == 1 ? .locate : .gentle
+                // Each new test (new end time or speaker) restarts the pattern: it opens with an onset and sounds
+                // the same every time.
+                let key = identifyEnd &* 64 &+ Int64(identifySlot)
+                if key != testSoundKey || mode != testSound.mode {
+                    testSoundKey = key
+                    testSound.start(mode: mode, slot: Int(identifySlot))
+                }
+                // Default level: bursts ~6 dB below the old 0.6 x master pink noise (100 ms loudness, >150 Hz),
+                // peaks <= -10 dBFS at full volume.
+                let lvl = (mode == .locate ? 0.36 : 0.36) * max(0.05, min(1, masterTarget))
+                for i in 0..<n { noiseBuf[i] = testSound.next() * lvl }
+            }
         }
 
         let tg = snapGain[s]
@@ -4142,5 +4221,162 @@ final class RenderState {
             let w: Float = full ? 1 : sinf((w0 + (w1 - w0) * t) * (Float.pi / 2))
             if replace { dst[i] = x * g * w } else { dst[i] += x * g * w }
         }
+    }
+}
+
+// MARK: - Test sound
+
+/// SpeakerSync test sound: "soft surf" bursts of band-shaped pink noise.
+/// Allocation-free, lock-free, deterministic (seeded); safe to run on the render thread.
+/// Usage: `configure(sampleRate:)` (any thread before use, or render thread in configureRateDependentDSP),
+/// `start(mode:)` when a test begins (first sample is an onset), then `next()` per sample (output ~[-1, 1] before level).
+/// Peaceful test sound: soft mallet chimes (pentatonic, a different little tune per speaker) or
+/// birdsong. Real-time safe: no allocation, fixed voice pool, phasor oscillators (no trig per sample).
+struct TestSound {
+    enum Mode: Int { case gentle = 0, locate = 1, birds = 2 }
+
+    private struct Partial { var c = 0.0, s = 0.0, wr = 1.0, wi = 0.0, r = 1.0 }
+    private static let P = 5, V = 4
+    // Partial ratio / amplitude / T60 (s) - a soft kalimba / glass-bar timbre. The bright partials die fast,
+    // so the onset is crisp (easy to place) and the tail is a pure, warm tone.
+    @inline(__always) private static func partial(_ k: Int) -> (ratio: Double, amp: Double, t60: Double) {
+        switch k {
+        case 0: return (1.0, 1.00, 1.4)
+        case 1: return (2.0, 0.22, 0.9)
+        case 2: return (3.0, 0.10, 0.5)
+        case 3: return (5.40, 0.30, 0.30)
+        default: return (8.93, 0.20, 0.15)
+        }
+    }
+    // A-major pentatonic from A4, any number of octaves up (5 steps = 1 octave).
+    @inline(__always) private static func note(_ i: Int) -> Double {
+        let j = max(0, i), oct = Double(1 << (j / 5))
+        switch j % 5 {
+        case 0: return 440.00 * oct; case 1: return 493.88 * oct; case 2: return 554.37 * oct
+        case 3: return 659.26 * oct; default: return 739.99 * oct
+        }
+    }
+    // Four 4-note tunes; speaker slot picks one, so each speaker sounds a little different.
+    // Four 4-note tunes (scale steps); the speaker slot picks one, so each speaker sounds a little different.
+    @inline(__always) private static func tune(_ t: Int, _ i: Int) -> Int {
+        let j = i & 3
+        return (t & 3) + (j == 0 ? 0 : j == 1 ? 2 : j == 2 ? 4 : 3)
+    }
+
+    // Fixed pools allocated once at init (never on the audio thread; the struct lives as long as RenderState).
+    private let pv = UnsafeMutablePointer<Partial>.allocate(capacity: P * V)
+    private let att = UnsafeMutablePointer<Int>.allocate(capacity: V)   // samples left in each voice's soft attack
+    private var attLen = 1
+    private var nextVoice = 0
+    private var fs = 48000.0
+    private var t = 0, period = 1, step = 0, slot = 0
+    private var seed: UInt32 = 0x5EED_0001
+    // mallet tick: short band-limited noise
+    private var tick = 0, tickLen = 1, tz1: Float = 0, tz2: Float = 0
+    private var tickAmp: Float = 0
+    // birds
+    private var bPhase = 0.0, bChirp = 0, bChirpLen = 1, bInPhrase = 0, bF0 = 3000.0, bSweep = 0.0, bGap = 0, bTrill = 0.0
+    private(set) var mode = Mode.gentle
+
+    init(sampleRate: Double = 48000) {
+        pv.initialize(repeating: Partial(), count: TestSound.P * TestSound.V)
+        att.initialize(repeating: 0, count: TestSound.V)
+        fs = sampleRate; start(mode: .gentle)
+    }
+    mutating func configure(sampleRate: Double) { fs = sampleRate; start(mode: mode, slot: slot) }
+
+    @inline(__always) private mutating func rand() -> Double {
+        seed = seed &* 1664525 &+ 1013904223
+        return Double(seed >> 8) / 8388608 - 1
+    }
+
+    mutating func start(mode m: Mode, slot s: Int = 0) {
+        mode = m; slot = max(0, s); seed = 0x5EED_0001 &+ UInt32(slot) &* 7919
+        for i in 0..<(TestSound.P * TestSound.V) { pv[i] = Partial() }
+        for v in 0..<TestSound.V { att[v] = 0 }
+        attLen = max(1, Int((m == .locate ? 0.003 : 0.006) * fs))
+        tickLen = max(1, Int(0.004 * fs)); tick = tickLen
+        period = Int((m == .locate ? 0.42 : 0.70) * fs)
+        t = 0; step = 0; nextVoice = 0
+        bChirp = 0; bInPhrase = 0; bGap = 0; bPhase = 0; tz1 = 0; tz2 = 0
+        strike()
+    }
+
+    private mutating func strike() {
+        if mode == .birds { return }
+        // Locate (by-ear placing) plays an octave up, music-box register: far more 2-10 kHz in each onset,
+        // which is what the ear uses to place a sound.
+        let f0 = TestSound.note(TestSound.tune(slot, step) + (mode == .locate ? 5 : 0))
+        let vel = step % 4 == 0 ? 1.0 : 0.82 + 0.06 * rand()
+        let v = nextVoice; nextVoice = (nextVoice + 1) % TestSound.V
+        for k in 0..<TestSound.P {
+            let p = TestSound.partial(k)
+            let f = f0 * p.ratio
+            var q = Partial()
+            if f < min(fs * 0.45, 16000) {
+                let w = 2 * Double.pi * f / fs
+                q.r = pow(0.001, 1 / (p.t60 * (mode == .locate ? 0.7 : 1) * fs))
+                q.wr = cos(w) * q.r; q.wi = sin(w) * q.r
+                q.c = 0; q.s = p.amp * vel          // start at sine phase 0 -> no click
+            }
+            pv[v * TestSound.P + k] = q
+        }
+        att[v] = attLen
+        tick = 0; tickAmp = Float(mode == .locate ? 0.16 : 0.10) * Float(vel)
+        step += 1
+    }
+
+    @inline(__always) private mutating func birdSample() -> Double {
+        // Phrase: 3-6 descending/upward chirps 60-110 ms with 35-70 ms gaps, then ~0.8-1.3 s rest.
+        if bChirp <= 0 {
+            if bGap > 0 { bGap -= 1; return 0 }
+            if bInPhrase <= 0 {
+                bInPhrase = 3 + Int((rand() + 1) * 1.6)
+                bF0 = 2600 + 900 * (rand() + 1) + 250 * Double(slot % 4)
+            }
+            bInPhrase -= 1
+            bChirpLen = Int((0.06 + 0.025 * (rand() + 1)) * fs); bChirp = bChirpLen
+            bSweep = (rand() > -0.3 ? -1.0 : 0.6) * (700 + 500 * (rand() + 1))
+            bTrill = 28 + 10 * rand()
+            bGap = bInPhrase > 0 ? Int((0.035 + 0.018 * (rand() + 1)) * fs)
+                                 : Int((0.8 + 0.25 * (rand() + 1)) * fs)
+        }
+        let u = 1 - Double(bChirp) / Double(bChirpLen)       // 0..1 through the chirp
+        let f = bF0 + bSweep * u + 120 * sin(2 * Double.pi * bTrill * u * Double(bChirpLen) / fs)
+        bPhase += 2 * Double.pi * f / fs
+        if bPhase > 2 * Double.pi { bPhase -= 2 * Double.pi }
+        let e = sin(Double.pi * u); bChirp -= 1
+        return e * e * (sin(bPhase) + 0.18 * sin(2 * bPhase)) * 0.55
+    }
+
+    /// Next sample, peak around 0.5 before the caller's level.
+    @inline(__always) mutating func next() -> Float {
+        if mode == .birds { return Float(birdSample()) }
+        var y = 0.0
+        for v in 0..<TestSound.V {
+            var g = 1.0
+            if att[v] > 0 { let a = 1 - Double(att[v]) / Double(attLen); g = a * a * (3 - 2 * a); att[v] -= 1 }
+            let base = v * TestSound.P
+            for k in 0..<TestSound.P {
+                var q = pv[base + k]
+                if q.s == 0 && q.c == 0 { continue }
+                y += q.s * g
+                let c = q.c * q.wr - q.s * q.wi, s = q.c * q.wi + q.s * q.wr
+                q.c = c; q.s = s
+                if abs(c) + abs(s) < 1e-6 { q.c = 0; q.s = 0 }
+                pv[base + k] = q
+            }
+        }
+        var tk: Float = 0
+        if tick < tickLen {
+            let x = Float(rand())
+            // crude band-pass ~3-7 kHz: difference of two one-poles
+            tz1 += 0.55 * (x - tz1); tz2 += 0.2 * (x - tz2)
+            let w = sinf(Float.pi * Float(tick) / Float(tickLen))
+            tk = (tz1 - tz2) * w * w * tickAmp; tick += 1
+        }
+        t += 1
+        if t >= period { t = 0; strike() }
+        return Float(y * 0.34) + tk
     }
 }
