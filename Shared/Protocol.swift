@@ -43,6 +43,17 @@ enum Placement {
         return normalize(atan2(kSin, kCos) * 180 / .pi)
     }
 
+    /// Clockwise turn about the vertical (degrees) during `dt`, from the gyro rate and gravity, both in
+    /// device axes as CoreMotion reports them (rotationRate in rad/s, right-handed about the device axes;
+    /// gravity pointing down). ω·ĝ is the clockwise-from-above rate whatever way the phone is held, so
+    /// tilting it can't flip the heading. nil while gravity is unreliable (free fall, bad sample).
+    static func turnStepDeg(rotationRate w: (x: Double, y: Double, z: Double),
+                            gravity g: (x: Double, y: Double, z: Double), dt: Double) -> Double? {
+        let gLen = (g.x * g.x + g.y * g.y + g.z * g.z).squareRoot()
+        guard gLen > 0.5, dt > 0, dt < 0.25 else { return nil }
+        return (w.x * g.x + w.y * g.y + w.z * g.z) / gLen * dt * 180 / .pi
+    }
+
     static func shortName(for az: Double) -> String {
         let a = normalize(az)
         switch abs(a) {
@@ -79,6 +90,10 @@ struct UpmixSettings: Codable, Equatable {
     var bassToAll: Bool = true
     /// Extra delay for speakers behind you so the front stays the anchor (ms).
     var rearDelayMs: Double = 12
+    /// Optional seat-calibrated flag (compatibility with RenderState/Tests). nil = false.
+    var seatCalibrated: Bool? = nil
+    /// Optional opt-in wider sides (compatibility with RenderState/Tests). nil = off.
+    var widerSides: Bool? = nil
 }
 
 struct SlotInfo: Codable, Identifiable, Equatable {
@@ -184,6 +199,14 @@ extension MeterSnapshot {
     }
 }
 
+/// Shape of the short timing chirp.
+enum ChirpShape: String, Codable {
+    /// Original linear sweep (700 Hz–7 kHz by default). Shrill: most of its time is above 2 kHz.
+    case linear
+    /// Exponential (log) sweep, equal time per octave, gentle treble taper: a warm "whoop".
+    case log
+}
+
 /// The chirp sequence the Mac will play. The phone (or Mac mic) records it and
 /// works out each speaker's arrival time relative to the first one.
 struct CalibrationPlan: Codable, Equatable {
@@ -193,16 +216,19 @@ struct CalibrationPlan: Codable, Equatable {
     var spacing: Double = 1.2         // seconds between chirps
     var reps: Int = 4
     var chirpDuration: Double = 0.12   // longer chirp = more energy = quiet/far speakers still detected
-    var f0: Double = 700
-    var f1: Double = 7000
+    var f0: Double = 150
+    var f1: Double = 12000
     var preroll: Double = 0.5
     var useCurrentDelays: Bool = false // "verify" mode: chirps are delayed by each speaker's alignment
     /// Tone matching: after the timing chirps, each speaker plays one log sweep (40 Hz–16 kHz)
     /// this long, in the same order. nil = timing only (and what older versions send).
     var sweepDuration: Double? = nil
 
-    /// Direction pass: the phone records in stereo, held sideways, to find where speakers are.
+    /// Direction pass: the phone records to find where speakers are.
     var direction: Bool? = nil
+
+    /// Chirp shape (nil = `.linear` for older peers; new plans say `.log` explicitly).
+    var chirpShape: ChirpShape? = .log
 
     /// Silence after each sweep, for the speaker's delay and the room's decay.
     static let sweepGap = 0.7
@@ -217,6 +243,25 @@ struct CalibrationPlan: Codable, Equatable {
         let sweeps = sweepDuration.map { Double(slotIDs.count) * ($0 + Self.sweepGap) } ?? 0
         return preroll + Double(slotIDs.count * reps) * spacing + sweeps + 1.2
     }
+
+    /// Plan for turn-around calibration compatibility (tests & analyzer).
+    static func turnAround(slotIDs: [String], names: [String]) -> CalibrationPlan {
+        let n = max(1, slotIDs.count)
+        var p = CalibrationPlan(id: UUID(), slotIDs: slotIDs, slotNames: names)
+        p.direction = true
+        p.useCurrentDelays = true
+        p.spacing = max(0.5, min(0.75, 22.0 / Double(n * 12)))
+        p.reps = max(10, Int((22.0 / (Double(n) * p.spacing)).rounded()))
+        p.preroll = 0.5
+        p.sweepDuration = nil
+        return p
+    }
+}
+
+/// One CoreMotion heading sample recorded during a turn-around direction pass.
+struct HeadingSample: Codable, Equatable {
+    var t: Double
+    var turnDeg: Double
 }
 
 struct SlotMeasurement: Codable, Identifiable, Equatable {
@@ -239,6 +284,8 @@ struct SlotMeasurement: Codable, Identifiable, Equatable {
     var repOffsetsMs: [Double]? = nil
     /// Summary bass harmonic distortion (%) across 50–160 Hz from Farina ESS deconvolution.
     var thdBassPct: Double? = nil
+    /// 1/12-octave windowed response (finer than `responseDB`), for narrow room-mode EQ. Optional.
+    var fineResponseDB: [Double?]? = nil
 
     var statusSymbol: String { !ok ? "xmark.octagon.fill" : driftMsPerSec != nil ? "exclamationmark.triangle.fill" : "checkmark.circle.fill" }
     var driftNote: String? {
@@ -246,13 +293,17 @@ struct SlotMeasurement: Codable, Identifiable, Equatable {
     }
 }
 
-/// What a stereo direction pass heard from one speaker.
+/// Direction cue measured for one speaker (stereo ITD/ILD or turn-around azimuth).
 struct DirectionCue: Codable, Equatable {
     var slotID: String
     /// Left-mic arrival minus right-mic arrival (ms): positive = the speaker is to the right.
-    var itdMs: Double?
+    var itdMs: Double? = nil
     /// Left minus right level (dB).
-    var ildDB: Double?
+    var ildDB: Double? = nil
+    /// Clockwise from the front (−180…180). nil = undetermined.
+    var azimuthDeg: Double? = nil
+    /// 0…1 confidence when solved via turn-around pass.
+    var confidence: Double? = nil
 }
 
 struct CalibrationResult: Codable, Equatable {

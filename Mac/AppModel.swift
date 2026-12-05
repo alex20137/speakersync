@@ -1497,6 +1497,9 @@ final class AppModel: ObservableObject {
                     if k < full.thdBassPct.count {
                         enriched.measurements[k].thdBassPct = full.thdBassPct[k]
                     }
+                    if k < full.fineResponsesDB.count {
+                        enriched.measurements[k].fineResponseDB = full.fineResponsesDB[k]
+                    }
                     if k < full.impulses.count, let imp = full.impulses[k], imp.valid {
                         enriched.measurements[k].impulseEnvelope = CalibrationAnalyzer.analyzeImpulseEnvelope(
                             imp.rir, peakIndex: imp.peakIndex, sampleRate: sampleRate, durationMs: 30.0, points: 96
@@ -1577,25 +1580,12 @@ final class AppModel: ObservableObject {
 
         // 2. Post-EQ ITU-R BS.1770 K-weighted loudness matching (iPhone full calibration only; never on Verify).
         if matchLevels && planFromPhone && !plan.useCurrentDelays {
-            var postLevels: [String: Double] = [:]
-            for m in good {
-                if let resp = m.responseDB,
-                   let kw = ToneMatch.kWeightedLevelDB(
-                       response: resp,
-                       filters: tone.on ? cfgs[m.id]?.toneFilters : nil,
-                       sampleRate: engine.sampleRate
-                   ) {
-                    postLevels[m.id] = kw
-                } else {
-                    postLevels[m.id] = m.levelDB
-                }
+            var filters: [String: [ParametricBand]] = [:]
+            if tone.on {
+                for m in good { if let f = cfgs[m.id]?.toneFilters { filters[m.id] = f } }
             }
-            if let minLevel = postLevels.values.min() {
-                for m in good {
-                    let lvl = postLevels[m.id] ?? m.levelDB
-                    cfgs[m.id]?.gainDB = max(-14, min(0, ((minLevel - lvl) * 10).rounded() / 10))
-                }
-            }
+            let gains = ToneMatch.levelMatchGains(good, filters: filters, sampleRate: engine.sampleRate)
+            for (id, g) in gains { cfgs[id]?.gainDB = g }
         }
 
         configs = cfgs
@@ -1617,8 +1607,39 @@ final class AppModel: ObservableObject {
         let thdBass = ms.map(\.thdBassPct)
         var parts: [String] = []
         let bi = bassSpeakerUID.flatMap { uid in ms.firstIndex { $0.id == uid } }
-        if tone.autoBass, bass.on, let bi,
-           let setup = ToneMatch.bassSetup(responses, bassIndex: bi, thdByBand: thdByBand) {
+        var setup: (crossoverHz: Double, levelDB: Double)?
+        if tone.autoBass, bass.on, let bi {
+            setup = ToneMatch.bassSetup(responses, bassIndex: bi, thdByBand: thdByBand, sampleRate: engine.sampleRate)
+        }
+        let crossover = setup?.crossoverHz ?? bass.crossoverHz
+        var filters: [[ParametricBand]?] = []
+        if tone.on {
+            var front = Set<Int>(), rear = Set<Int>()
+            for (k, m) in ms.enumerated() {
+                guard let az = cfgs[m.id]?.azimuth else { continue }
+                let a = abs(Placement.normalize(az))
+                if a <= 75 { front.insert(k) } else if a >= 100 { rear.insert(k) }
+            }
+            filters = ToneMatch.parametricCorrections(
+                responses: responses,
+                fineResponses: ms.map { $0.ok ? $0.fineResponseDB : nil },
+                thdBassPct: thdBass,
+                thdByBand: thdByBand,
+                bassIndex: bass.on ? bi : nil,
+                crossoverHz: bass.on && bi != nil ? crossover : nil,
+                target: tone.targetCurve,
+                frontIndices: front,
+                rearIndices: rear,
+                sampleRate: engine.sampleRate
+            )
+        }
+        // Re-evaluate bass level after the bass speaker's own room-boom cuts below crossover x 1.3.
+        if let s0 = setup, let bi, bi < filters.count,
+           let bf = filters[bi]?.filter({ $0.gainDB < -0.05 && $0.freq < s0.crossoverHz * 1.3 }), !bf.isEmpty {
+            setup = ToneMatch.bassSetup(responses, bassIndex: bi, thdByBand: thdByBand, bassFilters: bf,
+                                        sampleRate: engine.sampleRate) ?? setup
+        }
+        if let setup, let bi {
             var b = bass
             b.crossoverHz = setup.crossoverHz
             b.levelDB = setup.levelDB
@@ -1626,18 +1647,9 @@ final class AppModel: ObservableObject {
             parts.append(String(format: "Bass: %@ ≤ %.0f Hz, %+.1f dB", ms[bi].name, setup.crossoverHz, setup.levelDB))
         }
         if tone.on {
-            let filters = ToneMatch.parametricCorrections(
-                responses: responses,
-                thdBassPct: thdBass,
-                thdByBand: thdByBand,
-                bassIndex: bass.on ? bi : nil,
-                crossoverHz: bass.on && bi != nil ? bass.crossoverHz : nil,
-                target: tone.targetCurve,
-                sampleRate: engine.sampleRate
-            )
             var n = 0
             for (k, m) in ms.enumerated() {
-                guard let f = filters[k] else { continue }
+                guard k < filters.count, let f = filters[k] else { continue }
                 cfgs[m.id]?.toneFilters = f
                 // Populate legacy 9-band summary for quick bar charts / older remote clients.
                 cfgs[m.id]?.toneDB = ToneMatch.eqBands.map { fc in
