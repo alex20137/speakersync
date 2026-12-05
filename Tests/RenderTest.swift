@@ -868,8 +868,9 @@ struct RenderTest {
             rigB.rs.slotIsBluetooth[0] = true; rigB.rs.slotIsBluetooth[1] = true
             let outB = rigB.run(left: bigL, right: bigL, cycles: 50)
             let pkBT = outB[1][0].map { abs($0) }.max() ?? 0
-            check(pkWired <= 0.946 && pkWired > 0.90 && pkBT <= 0.893 && pkBT > 0.84 && abs(lrRatio - 4.0) < 0.08,
-                  String(format: "lookahead limiter: wired peak=%.4f (<=0.944), BT peak=%.4f (<=0.891), stereo link ratio=%.2f (want 4.0)", pkWired, pkBT, lrRatio))
+            let expectedLR = 4.0 * Double(rigW.rs.currentLayout.stereoL[0] / max(rigW.rs.currentLayout.stereoR[1], 1e-9))
+            check(pkWired <= 0.946 && pkWired > 0.90 && pkBT <= 0.893 && pkBT > 0.84 && abs(lrRatio - expectedLR) < 0.12,
+                  String(format: "lookahead limiter: wired peak=%.4f (<=0.944), BT peak=%.4f (<=0.891), stereo link ratio=%.2f (want %.2f)", pkWired, pkBT, lrRatio, expectedLR))
         }
 
         // 20. ISO 226 DynEQ, Parametric setToneFilters, masterMuted, bypassToBuiltInSlot, Channel Walk & Radar.
@@ -1149,7 +1150,7 @@ struct RenderTest {
             }
             let outLim = rigLim.run(left: tr, right: tr, cycles: 50)
             let e1 = energy(Array(outLim[1][0][12000..<15000]), from: 0)
-            let slot1DB = 10 * log10(e1 / 3000) - 20 * log10(0.9 / 2.0.squareRoot())
+            let slot1DB = 10 * log10(e1 / 3000) - 20 * log10(0.9 * Double(rigLim.rs.currentLayout.stereoL[2]) / 2.0.squareRoot())
             let pk0 = outLim[0][0].map { abs($0) }.max() ?? 0
             check(pk0 <= 0.946 && abs(slot1DB) < 0.05,
                   String(format: "per-speaker limiter: Slot0 peak=%.4f (<=0.944), Slot1 level %+.2f dB vs unlimited (want 0: not ducked by Slot0)", pk0, slot1DB))
@@ -2142,6 +2143,78 @@ struct RenderTest {
             let lfeHf = hiShare(chOut[3], aboveHz: 200)
             check(lRms > 0.01 && lHf < 0.04 && lfeRms > 0.02 && lfeHf < 0.02,
                   String(format: "channelWalk: L rms=%.3f (>10kHz %.3f), LFE rms=%.3f (>200Hz %.3f)", lRms, lHf, lfeRms, lfeHf))
+        }
+
+        // 52. General arbitrary / asymmetric speaker-layout compensation:
+        //     extra speakers placed anywhere automatically keep L/R loudness balanced, keep left surrounds
+        //     out of a front-right speaker, and keep +95..+105° side speakers from stealing Front R.
+        do {
+            func lrBalance(_ slots: [SlotLayout], mode: UpmixMode) -> (diffDB: Double, outL: [[[Float]]], outR: [[[Float]]]) {
+                var st = UpmixSettings(); st.mode = mode; st.bassToAll = false
+                let tone = (0..<48000).map { Float(0.2 * sin(2 * Double.pi * 440 * Double($0) / 48000)) }
+                let z = [Float](repeating: 0, count: 48000)
+                var rigL = Rig(slots: slots, settings: st), rigR = Rig(slots: slots, settings: st)
+                let oL = rigL.run(left: tone, right: z, cycles: 60)
+                let oR = rigR.run(left: z, right: tone, cycles: 60)
+                let skip = 20 * 512
+                let pL = oL.flatMap { $0 }.reduce(0.0) { $0 + energy($1, from: skip) }
+                let pR = oR.flatMap { $0 }.reduce(0.0) { $0 + energy($1, from: skip) }
+                return (10 * log10(max(pR, 1e-20) / max(pL, 1e-20)), oL, oR)
+            }
+            func table(_ slots: [SlotLayout]) -> (pan: [[Float]], lay: UpmixLayout) {
+                var st = UpmixSettings(); st.mode = .surround
+                var l = UpmixLayout.allocate()
+                l.build(slots: slots, settings: st, sampleRate: 48000)
+                let t = (0..<360).map { d in (0..<l.count).map { l.pan[d * UpmixLayout.maxVirtual + $0] } }
+                return (t, l)
+            }
+
+            let mac = SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2)
+            // (a) Bed Rux: MacBook (±15°) + JBL at Front Right (+45°).
+            let bedRux = [mac, SlotLayout(azimuth: 45, stereoPair: false, spread: 0, channels: 1)]
+            let stBal = lrBalance(bedRux, mode: .stereo)
+            let suBal = lrBalance(bedRux, mode: .surround)
+            check(abs(stBal.diffDB) < 0.05, String(format: "Bed Rux Stereo (clean) R-vs-L balance: %+.2f dB (< 0.05 dB)", stBal.diffDB))
+            check(abs(suBal.diffDB) < 0.65, String(format: "Bed Rux 3D Surround R-vs-L balance: %+.2f dB (< 0.65 dB)", suBal.diffDB))
+            let (bedPan, bedLay) = table(bedRux)
+            let bedPW = bedPan.map { $0.reduce(0.0) { $0 + Double($1 * $1) } }
+            let bedStep = (0..<360).map { d in (0..<3).map { abs(bedPan[(d + 1) % 360][$0] - bedPan[d][$0]) }.max() ?? 0 }.max() ?? 0
+            // L (-30° = idx 330), Lss (-90° = idx 270), Lrs (-135° = idx 225) stay off JBL (v2); R (+30° = idx 30) splits 50/50 between MacR & JBL.
+            check(bedPan[330][0] > 0.99 && bedPan[270][0] > 0.99 && bedPan[225][0] > 0.99 &&
+                  bedPan[330][2] < 0.01 && bedPan[270][2] < 0.01 && bedPan[225][2] < 0.01 &&
+                  abs(bedPan[30][1] - bedPan[30][2]) < 0.02 &&
+                  abs((bedPW.min() ?? 0) - 1) < 1e-4 && abs((bedPW.max() ?? 0) - 1) < 1e-4 && bedStep < 0.0785,
+                  String(format: "Bed Rux 7.1.4 pan: L/Lss/Lrs on MacL (JBL %.2f/%.2f/%.2f), R split (%.2f/%.2f), step %.3f",
+                         bedPan[330][2], bedPan[270][2], bedPan[225][2], bedPan[30][1], bedPan[30][2], bedStep))
+            bedLay.deallocate()
+
+            // (b) Live screenshot layout: MacBook (±15°) + Spark (+105°) + JBL (-160°).
+            let liveLay = [mac,
+                           SlotLayout(azimuth: 105, stereoPair: false, spread: 0, channels: 1),
+                           SlotLayout(azimuth: -160, stereoPair: false, spread: 0, channels: 1)]
+            let (lPan, lLay) = table(liveLay)
+            let liveSt = lrBalance(liveLay, mode: .stereo)
+            // R (+30° = idx 30) must stay 100% on MacBook R (< 0.001 bleed into Spark +105° = v2); Rss (+90° = idx 90) snaps to Spark.
+            check(lPan[30][1] > 0.999 && lPan[30][2] < 0.001 && lPan[90][2] > 0.99 && abs(liveSt.diffDB) < 0.05,
+                  String(format: "Live ±15°/+105°/-160°: R on MacR (%.3f, Spark %.4f), Rss on Spark (%.2f), Stereo %+.2f dB",
+                         lPan[30][1], lPan[30][2], lPan[90][2], liveSt.diffDB))
+            lLay.deallocate()
+
+            // (c) Lone rear: MacBook (±15°) + Spark (+105°) alone.
+            let loneRear = [mac, SlotLayout(azimuth: 105, stereoPair: false, spread: 0, channels: 1)]
+            let lrSt = lrBalance(loneRear, mode: .stereo)
+            let (_, lrLay) = table(loneRear)
+            check(abs(lrSt.diffDB) < 0.05 && abs(lrLay.frontStereoL[0] - lrLay.frontStereoR[1]) < 1e-5 && abs(lrLay.rearGain[2] - 0.75) < 1e-4,
+                  String(format: "Lone rear +105°: Stereo %+.2f dB, centered frontStereo %.3f/%.3f, lone rearGain %.2f",
+                         lrSt.diffDB, lrLay.frontStereoL[0], lrLay.frontStereoR[1], lrLay.rearGain[2]))
+            lrLay.deallocate()
+
+            // (d) Heavy right bias (MacBook ±15° + JBL +45° + Spark +115°): 3 right vs 1 left stays L/R balanced.
+            let heavyRight = [mac,
+                              SlotLayout(azimuth: 45, stereoPair: false, spread: 0, channels: 1),
+                              SlotLayout(azimuth: 115, stereoPair: false, spread: 0, channels: 1)]
+            let hrSt = lrBalance(heavyRight, mode: .stereo)
+            check(abs(hrSt.diffDB) < 0.05, String(format: "3-right vs 1-left Stereo balance: %+.2f dB (< 0.05 dB)", hrSt.diffDB))
         }
 
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")

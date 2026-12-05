@@ -42,9 +42,12 @@ struct UpmixLayout {
     var frontMaxAz: Float = 45
     var hasWideSideGap = false
     var sideGapWide = false
-    /// Clean stereo mode: how much L and R each virtual speaker plays (full level, no FFT).
+    /// Clean stereo mode: how much L and R each virtual speaker plays (side-balanced, no FFT).
     let stereoL: UnsafeMutablePointer<Float>
     let stereoR: UnsafeMutablePointer<Float>
+    /// 3D Surround front-bed stereo gains (side-balanced across front speakers only).
+    let frontStereoL: UnsafeMutablePointer<Float>
+    let frontStereoR: UnsafeMutablePointer<Float>
     /// Static A/B level match: expected output power (sum over speakers) of typical stereo music
     /// (pink, L/R correlation 0.7) in 3D Balanced, and the makeup gains that bring Stereo (clean),
     /// 3D Music and 3D Cinema to that same level. Original's makeup is derived from `powBalanced`.
@@ -67,20 +70,23 @@ struct UpmixLayout {
         let slotVirtual = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxSlots * 2)
         let stereoL = UnsafeMutablePointer<Float>.allocate(capacity: mv)
         let stereoR = UnsafeMutablePointer<Float>.allocate(capacity: mv)
+        let frontStereoL = UnsafeMutablePointer<Float>.allocate(capacity: mv)
+        let frontStereoR = UnsafeMutablePointer<Float>.allocate(capacity: mv)
         pan.initialize(repeating: 0, count: 360 * mv)
-        for p in [ambL, ambR, rearGain, azimuth, frontBassW, stereoL, stereoR] { p.initialize(repeating: 0, count: mv) }
+        for p in [ambL, ambR, rearGain, azimuth, frontBassW, stereoL, stereoR, frontStereoL, frontStereoR] { p.initialize(repeating: 0, count: mv) }
         isRear.initialize(repeating: false, count: mv)
         extraDelay.initialize(repeating: 0, count: mv)
         asymDelay.initialize(repeating: 0, count: mv)
         slotVirtual.initialize(repeating: 0, count: RenderState.maxSlots * 2)
         return UpmixLayout(pan: pan, ambL: ambL, ambR: ambR, isRear: isRear, rearGain: rearGain,
                            extraDelay: extraDelay, asymDelay: asymDelay, azimuth: azimuth,
-                           frontBassW: frontBassW, slotVirtual: slotVirtual, stereoL: stereoL, stereoR: stereoR)
+                           frontBassW: frontBassW, slotVirtual: slotVirtual, stereoL: stereoL, stereoR: stereoR,
+                           frontStereoL: frontStereoL, frontStereoR: frontStereoR)
     }
 
     func deallocate() {
         pan.deallocate()
-        for p in [ambL, ambR, rearGain, azimuth, frontBassW, stereoL, stereoR] { p.deallocate() }
+        for p in [ambL, ambR, rearGain, azimuth, frontBassW, stereoL, stereoR, frontStereoL, frontStereoR] { p.deallocate() }
         isRear.deallocate()
         extraDelay.deallocate()
         asymDelay.deallocate()
@@ -147,7 +153,7 @@ struct UpmixLayout {
                 let span = b - a
                 // Check whether -90° (or +270°) lies inside [a, b)
                 let lm90 = (-90.0 < a) ? (-90.0 + 360.0) : -90.0
-                if lm90 > a && lm90 < b && span > 80 {
+                if lm90 > a && lm90 < b && span >= 80 {
                     let aNorm = Placement.normalize(a), bNorm = Placement.normalize(b)
                     if abs(bNorm) < 70 && abs(aNorm) >= 95 { anySideSpan = max(anySideSpan, span) }
                     // A rear speaker clearly on the other side (e.g. only a right rear) isn't this side's rear.
@@ -157,7 +163,7 @@ struct UpmixLayout {
                     }
                 }
                 let p90 = (90.0 < a) ? (90.0 + 360.0) : 90.0
-                if p90 > a && p90 < b && span > 80 {
+                if p90 > a && p90 < b && span >= 80 {
                     let aNorm = Placement.normalize(a), bNorm = Placement.normalize(b)
                     if abs(aNorm) < 70 && abs(bNorm) >= 95 { anySideSpan = max(anySideSpan, span) }
                     if abs(aNorm) < 70 && abs(bNorm) >= 95 && !(bNorm < 0 && bNorm > -UpmixLayout.backZone) {
@@ -168,13 +174,13 @@ struct UpmixLayout {
             }
         }
         let maxSideSpan = anySideSpan
-        hasWideSideGap = maxFront < 30 && maxSideSpan > 80
-        sideGapWide = maxSideSpan > 90
+        hasWideSideGap = maxFront < 30 && maxSideSpan >= 80
+        sideGapWide = maxSideSpan >= 90
 
         // Target symmetric x90 fraction when BOTH sides have wide front-to-rear gaps.
         let frontAnchorDeg: Double = hasWideSideGap ? 30.0 : 0.0
         var targetX90: Double? = nil
-        if let lg = leftSideGap, let rg = rightSideGap, lg.span > 90 || rg.span > 90 {
+        if let lg = leftSideGap, let rg = rightSideGap, lg.span >= 90 || rg.span >= 90 {
             let fMean = max(frontAnchorDeg, 0.5 * (lg.front + rg.front))
             let rMean = 0.5 * (lg.rear + rg.rear)
             if rMean > 90 && fMean < 90 {
@@ -202,10 +208,10 @@ struct UpmixLayout {
         let snapMaxAz = wider ? 125.0 : 170.0                // only a lateral rear speaker owns its side
         struct SideRule { var gi: Int; var sign: Double; var front: Double; var rear: Double; var snap: Bool }
         var sideRules: [SideRule] = []
-        if let g = leftSideGap, let r = leftRear, g.span > 90, r.az <= -95, r.az > -170 {
+        if let g = leftSideGap, let r = leftRear, g.span >= 90 || (hasWideSideGap && g.span >= 80), r.az <= -95, r.az > -170 {
             sideRules.append(SideRule(gi: r.gi, sign: -1, front: g.front, rear: -r.az, snap: -r.az <= snapMaxAz))
         }
-        if let g = rightSideGap, let r = rightRear, g.span > 90, r.az >= 95, r.az < 170 {
+        if let g = rightSideGap, let r = rightRear, g.span >= 90 || (hasWideSideGap && g.span >= 80), r.az >= 95, r.az < 170 {
             sideRules.append(SideRule(gi: r.gi, sign: 1, front: g.front, rear: r.az, snap: r.az <= snapMaxAz))
         }
         sideRules.removeAll { !$0.snap && widenPow == 0 }
@@ -230,7 +236,9 @@ struct UpmixLayout {
                     if t < a { t += 360 }
                     if t >= a && t < b {
                         let span = b - a
-                        if span <= 90.0 {
+                        let aNorm0 = Placement.normalize(a), bNorm0 = Placement.normalize(b)
+                        let frontToRear = (abs(aNorm0) < 70 && abs(bNorm0) >= 95) || (abs(bNorm0) < 70 && abs(aNorm0) >= 95)
+                        if span < 90.0 && !(hasWideSideGap && frontToRear && span >= 80.0) {
                             // True 2D VBAP (tangent law) normalized to exact constant power.
                             let sA = sin((b - t) * degToRad)
                             let sB = sin((t - a) * degToRad)
@@ -242,22 +250,19 @@ struct UpmixLayout {
                                 gains[i] = 1
                             }
                         } else {
-                            // Wide gap (>90°): constant-power cosine with narrow-front anchor
-                            // (prevents discrete L/R ±30° bleeding into rear speakers) and
-                            // symmetric ±90° side warping across asymmetric rear pairs.
-                            let aNorm = Placement.normalize(a), bNorm = Placement.normalize(b)
+                            // Wide gap (>=90°, or >=80° with narrow front): constant-power cosine with
+                            // narrow-front anchor (prevents discrete L/R ±30° bleeding into rear speakers)
+                            // and symmetric ±90° side warping across asymmetric rear pairs.
+                            let aNorm = aNorm0, bNorm = bNorm0
                             let isLeftSide = abs(bNorm) < 70 && abs(aNorm) >= 95
                             let isRightSide = abs(aNorm) < 70 && abs(bNorm) >= 95
                             var x: Double
-                            // One side has no speaker of its own behind the front one (e.g. only a rear-left
-                            // speaker): the gap runs from the front speaker on this side, round the back, to the
-                            // rear speaker on the other side. Keep this side's sound on this side's front speaker
-                            // and cross over only behind you (180° ± 30°). Crossing the whole gap evenly put a
-                            // right-side sound mostly in the rear-left speaker, so it was heard on the wrong side.
-                            // A speaker within 20° of dead behind serves both sides, so it never counts as the other
-                            // side (this also keeps the crossover at least ±20° wide).
-                            let crossesBack = (isRightSide && bNorm < 0 && bNorm > -UpmixLayout.backZone)
-                                || (isLeftSide && aNorm > 0 && aNorm < UpmixLayout.backZone)
+                            // One side has no speaker of its own behind the front one (or a speaker added only on one side,
+                            // e.g. Front Right +45° with no rear speakers): keep each side's surround channels on its own side
+                            // and cross over smoothly behind you (180° ± 30°).
+                            let crossesBack = aNorm > 0 && aNorm < UpmixLayout.backZone
+                                && bNorm < 0 && bNorm > -UpmixLayout.backZone
+                                && (abs(aNorm) < 95 || abs(bNorm) < 95)
                             if crossesBack {
                                 let backRel = 180.0 - aNorm                  // where 180° sits, measured from a
                                 let w = max(1.0, min(30.0, backRel, span - backRel))
@@ -370,8 +375,9 @@ struct UpmixLayout {
         let rearLeftIdx = (0..<n).filter { az[$0] <= -65 && az[$0] > -165 }
         let rearRightIdx = (0..<n).filter { az[$0] >= 65 && az[$0] < 165 }
         let rearBackIdx = (0..<n).filter { abs(az[$0]) >= 165 }
-        let normRL = rearLeftIdx.isEmpty ? Float(0) : rearPresence / Float(rearLeftIdx.count).squareRoot()
-        let normRR = rearRightIdx.isEmpty ? Float(0) : rearPresence / Float(rearRightIdx.count).squareRoot()
+        let loneRearScale: Float = (rearLeftIdx.isEmpty != rearRightIdx.isEmpty && rearBackIdx.isEmpty) ? 0.75 : 1.0
+        let normRL = rearLeftIdx.isEmpty ? Float(0) : rearPresence * loneRearScale / Float(rearLeftIdx.count).squareRoot()
+        let normRR = rearRightIdx.isEmpty ? Float(0) : rearPresence * loneRearScale / Float(rearRightIdx.count).squareRoot()
         let normRB = rearBackIdx.isEmpty ? Float(0) : rearPresence / Float(rearBackIdx.count).squareRoot()
 
         // Asymmetric rear angle pinna & precedence compensation:
@@ -414,27 +420,63 @@ struct UpmixLayout {
 
         // Front-only virtual bass harmonic routing (MaxxBass): strictly abs(az) < 65° so
         // 65–160 Hz missing-fundamental harmonics anchor deep bass dead-front, NEVER on rear bass speakers.
+        // Side-balanced so adding an off-center front speaker doesn't pull harmonics L/R.
         let frontIdx = (0..<n).filter { abs(az[$0]) < 65 }
         frontCount = frontIdx.count
-        let frontShare: Float = frontIdx.isEmpty ? 0 : 1 / Float(frontIdx.count).squareRoot()
-        for v in 0..<n { frontBassW[v] = abs(az[v]) < 65 ? frontShare : 0 }
+        var sumFL = 0.0, sumFR = 0.0
+        for v in frontIdx {
+            if abs(az[v]) <= 5 { sumFL += 0.5; sumFR += 0.5 }
+            else if az[v] < 0 { sumFL += 1.0 }
+            else { sumFR += 1.0 }
+        }
+        let uniformFrontShare = frontIdx.isEmpty ? 0.0 : 1.0 / Double(frontIdx.count).squareRoot()
+        for v in 0..<n {
+            guard abs(az[v]) < 65 else { frontBassW[v] = 0; continue }
+            if sumFL > 0 && sumFR > 0 {
+                let fl = abs(az[v]) <= 5 ? 0.5 : (az[v] < 0 ? 1.0 : 0.0)
+                let fr = abs(az[v]) <= 5 ? 0.5 : (az[v] > 0 ? 1.0 : 0.0)
+                frontBassW[v] = Float((0.5 * fl / sumFL + 0.5 * fr / sumFR).squareRoot())
+            } else {
+                frontBassW[v] = Float(uniformFrontShare)
+            }
+        }
 
         bassOn = settings.bassToAll && n > 1
         bassGain = n > 0 ? Float(0.7071 / Double(n).squareRoot()) : 0
-        // Clean stereo: anything more than 15° off-center plays its side's channel at full level,
-        // a centered speaker plays both (-3 dB each). Speakers behind you mirror the front.
+        // Clean stereo & 3D front-bed stereo: mirrored-front panning per speaker, side-power normalized
+        // so placing extra speakers on one side never shifts L/R balance.
+        var rawSL = [Double](repeating: 0, count: n), rawSR = [Double](repeating: 0, count: n)
+        var powAllL = 0.0, powAllR = 0.0, powFrontL = 0.0, powFrontR = 0.0
         for v in 0..<n {
             var a = az[v]
             if abs(a) > 90 { a = (a < 0 ? -1 : 1) * (180 - abs(a)) }
             let p = max(-1, min(1, a / 15))
             let th = (p + 1) * .pi / 4
-            stereoL[v] = Float(cos(th))
-            stereoR[v] = Float(sin(th))
+            let lVal = cos(th), rVal = sin(th)
+            rawSL[v] = lVal; rawSR[v] = rVal
+            powAllL += lVal * lVal; powAllR += rVal * rVal
+            if !isRear[v] { powFrontL += lVal * lVal; powFrontR += rVal * rVal }
+        }
+        let scaleAllL: Double, scaleAllR: Double
+        if powAllL > 1e-6 && powAllR > 1e-6 {
+            let t = min(powAllL, powAllR)
+            scaleAllL = (t / powAllL).squareRoot(); scaleAllR = (t / powAllR).squareRoot()
+        } else { scaleAllL = 1; scaleAllR = 1 }
+        let scaleFrontL: Double, scaleFrontR: Double
+        if powFrontL > 1e-6 && powFrontR > 1e-6 {
+            let t = min(powFrontL, powFrontR)
+            scaleFrontL = (t / powFrontL).squareRoot(); scaleFrontR = (t / powFrontR).squareRoot()
+        } else { scaleFrontL = 1; scaleFrontR = 1 }
+        for v in 0..<n {
+            stereoL[v] = Float(rawSL[v] * scaleAllL)
+            stereoR[v] = Float(rawSR[v] * scaleAllR)
+            frontStereoL[v] = isRear[v] ? 0 : Float(rawSL[v] * scaleFrontL)
+            frontStereoR[v] = isRear[v] ? 0 : Float(rawSR[v] * scaleFrontR)
         }
 
         // Static per-mode loudness: power of each speaker's feed for pink-spectrum stereo music with
-        // L/R correlation 0.7 (sigma^2 = 1 per channel). Fronts play stereoL/R in every mode; in 3D the
-        // rears play the preset's matrix through the 90 Hz rear HPF (and Cinema's 11 kHz softener).
+        // L/R correlation 0.7 (sigma^2 = 1 per channel). Fronts play frontStereoL/R in 3D, all play
+        // stereoL/R in Stereo (clean); in 3D rears play the preset matrix through the 90 Hz HPF.
         let rho = 0.7
         func lr(_ a: Double, _ b: Double) -> Double { a * a + b * b + 2 * rho * a * b }    // power of a·L + b·R
         var hpFrac = 0.0, lpFrac = 0.0
@@ -462,10 +504,8 @@ struct UpmixLayout {
         var pStereo = 0.0, pFront = 0.0, pBack = 0.0
         var pBal = 0.0, pMus = 0.0, pCin = 0.0
         for v in 0..<n {
-            let sl = Double(stereoL[v]), sr = Double(stereoR[v])
-            let pst = lr(sl, sr)
-            pStereo += pst
-            if !isRear[v] { pFront += pst; continue }
+            pStereo += lr(Double(stereoL[v]), Double(stereoR[v]))
+            if !isRear[v] { pFront += lr(Double(frontStereoL[v]), Double(frontStereoR[v])); continue }
             let rg2 = Double(rearGain[v]) * Double(rearGain[v])
             if abs(az[v]) >= 165 {
                 pBack += rg2 * (1 - rho) * (backGate * 1.8) * (backGate * 1.8) * lpFrac
@@ -3316,10 +3356,10 @@ final class RenderState {
                 if !rearSpk {
                     // Front speakers play rock-steady, untouched time-domain stereo (never ducked!).
                     if singleFrontPair {
-                        y = lay.pointee.stereoL[v] * lg + lay.pointee.stereoR[v] * rg
+                        y = lay.pointee.frontStereoL[v] * lg + lay.pointee.frontStereoR[v] * rg
                     } else {
                         let directness = 1 - 0.5 * wideness
-                        let ste = lay.pointee.stereoL[v] * lg + lay.pointee.stereoR[v] * rg
+                        let ste = lay.pointee.frontStereoL[v] * lg + lay.pointee.frontStereoR[v] * rg
                         let panSig = lay.pointee.pan[frontIdx * mv + v] * dirSig
                         y = directness * panSig + (1 - directness) * ste
                     }
