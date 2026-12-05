@@ -829,16 +829,16 @@ final class RenderState {
     private var testSoundKey: Int64 = -1      // identifyEnd/slot of the test the pattern was started for
     private var testSoundBlock: Int64 = -1    // frame of the block `noiseBuf` was last filled for
 
-    // Built-in 5.1 / 7.1 / 7.1.4 Channel Walk test generator (zero-alloc on RT thread).
+    // Built-in 5.1 / 7.1 / 7.1.4 Channel Walk & Circling Orbit musical test generators (zero-alloc on RT thread).
     private let walkAz = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxInputChannels)
     private let walkKind = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxInputChannels)
     private let walkGain = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxInputChannels)
     private var walkCount: Int32 = 0
     private var walkPos: Int64 = 0
     private var walkPhase: Double = 0
-    private var walkChimePhase: Double = 0
-    private let walkBPCoef = UnsafeMutablePointer<Double>.allocate(capacity: 10) // [300 Hz HP, 4 kHz LP]
-    private let walkBPState = UnsafeMutablePointer<Double>.allocate(capacity: 4)
+    private var walkLastStep: Int = -1
+    private var walkSound = TestSound()
+    private var orbitSound = OrbitTestSound()
     private(set) var testChannelIndex: Int32 = 0
     private(set) var testChannelAzimuth: Float = 0
     private(set) var testChannelIsLFE = false
@@ -906,8 +906,8 @@ final class RenderState {
     /// Deepest gain reduction across speakers (dB, UI telemetry).
     var limiterGainReductionDB: Float = 0
 
-    /// Chirp level: follows the volume slider (40% of it), between -34 and -6 dBFS.
-    var calibGain: Float { min(0.5, max(0.02, masterTarget * 0.4)) }
+    /// Chirp & sweep level: follows the volume slider gently (28% of it, capped at -10 dBFS).
+    var calibGain: Float { min(0.32, max(0.03, masterTarget * 0.28)) }
 
     // File source
     private let fileLock: UnsafeMutablePointer<os_unfair_lock> = {
@@ -1106,8 +1106,6 @@ final class RenderState {
         walkAz.initialize(repeating: 0, count: RenderState.maxInputChannels)
         walkKind.initialize(repeating: 0, count: RenderState.maxInputChannels)
         walkGain.initialize(repeating: 0, count: RenderState.maxInputChannels)
-        walkBPCoef.initialize(repeating: 0, count: 10)
-        walkBPState.initialize(repeating: 0, count: 4)
         mcIn.initialize(repeating: 0, count: RenderState.maxInputChannels * RenderState.maxFrames)
         for p in [chAzimuth, chGain, inChPeak] { p.initialize(repeating: 0, count: RenderState.maxInputChannels) }
         chKind.initialize(repeating: 0, count: RenderState.maxInputChannels)
@@ -1185,10 +1183,12 @@ final class RenderState {
                   bmAPLPState, bmLaneState, bmLaneFreq,
                   vbCoef, vbState, ambFiltCoef, ambFiltState, tdHpCoef, tdHpState,
                   alS1Coef, alS2Coef, alS1State, alS2State,
-                  toneCoef, tonePending, toneState, walkBPCoef, walkBPState,
+                  toneCoef, tonePending, toneState,
                   hgtCoef, hgtEqState, lfeOffCoef, lfeOffState, stageD, tonePendingFreq, toneFreq, tonePendingGain, toneGain] {
             p.deallocate()
         }
+        testSound.deallocate()
+        walkSound.deallocate()
         for p in [eqOn, eqPendingOn, meqBandOn, meqPendingBandOn,
                   toneOn, tonePendingOn, slotIsBluetooth, stageB] {
             p.deallocate()
@@ -1256,7 +1256,6 @@ final class RenderState {
         tdHpState.update(repeating: 0, count: 6)
         alS1State.update(repeating: 0, count: RenderState.maxInputChannels * 2)
         alS2State.update(repeating: 0, count: RenderState.maxInputChannels * 2)
-        walkBPState.update(repeating: 0, count: 4)
         dynState.update(repeating: 0, count: (RenderState.maxInputChannels + 2) * 4)
         limPrevCh.update(repeating: 0, count: RenderState.maxSlots)
     }
@@ -1295,8 +1294,7 @@ final class RenderState {
         chCount = n
         walkPos = 0
         walkPhase = 0
-        walkChimePhase = 0
-        walkBPState.update(repeating: 0, count: 4)
+        walkLastStep = -1
         testChannelIndex = 0
         if n > 0 {
             testChannelAzimuth = walkAz[0]
@@ -1372,12 +1370,10 @@ final class RenderState {
         }
         sideAPFDelay = Int32(max(8, min(RenderState.sideAPFCap - 4, Int((19.0 * scaleSR).rounded()))))
 
-        // 6. Channel walk pink-noise bandpass (300 Hz–4 kHz).
-        RenderState.butterworth(lowPass: false, freq: 300, sampleRate: sr, into: walkBPCoef)
-        RenderState.butterworth(lowPass: true, freq: 4000, sampleRate: sr, into: walkBPCoef + 5)
-
-        // 6b. Test sound (identify / surround check / by-ear calibration) filters.
+        // 6. Test sounds (identify / surround check / orbit / channel walk).
         testSound.configure(sampleRate: sr)
+        walkSound.configure(sampleRate: sr)
+        orbitSound.configure(sampleRate: sr)
 
         // 7. Lookahead brickwall limiter timing (5 ms lookahead, 10 ms hold, 80 ms release).
         limiterLookaheadFrames = min(RenderState.limCap - 16, max(16, Int((RenderState.limiterLookaheadMs / 1000.0 * sr).rounded())))
@@ -2248,7 +2244,7 @@ final class RenderState {
         calibEnd = calibStart + Int64(calibCount * calibReps * calibSpacing) + Int64(chirpLen) + maxDelay
         let oldSweep = sweep
         if let d = plan.sweepDuration, !plan.useCurrentDelays {
-            let sw = Chirp.makeLog(sampleRate: sampleRate, duration: d, f0: ToneMatch.sweepF0, f1: ToneMatch.sweepF1)
+            let sw = Chirp.sweepForPlan(plan, sampleRate: sampleRate, duration: d)
             let q = UnsafeMutablePointer<Float>.allocate(capacity: sw.count)
             sw.withUnsafeBufferPointer { q.initialize(from: $0.baseAddress!, count: sw.count) }
             sweep = q
@@ -3761,7 +3757,7 @@ final class RenderState {
             let activeFrames = Int64((1.30 * rtRate).rounded())
             let fadeFrames = max(Int64(1), Int64((0.05 * rtRate).rounded()))
             let twoPiOverSR = 2 * Double.pi / rtRate
-            let bpHP = walkBPCoef, bpLP = walkBPCoef + 5
+            let birds = testSoundMode == 2
             for i in 0..<n {
                 let idx = Int((walkPos / stepFrames) % Int64(cnt))
                 let rem = walkPos % stepFrames
@@ -3780,24 +3776,15 @@ final class RenderState {
                         walkPhase += 60.0 * twoPiOverSR
                         if walkPhase > 2 * Double.pi { walkPhase -= 2 * Double.pi }
                     } else {
-                        // Band-limited pink noise (300 Hz–4 kHz) + short localization chime at step start.
-                        let pn = Double(nextPink()) * 1.4
-                        let bp = Float(biquad(biquad(pn, bpHP, walkBPState), bpLP, walkBPState + 2))
-                        var chime: Float = 0
-                        let chimeDur = Int64(0.14 * rtRate)
-                        if rem < chimeDur {
-                            let isOH = kind == ChannelKind.overhead.rawValue
-                            let freq = isOH ? 880.0 : 523.25
-                            let decay = Float(exp(-Double(rem) / (0.045 * rtRate)))
-                            chime = Float(sin(walkChimePhase)) * 0.22 * decay
-                            walkChimePhase += freq * twoPiOverSR
-                            if walkChimePhase > 2 * Double.pi { walkChimePhase -= 2 * Double.pi }
+                        if rem == 0 || idx != walkLastStep {
+                            walkLastStep = idx
+                            let m: TestSound.Mode = birds ? .birds : (kind == ChannelKind.overhead.rawValue ? .locate : .gentle)
+                            walkSound.start(mode: m, slot: idx)
                         }
-                        sample = (bp * 0.55 + chime) * env
+                        sample = walkSound.next() * 0.85 * env
                     }
                 } else if rem == activeFrames {
                     walkPhase = 0
-                    walkChimePhase = 0
                 }
                 mcIn[idx * maxF + i] = sample
                 inChPeak[idx] = max(inChPeak[idx], abs(sample))
@@ -3810,8 +3797,9 @@ final class RenderState {
             scratchL.update(from: mcIn, count: n)
             scratchR.update(from: mcIn + maxF, count: n)
         case .noise, .orbit:
+            let birds = testSoundMode == 2
             for i in 0..<n {
-                let v = nextPink() * 0.5
+                let v = orbitSound.next(birds: birds)
                 scratchL[i] = v
                 scratchR[i] = v
             }
@@ -4313,6 +4301,7 @@ struct TestSound {
         att.initialize(repeating: 0, count: TestSound.V)
         fs = sampleRate; start(mode: .gentle)
     }
+    func deallocate() { pv.deallocate(); att.deallocate() }
     mutating func configure(sampleRate: Double) { fs = sampleRate; start(mode: mode, slot: slot) }
 
     @inline(__always) private mutating func rand() -> Double {
@@ -4408,5 +4397,121 @@ struct TestSound {
         t += 1
         if t >= period { t = 0; strike() }
         return Float(y * 0.34) + tk
+    }
+}
+
+/// Zero-allocation, lock-free continuous musical test sound for 360° orbit and stereo tests.
+/// Plays a soft pentatonic shimmer chord + periodic bell plucks (or woodland birdsong),
+/// with even short-term energy and zero pink-noise hiss.
+struct OrbitTestSound {
+    private struct Tone {
+        var c = 1.0, s = 0.0, wr = 1.0, wi = 0.0, amp = 0.0
+        var lc = 1.0, ls = 0.0, lwr = 1.0, lwi = 0.0
+        static func make(_ freq: Double, amp: Double, lfoHz: Double, lfoPhase: Double, sr: Double) -> Tone {
+            let w = 2 * Double.pi * freq / sr
+            let lw = 2 * Double.pi * lfoHz / sr
+            return Tone(c: 1, s: 0, wr: cos(w), wi: sin(w), amp: amp,
+                        lc: cos(lfoPhase), ls: sin(lfoPhase), lwr: cos(lw), lwi: sin(lw))
+        }
+        @inline(__always) mutating func step(renorm: Bool) -> Double {
+            let nc = c * wr - s * wi, ns = c * wi + s * wr
+            c = nc; s = ns
+            let nlc = lc * lwr - ls * lwi, nls = lc * lwi + ls * lwr
+            lc = nlc; ls = nls
+            if renorm {
+                let r1 = 1.5 - 0.5 * (c * c + s * s); c *= r1; s *= r1
+                let r2 = 1.5 - 0.5 * (lc * lc + ls * ls); lc *= r2; ls *= r2
+            }
+            return s * amp * (0.82 + 0.18 * lc)
+        }
+    }
+
+    private var t0 = Tone(), t1 = Tone(), t2 = Tone(), t3 = Tone(), t4 = Tone(), t5 = Tone(), t6 = Tone()
+    private var pc = 0.0, ps = 0.0, pwr = 1.0, pwi = 0.0
+    private var patt = 0, pattLen = 1, pTimer = 0, pPeriod = 1, pNote = 0
+    private var fs = 48000.0
+    private var sampleCount: UInt32 = 0
+
+    // Birdsong state (continuous woodland chirps with brief pauses for 360° orbit tracking)
+    private var seed: UInt32 = 0xB14D_0007
+    private var bPhase = 0.0, bChirp = 0, bChirpLen = 1, bInPhrase = 0, bF0 = 2800.0, bSweep = 0.0, bGap = 0, bTrill = 0.0
+
+    init(sampleRate: Double = 48000) { configure(sampleRate: sampleRate) }
+
+    mutating func configure(sampleRate: Double) {
+        fs = max(8000, sampleRate)
+        t0 = Tone.make(220.00, amp: 0.16, lfoHz: 0.31, lfoPhase: 0.0, sr: fs)
+        t1 = Tone.make(329.63, amp: 0.20, lfoHz: 0.43, lfoPhase: 0.9, sr: fs)
+        t2 = Tone.make(440.00, amp: 0.24, lfoHz: 0.57, lfoPhase: 1.8, sr: fs)
+        t3 = Tone.make(554.37, amp: 0.20, lfoHz: 0.71, lfoPhase: 2.7, sr: fs)
+        t4 = Tone.make(659.26, amp: 0.16, lfoHz: 0.89, lfoPhase: 3.6, sr: fs)
+        t5 = Tone.make(987.77, amp: 0.09, lfoHz: 1.07, lfoPhase: 4.5, sr: fs)
+        t6 = Tone.make(1318.51, amp: 0.05, lfoHz: 1.27, lfoPhase: 5.4, sr: fs)
+        pattLen = max(1, Int(0.006 * fs))
+        pPeriod = max(1, Int(0.45 * fs))
+        pTimer = 0; pNote = 0
+        sampleCount = 0
+        bChirp = 0; bInPhrase = 0; bGap = 0; bPhase = 0
+        strikePluck()
+    }
+
+    private mutating func strikePluck() {
+        let freqs = (440.00, 554.37, 659.26, 739.99, 880.00)
+        let f: Double
+        switch pNote % 5 {
+        case 0: f = freqs.0; case 1: f = freqs.1; case 2: f = freqs.2
+        case 3: f = freqs.3; default: f = freqs.4
+        }
+        pNote += 1
+        let w = 2 * Double.pi * f / fs
+        let r = pow(0.001, 1.0 / (0.55 * fs))
+        pwr = cos(w) * r; pwi = sin(w) * r
+        pc = 0; ps = 0.10
+        patt = pattLen
+    }
+
+    @inline(__always) private mutating func rand() -> Double {
+        seed = seed &* 1664525 &+ 1013904223
+        return Double(seed >> 8) / 8388608 - 1
+    }
+
+    @inline(__always) private mutating func birdSample() -> Float {
+        if bChirp <= 0 {
+            if bGap > 0 { bGap -= 1; return 0 }
+            if bInPhrase <= 0 {
+                bInPhrase = 3 + Int((rand() + 1) * 1.4)
+                bF0 = 2400 + 800 * (rand() + 1)
+            }
+            bInPhrase -= 1
+            bChirpLen = max(1, Int((0.065 + 0.025 * (rand() + 1)) * fs)); bChirp = bChirpLen
+            bSweep = (rand() > -0.3 ? -1.0 : 0.6) * (650 + 450 * (rand() + 1))
+            bTrill = 26 + 9 * rand()
+            bGap = bInPhrase > 0 ? Int((0.035 + 0.015 * (rand() + 1)) * fs)
+                                 : Int((0.18 + 0.08 * (rand() + 1)) * fs)
+        }
+        let u = 1 - Double(bChirp) / Double(bChirpLen)
+        let f = bF0 + bSweep * u + 110 * sin(2 * Double.pi * bTrill * u * Double(bChirpLen) / fs)
+        bPhase += 2 * Double.pi * f / fs
+        if bPhase > 2 * Double.pi { bPhase -= 2 * Double.pi }
+        let e = sin(Double.pi * u); bChirp -= 1
+        return Float(e * e * (sin(bPhase) + 0.18 * sin(2 * bPhase)) * 0.45)
+    }
+
+    @inline(__always) mutating func next(birds: Bool) -> Float {
+        if birds { return birdSample() }
+        sampleCount &+= 1
+        let rn = (sampleCount & 1023) == 0
+        var y = t0.step(renorm: rn) + t1.step(renorm: rn) + t2.step(renorm: rn)
+              + t3.step(renorm: rn) + t4.step(renorm: rn) + t5.step(renorm: rn) + t6.step(renorm: rn)
+        if abs(pc) + abs(ps) > 1e-6 {
+            var g = 1.0
+            if patt > 0 { let a = 1 - Double(patt) / Double(pattLen); g = a * a * (3 - 2 * a); patt -= 1 }
+            y += ps * g
+            let nc = pc * pwr - ps * pwi, ns = pc * pwi + ps * pwr
+            pc = nc; ps = ns
+        }
+        pTimer += 1
+        if pTimer >= pPeriod { pTimer = 0; strikePluck() }
+        return Float(y * 0.38)
     }
 }

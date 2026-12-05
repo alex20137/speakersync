@@ -159,6 +159,7 @@ struct SessionState: Codable, Equatable {
     var filePlaying: Bool? = nil
     var hfpMicWarning: String? = nil
     var autoLevel: AutoLevelSettings? = nil
+    var testSoundBirds: Bool? = nil
 }
 
 /// Lightweight 12 Hz live telemetry pushed to subscribed iOS remotes while in foreground.
@@ -229,6 +230,8 @@ struct CalibrationPlan: Codable, Equatable {
 
     /// Chirp shape (nil = `.linear` for older peers; new plans say `.log` explicitly).
     var chirpShape: ChirpShape? = .log
+    /// Gentle high-frequency treble taper on Room EQ sweeps (undone in Farina deconvolution).
+    var warmSweep: Bool? = nil
 
     /// Silence after each sweep, for the speaker's delay and the room's decay.
     static let sweepGap = 0.7
@@ -352,6 +355,7 @@ enum ClientMessage: Codable {
     case quickResync
     case setMeterSubscription(Bool)
     case setAutoLevel(AutoLevelSettings)
+    case setTestSoundBirds(Bool)
 }
 
 /// Mac -> iPhone

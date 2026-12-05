@@ -2093,6 +2093,57 @@ struct RenderTest {
                   String(format: "only rear-right: -90° and -140° stay on the MacBook's left (%.2f / %.2f), +115° on the Spark (%.2f)", sparkOnly[270][0], sparkOnly[220][0], sparkOnly[115][2]))
         }
 
+        // 51. Zero pink-noise hiss: Orbit (.orbit / .noise) & 7.1.4 Channel Walk produce warm musical chimes
+        //     or birdsong with < 4% ultrasonic (>10 kHz) hiss and clean 60 Hz LFE sub pulse.
+        do {
+            let lay = [SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2),
+                       SlotLayout(azimuth: -145, stereoPair: false, spread: 0, channels: 1),
+                       SlotLayout(azimuth: 115, stereoPair: false, spread: 0, channels: 1)]
+            func hiShare(_ x: [Float], aboveHz: Double) -> Double {
+                var y = x.map { Double($0) }
+                let hp = RenderState.butterworth(lowPass: false, freq: aboveHz, sampleRate: 48000)
+                for _ in 0..<2 {
+                    var z1 = 0.0, z2 = 0.0
+                    for i in y.indices { let v = hp[0] * y[i] + z1; z1 = hp[1] * y[i] - hp[3] * v + z2; z2 = hp[2] * y[i] - hp[4] * v; y[i] = v }
+                }
+                return y.reduce(0) { $0 + $1 * $1 } / (x.reduce(0) { $0 + Double($1 * $1) } + 1e-30)
+            }
+            for birds in [false, true] {
+                var st = UpmixSettings(); st.mode = .surround
+                var rig = Rig(slots: lay, settings: st)
+                rig.rs.testSoundMode = birds ? 2 : 0
+                let out = rig.runOrbit(cycles: 200)
+                let total = (0..<out[0][0].count).map { i in out[0][0][i] + out[0][1][i] + out[1][0][i] + out[2][0][i] }
+                let pk = total.map { abs($0) }.max() ?? 0
+                let rms = (total.reduce(0.0) { $0 + Double($1 * $1) } / Double(total.count)).squareRoot()
+                let hf = hiShare(out[0][0], aboveHz: 10000)
+                let label = birds ? "birdsong" : "chimes"
+                check(rms > 0.01 && pk < 0.7 && hf < 0.04,
+                      String(format: "orbit %@: rms=%.3f peak=%.2f (>10kHz %.3f)", label, rms, pk, hf))
+            }
+            // Channel walk: chimes mode plays gently across 7.1.4 steps with strong 60 Hz LFE at step 3 and < 4% hiss.
+            var st = UpmixSettings(); st.mode = .surround
+            var rig = Rig(slots: lay, settings: st)
+            rig.rs.startChannelWalk(format: .s714)
+            let zero = [Float](repeating: 0, count: 512)
+            rig.rs.setFile(left: zero, right: zero)
+            var chOut: [[Float]] = Array(repeating: [], count: 12)
+            // Walk step is 1.5 s (141 blocks of 512 @ 48 kHz); step 0 = L, step 3 = LFE, step 8 = Top Front L.
+            let stepBlocks = Int((1.5 * 48000 / 512).rounded())
+            for step in 0..<4 {
+                for _ in 0..<stepBlocks {
+                    rig.rs.render(UnsafePointer(rig.inABL.unsafePointer), rig.outABL.unsafeMutablePointer)
+                    for i in 0..<512 { chOut[step].append(rig.bufs[0][i * 2] + rig.bufs[1][i] + rig.bufs[2][i]) }
+                }
+            }
+            let lHf = hiShare(chOut[0], aboveHz: 10000)
+            let lRms = (chOut[0].reduce(0.0) { $0 + Double($1 * $1) } / Double(chOut[0].count)).squareRoot()
+            let lfeRms = (chOut[3].reduce(0.0) { $0 + Double($1 * $1) } / Double(chOut[3].count)).squareRoot()
+            let lfeHf = hiShare(chOut[3], aboveHz: 200)
+            check(lRms > 0.01 && lHf < 0.04 && lfeRms > 0.02 && lfeHf < 0.02,
+                  String(format: "channelWalk: L rms=%.3f (>10kHz %.3f), LFE rms=%.3f (>200Hz %.3f)", lRms, lHf, lfeRms, lfeHf))
+        }
+
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
         exit(failures == 0 ? 0 : 1)
     }

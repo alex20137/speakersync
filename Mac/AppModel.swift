@@ -65,7 +65,7 @@ enum SourceChoice: Hashable {
         case .system: "System audio"
         case .app(_, let name): name
         case .file: "Audio file"
-        case .noise: "Test noise"
+        case .noise: "Test sound"
         case .orbit: "Circling test sound"
         case .channelWalk: "Channel walk"
         case .surround(_, let name): "Surround in: \(name)"
@@ -160,6 +160,7 @@ final class AppModel: ObservableObject {
     @Published var bass = BassSettings() { didSet { pushParams(); save(); scheduleBroadcast() } }
     @Published var tone = ToneSettings() { didSet { pushParams(); save(); scheduleBroadcast() } }
     @Published var autoLevel = AutoLevelSettings() { didSet { pushParams(); save(); scheduleBroadcast() } }
+    @Published var testSoundBirds = false { didSet { pushParams(); save(); scheduleBroadcast() } }
     /// What the last calibration set besides timing, e.g. "Room EQ 3 speakers · Bass 90 Hz, +2 dB".
     @Published var lastSetupSummary: String?
     /// Surround check: the speaker playing test noise right now, and whether it stays on it.
@@ -871,6 +872,7 @@ final class AppModel: ObservableObject {
         }
         rs.dynEQ = bass.dynEQ
         rs.upmixPreset = upmixPreset
+        rs.testSoundMode = testSoundBirds ? 2 : 0
         rs.setAutoLevel(on: autoLevel.on, targetLUFS: autoLevel.targetLUFS)
         rs.masterTarget = Float(pow(10, masterDB / 20))
         rs.masterMuted = masterMuted
@@ -1290,8 +1292,12 @@ final class AppModel: ObservableObject {
         } else if verify {
             plan.reps = 3
             plan.spacing = 0.95
-        } else if tone.on || tone.autoBass {
-            plan.sweepDuration = 1.5
+        } else {
+            plan.spacing = 0.90
+            if tone.on || tone.autoBass {
+                plan.sweepDuration = 1.15
+                plan.warmSweep = true
+            }
         }
         stopSurroundCheck()
         currentPlan = plan
@@ -1762,6 +1768,8 @@ final class AppModel: ObservableObject {
             if on { meterSubscribers.insert(key) } else { meterSubscribers.remove(key) }
         case .setAutoLevel(let a):
             autoLevel = a
+        case .setTestSoundBirds(let on):
+            testSoundBirds = on
         case .setRunning(let on):
             if on && !running { start() } else if !on && running { stop() }
         case .setUpmix(let u):
@@ -1870,7 +1878,8 @@ final class AppModel: ObservableObject {
             activeTest: activeTestMode,
             filePlaying: filePlaying,
             hfpMicWarning: hfpMicWarning,
-            autoLevel: autoLevel
+            autoLevel: autoLevel,
+            testSoundBirds: testSoundBirds
         )
     }
 
@@ -2003,6 +2012,7 @@ final class AppModel: ObservableObject {
         d.set(Array(calibratedSet), forKey: "calibratedSet")
         d.set(lipSyncOn, forKey: "lipSyncOn")
         d.set(hideDockIcon, forKey: "hideDockIcon")
+        d.set(testSoundBirds, forKey: "testSoundBirds.v1")
         if let data = try? JSONEncoder().encode(eq) { d.set(data, forKey: "eq.v1") }
         if let data = try? JSONEncoder().encode(bass) { d.set(data, forKey: "bass.v1") }
         if let data = try? JSONEncoder().encode(tone) { d.set(data, forKey: "tone.v1") }
@@ -2060,6 +2070,7 @@ final class AppModel: ObservableObject {
         if let data = d.data(forKey: "autolevel.v1"), let a = try? JSONDecoder().decode(AutoLevelSettings.self, from: data) { autoLevel = a }
         if d.object(forKey: "lipSyncOn") != nil { lipSyncOn = d.bool(forKey: "lipSyncOn") }
         hideDockIcon = d.bool(forKey: "hideDockIcon")
+        testSoundBirds = d.bool(forKey: "testSoundBirds.v1")
         videoAdjustMs = d.double(forKey: "videoAdjustMs")
     }
 }

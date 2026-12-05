@@ -799,15 +799,25 @@ struct CalibrationInspectorSheet: View {
     }
 }
 
-/// Receiver-style surround check: noise visits each speaker in turn at its real level.
+/// Receiver-style surround check: chimes or birdsong visit each speaker in turn at its real level.
 struct SurroundCheckView: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Surround check").font(.title2.weight(.semibold))
-            Text("Sit in your listening spot. Noise plays on each speaker in turn. They should all sound **equally loud** and come from **where the map shows**. Use − and + to even them out.")
+            HStack {
+                Text("Surround check").font(.title2.weight(.semibold))
+                Spacer()
+                Picker("Sound", selection: $model.testSoundBirds) {
+                    Text("Chimes").tag(false)
+                    Text("Birdsong").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 170)
+            }
+            Text("Sit in your listening spot. Gentle chimes or birdsong play on each speaker in turn. They should all sound **equally loud** and come from **where the map shows**. Use − and + to even them out.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 

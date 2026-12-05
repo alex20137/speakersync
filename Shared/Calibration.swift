@@ -26,21 +26,30 @@ enum Chirp {
 }
 
 extension Chirp {
+    /// Soft treble roll-off (−3 dB at 4 kHz, −12 dB at 16 kHz) for Room EQ sweeps when `warmSweep == true`.
+    static let warmSweepTaperHz = 4000.0
+
     /// Exponential (log) sine sweep with short raised-cosine fades: equal energy per octave, so the
-    /// bass gets as much signal as the treble. Used for Farina ESS deconvolution and tone matching.
-    static func makeLog(sampleRate: Double, duration: Double, f0: Double, f1: Double, amplitude: Float = 1) -> [Float] {
+    /// bass gets as much signal as the treble. When `taperHz` is set, rolls off upper treble comfortably.
+    static func makeLog(sampleRate: Double, duration: Double, f0: Double, f1: Double,
+                        amplitude: Float = 1, taperHz: Double? = nil) -> [Float] {
         let n = max(16, Int(duration * sampleRate))
         var out = [Float](repeating: 0, count: n)
         let r = log(f1 / f0)
         let fade = max(1, Int(0.02 * sampleRate))
         for i in 0..<n {
             let t = Double(i) / sampleRate
-            let phase = 2 * Double.pi * f0 * duration / r * (exp(t / duration * r) - 1)
+            let e = exp(t / duration * r)
+            let phase = 2 * Double.pi * f0 * duration / r * (e - 1)
             var w = 1.0
+            if let thz = taperHz, thz > 0 {
+                let f = f0 * e
+                w /= (1 + (f / thz) * (f / thz)).squareRoot()
+            }
             if i < fade {
-                w = 0.5 - 0.5 * cos(Double.pi * Double(i) / Double(fade))
+                w *= 0.5 - 0.5 * cos(Double.pi * Double(i) / Double(fade))
             } else if i >= n - fade {
-                w = 0.5 - 0.5 * cos(Double.pi * Double(n - 1 - i) / Double(fade))
+                w *= 0.5 - 0.5 * cos(Double.pi * Double(n - 1 - i) / Double(fade))
             }
             out[i] = Float(sin(phase) * w) * amplitude
         }
@@ -48,18 +57,36 @@ extension Chirp {
     }
 
     /// Farina inverse filter for `makeLog`: time-reversed sweep with −6 dB/octave amplitude weighting
-    /// so `makeLog * makeLogInverse` yields a flat-spectrum Dirac impulse and separates harmonics
-    /// to exact negative time offsets `−T · ln(m) / ln(f1/f0)`.
-    static func makeLogInverse(sampleRate: Double, duration: Double, f0: Double, f1: Double) -> [Float] {
-        let x = makeLog(sampleRate: sampleRate, duration: duration, f0: f0, f1: f1, amplitude: 1)
+    /// (plus exact compensation when `taperHz` was applied) so `makeLog * makeLogInverse` yields a
+    /// flat-spectrum Dirac impulse and separates harmonics to negative time offsets `−T · ln(m) / ln(f1/f0)`.
+    static func makeLogInverse(sampleRate: Double, duration: Double, f0: Double, f1: Double,
+                               taperHz: Double? = nil) -> [Float] {
+        let x = makeLog(sampleRate: sampleRate, duration: duration, f0: f0, f1: f1, amplitude: 1, taperHz: nil)
         let n = x.count
         let r = log(f1 / f0)
         var inv = [Float](repeating: 0, count: n)
         for i in 0..<n {
-            let w = exp(-r * Double(i) / Double(n))
-            inv[i] = x[n - 1 - i] * Float(w)
+            let src = n - 1 - i
+            var w = exp(-r * Double(i) / Double(n))
+            if let thz = taperHz, thz > 0 {
+                let f = f0 * exp(r * Double(src) / Double(n))
+                w *= (1 + (f / thz) * (f / thz)).squareRoot()
+            }
+            inv[i] = x[src] * Float(w)
         }
         return inv
+    }
+
+    /// Room EQ sweep for a plan (tapered when `plan.warmSweep == true`, flat otherwise).
+    static func sweepForPlan(_ plan: CalibrationPlan, sampleRate sr: Double, duration: Double) -> [Float] {
+        makeLog(sampleRate: sr, duration: duration, f0: ToneMatch.sweepF0, f1: ToneMatch.sweepF1,
+                taperHz: plan.warmSweep == true ? warmSweepTaperHz : nil)
+    }
+
+    /// Farina deconvolution inverse filter matching `sweepForPlan`.
+    static func sweepInverseForPlan(_ plan: CalibrationPlan, sampleRate sr: Double, duration: Double) -> [Float] {
+        makeLogInverse(sampleRate: sr, duration: duration, f0: ToneMatch.sweepF0, f1: ToneMatch.sweepF1,
+                       taperHz: plan.warmSweep == true ? warmSweepTaperHz : nil)
     }
 
     /// Treble taper of the warm chirp: −3 dB at this frequency (first-order roll-off).
@@ -293,8 +320,8 @@ enum CalibrationAnalyzer {
             let pre = Int(0.08 * sr), post = Int(0.30 * sr)
             let sweepLen = max(16, Int(sweepDur * sr))
             let segLen = sweepLen + pre + post
-            let refSweep = Chirp.makeLog(sampleRate: sr, duration: sweepDur, f0: ToneMatch.sweepF0, f1: ToneMatch.sweepF1)
-            let invFilter = Chirp.makeLogInverse(sampleRate: sr, duration: sweepDur, f0: ToneMatch.sweepF0, f1: ToneMatch.sweepF1)
+            let refSweep = Chirp.sweepForPlan(plan, sampleRate: sr, duration: sweepDur)
+            let invFilter = Chirp.sweepInverseForPlan(plan, sampleRate: sr, duration: sweepDur)
             let rawRefIR = fftConvolve(refSweep, invFilter)
             let refPeak = refSweep.count - 1
             let refScale = referencePassbandScale(rawRefIR, peakIndex: refPeak, sampleRate: sr)
@@ -1566,7 +1593,7 @@ enum CalibrationAnalyzer {
     static func sweepResponses(_ rec: [Float], sr: Double, plan: CalibrationPlan, sweepDuration: Double,
                                anchor: Int, offsetsMs: [Double], ok: [Bool]) -> [[Double?]?] {
         let n = plan.slotIDs.count
-        let sweep = Chirp.makeLog(sampleRate: sr, duration: sweepDuration, f0: ToneMatch.sweepF0, f1: ToneMatch.sweepF1)
+        let sweep = Chirp.sweepForPlan(plan, sampleRate: sr, duration: sweepDuration)
         let pre = Int(0.08 * sr), post = Int(0.3 * sr)
         let segLen = sweep.count + pre + post
         var fftN = 1

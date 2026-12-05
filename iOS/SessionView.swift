@@ -79,12 +79,6 @@ struct SessionView: View {
         .sheet(isPresented: $checking) {
             SurroundCheckSheet().environmentObject(model)
         }
-        .onChange(of: model.calib) { old, new in
-            if old == .sent, new == .applied, model.calibIsFull,
-               let st = model.state, model.enabledSlots.count >= 2, st.running {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { finding = true }
-            }
-        }
         .onChange(of: scenePhase) { _, phase in
             model.setMeterSubscription(phase == .active)
         }
@@ -243,6 +237,8 @@ private struct RoomTabView: View {
                     RemoteStageView(state: s)
                         .frame(height: 290)
                         .listRowInsets(EdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 8))
+                } footer: {
+                    Text("Drag speakers on the map to match your room. Tap a speaker to chime it.")
                 }
 
                 if let profiles = s.profiles, !profiles.isEmpty {
@@ -463,6 +459,11 @@ private struct RemoteStageView: View {
                         }
                     }
                     .position(pos)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        model.send(.identify(slotID: slot.id))
+                    }
                     .gesture(
                         DragGesture(minimumDistance: 4, coordinateSpace: .named("ios-stage"))
                             .onChanged { v in
@@ -946,6 +947,14 @@ private struct SetupTabView: View {
                 }
 
                 Section("Built-In Receiver Test Suite") {
+                    Picker("Test sound", selection: Binding(
+                        get: { st.testSoundBirds ?? false },
+                        set: { model.send(.setTestSoundBirds($0)) }
+                    )) {
+                        Text("Chimes").tag(false)
+                        Text("Birdsong").tag(true)
+                    }
+                    .pickerStyle(.segmented)
                     let walkActive: Bool = {
                         if case .channelWalk = st.activeTest { return true }
                         return false
@@ -1089,9 +1098,9 @@ struct CalibrateCard: View {
 
     private var subtitle: String {
         switch model.calib {
-        case .idle: model.state?.calibrated == true ? "Run Verify or Quick 2.5s after a Bluetooth reconnect." : "Takes about 20 seconds."
+        case .idle: model.state?.calibrated == true ? "Run Quick 2.5s (timing only, no sweeps) after a Bluetooth reconnect." : "Takes ~18 s (warm chirps & gentle sweeps)."
         case .requesting: "Starting the microphone."
-        case .recording: "Each speaker chirps and sweeps in turn."
+        case .recording: "Playing soft chirps and sweeps in turn."
         case .analyzing: "Extracting impulse response and room modes."
         case .sent: "Sending delays and curves to your Mac."
         case .applied: "Timing, Room EQ, and post-EQ loudness applied."
@@ -1100,7 +1109,7 @@ struct CalibrateCard: View {
     }
 }
 
-/// Receiver-style surround check from the listening seat: noise visits each speaker in turn.
+/// Receiver-style surround check from the listening seat: gentle chimes or birdsong visit each speaker in turn.
 struct SurroundCheckSheet: View {
     @EnvironmentObject var model: RemoteModel
     @Environment(\.dismiss) private var dismiss
@@ -1113,6 +1122,16 @@ struct SurroundCheckSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    Picker("Sound", selection: Binding(
+                        get: { model.state?.testSoundBirds ?? false },
+                        set: { model.send(.setTestSoundBirds($0)) }
+                    )) {
+                        Text("Chimes").tag(false)
+                        Text("Birdsong").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                }
                 Section {
                     ForEach(Array(slots.enumerated()), id: \.element.id) { i, slot in
                         HStack(spacing: 12) {
@@ -1137,7 +1156,7 @@ struct SurroundCheckSheet: View {
                         .onTapGesture { play(i) }
                     }
                 } footer: {
-                    Text("Each speaker plays noise for a moment. They should sound equally loud and come from where they are. Tap a speaker to jump to it.")
+                    Text("Each speaker plays gentle chimes or birdsong in turn. They should sound equally loud and come from where they are. Tap a speaker to jump to it.")
                 }
                 Section {
                     Toggle("Stay on this speaker", isOn: $hold)

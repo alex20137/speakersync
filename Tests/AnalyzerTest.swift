@@ -77,6 +77,7 @@ struct AnalyzerTest {
         failures += storedFilterTest()
         failures += turnAroundTest()
         failures += gyroTurnTest()
+        failures += warmSweepTest()
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
         exit(failures == 0 ? 0 : 1)
     }
@@ -760,9 +761,70 @@ struct AnalyzerTest {
         let harmanOnly = ToneMatch.parametricCorrections(responses: [dullFront, flatRear], target: .harman, bands: bands, sampleRate: sr)
         let matched = ToneMatch.parametricCorrections(responses: [dullFront, flatRear], target: .harman,
                                                       frontIndices: [0], rearIndices: [1], bands: bands, sampleRate: sr)
-        let gapH = trebleGap(harmanOnly), gapM = trebleGap(matched)
+        let gapM = trebleGap(matched), gapH = trebleGap(harmanOnly)
         check(gapM <= 1.5 && gapM <= gapH - 1,
               String(format: "room EQ: rear treble follows the front (2.5–8 kHz gap %.1f dB, aiming at Harman: %.1f dB)", gapM, gapH))
+        return failures
+    }
+
+    // MARK: Warm treble-tapered Room EQ sweep + faster calibration timing
+
+    static func warmSweepTest() -> Int {
+        var failures = 0
+        func check(_ ok: Bool, _ msg: String) {
+            if !ok { failures += 1 }
+            print("warmSweep: \(msg)  \(ok ? "OK" : "FAIL")")
+        }
+        let sr = 48000.0
+        var plan = CalibrationPlan(id: UUID(), slotIDs: ["mac", "jbl", "spark"], slotNames: ["MacBook", "JBL", "Spark"])
+        plan.spacing = 0.90
+        plan.reps = 4
+        plan.sweepDuration = 1.15
+        plan.warmSweep = true
+
+        // 1. Played sweep has substantially lower upper-treble (> 6 kHz) energy than flat log sweep.
+        let warmSw = Chirp.sweepForPlan(plan, sampleRate: sr, duration: plan.sweepDuration!)
+        let flatSw = Chirp.makeLog(sampleRate: sr, duration: plan.sweepDuration!, f0: ToneMatch.sweepF0, f1: ToneMatch.sweepF1)
+        func hfEnergy(_ x: [Float]) -> Double {
+            let startIdx = Int(Double(x.count) * log(6000.0 / ToneMatch.sweepF0) / log(ToneMatch.sweepF1 / ToneMatch.sweepF0))
+            return x[startIdx...].reduce(0.0) { $0 + Double($1 * $1) }
+        }
+        let hfDiffDB = 10 * log10(hfEnergy(warmSw) / max(1e-20, hfEnergy(flatSw)))
+        check(hfDiffDB < -6.0, String(format: "sweep treble (>6 kHz) %+.1f dB softer than flat sweep (want < -6)", hfDiffDB))
+
+        // 2. Full calibration analysis recovers timing (< 0.5 ms) and flat transfer response (< 0.5 dB, 63 Hz–12 kHz).
+        let delaysMs: [(Double, Float)] = [(28, 0.8), (144, 0.08), (190, 0.15)]
+        let total = Int(plan.recordDuration * sr)
+        var rec = noise(total, 0.001, seed: 404)
+        let chirp = Chirp.forPlan(plan, sampleRate: sr)
+        let net = 0.025
+        for (k, sp) in delaysMs.enumerated() {
+            for r in 0..<plan.reps {
+                let t0 = plan.preroll + net + Double(r * delaysMs.count + k) * plan.spacing + sp.0 / 1000.0
+                let s0 = Int(t0 * sr)
+                for (i, v) in chirp.enumerated() where s0 + i < total { rec[s0 + i] += v * sp.1 }
+            }
+            let st0 = plan.preroll + net + plan.sweepStart(k) + sp.0 / 1000.0
+            let s0 = Int(st0 * sr)
+            for (i, v) in warmSw.enumerated() where s0 + i < total { rec[s0 + i] += v * sp.1 }
+        }
+        guard let full = try? CalibrationAnalyzer.analyzeFull(recording: rec, sampleRate: sr, plan: plan) else {
+            check(false, "analyzeFull failed on warmSweep plan"); return failures
+        }
+        let minLat = delaysMs.map(\.0).min()!
+        let bands = ToneMatch.analysisBands
+        for (k, m) in full.result.measurements.enumerated() {
+            let errMs = abs(m.offsetMs - (delaysMs[k].0 - minLat))
+            check(m.ok && errMs < 0.5, String(format: "%@ timing err %.2f ms (< 0.5 ms)", m.name, errMs))
+            guard let norm = m.responseDB.flatMap({ ToneMatch.normalized($0) }) else {
+                check(false, "\(m.name) missing responseDB"); continue
+            }
+            var maxRipple = 0.0
+            for b in bands.indices where bands[b] >= 63 && bands[b] <= 12000 {
+                if let v = norm[b] { maxRipple = max(maxRipple, abs(v)) }
+            }
+            check(maxRipple < 0.5, String(format: "%@ deconvolved response ripple ±%.2f dB (< 0.5 dB)", m.name, maxRipple))
+        }
         return failures
     }
 }

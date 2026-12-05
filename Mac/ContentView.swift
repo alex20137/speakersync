@@ -228,7 +228,7 @@ struct TransportBar: ToolbarContent {
                 Section("Built-in test suite") {
                     Button("Channel walk (\(model.surroundFormat.rawValue))") { model.setChannelWalk(true) }
                     Button("Circling test sound") { model.setOrbit(true) }
-                    Button("Pink noise (test)") { model.source = .noise }
+                    Button(model.testSoundBirds ? "Test sound (birdsong)" : "Test sound (chimes)") { model.source = .noise }
                 }
                 Divider()
                 Button("Audio file…") {
@@ -468,7 +468,7 @@ struct SpeakerRow: View {
                 } label: {
                     Image(systemName: "dot.radiowaves.left.and.right")
                 }
-                .help("Play a short noise burst on this speaker only")
+                .help("Play a gentle chime on this speaker only")
                 .accessibilityLabel("Identify speaker")
                 .disabled(!model.running || !c.enabled)
             }

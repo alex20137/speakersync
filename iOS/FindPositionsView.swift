@@ -365,6 +365,10 @@ struct FindPositionsView: View {
             }
             .buttonStyle(.borderedProminent).controlSize(.large)
             VStack(spacing: 10) {
+                Text("Tip: You can also drag speakers directly on the Room map without pointing.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
                 if SyntheticApertureTracker.isSupported {
                     Button {
                         step = .arkitReady
