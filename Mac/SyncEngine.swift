@@ -410,9 +410,18 @@ final class SyncEngine {
         // hands-free mode). Only the tap's or surround device's input stream stays on.
         let totalInputs = CA.ids(agg, CA.addr(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput)).count
         if totalInputs > 0 {
-            Self.setInputStreamUsage(agg, pid, (0..<totalInputs).map {
+            Self.setStreamUsage(agg, pid, scope: kAudioObjectPropertyScopeInput, (0..<totalInputs).map {
                 ($0 >= subInputStreams && tapUUID != nil) || surroundStreams.contains($0)
             })
+        }
+        // Only enable output streams belonging to actual speaker slots (never open surroundUID's
+        // loopback output stream inside the engine's aggregate).
+        let totalOutputs = CA.ids(agg, CA.addr(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput)).count
+        if totalOutputs > 0 {
+            let outUsage = (0..<totalOutputs).map { $0 < rs.bufferCount && rs.bufferSlot[$0] >= 0 }
+            if outUsage.contains(false) && outUsage.contains(true) {
+                Self.setStreamUsage(agg, pid, scope: kAudioObjectPropertyScopeOutput, outUsage)
+            }
         }
 
         let hasBluetooth = slots.contains(where: \.isBluetooth)
@@ -448,11 +457,13 @@ final class SyncEngine {
             sampleRate = clockRate
             rs.updateSampleRate(clockRate)
         }
-        let aggOutFrames = CA.outputLatencyFrames(agg)
-        let aggMs = sampleRate > 0 ? Double(aggOutFrames) / sampleRate * 1000 : 0
-        let maxSubMs = slots.map(\.latencyMs).max() ?? 0
-        aggregateOutputLatencyMs = max(aggMs, maxSubMs)
-        Self.log.notice("aggregate output latency: \(self.aggregateOutputLatencyMs, format: .fixed(precision: 1)) ms (\(aggOutFrames) frames)")
+        // CoreAudio aligns all output subdevices in the aggregate to the slowest real output subdevice.
+        // Never query CA.outputLatencyFrames(agg): surroundUID (SpeakerSync.driver) carries lip-sync
+        // output latency that would leak back into agg and create a runaway feedback loop.
+        let maxSubFrames = slots.map { CA.outputLatencyFrames($0.objectID) }.max() ?? 0
+        let maxSubMs = sampleRate > 0 ? Double(maxSubFrames) / sampleRate * 1000 : (slots.map(\.latencyMs).max() ?? 0)
+        aggregateOutputLatencyMs = maxSubMs
+        Self.log.notice("aggregate output latency (real subs): \(self.aggregateOutputLatencyMs, format: .fixed(precision: 1)) ms (\(maxSubFrames) frames)")
         logSubdeviceDiagnostics(slots)
         installClockRateListener(clockID: clock.objectID)
         installBluetoothLatencyListeners(slots)
@@ -667,7 +678,8 @@ final class SyncEngine {
         return uid
     }
 
-    private static func setInputStreamUsage(_ dev: AudioObjectID, _ proc: AudioDeviceIOProcID, _ on: [Bool]) {
+    private static func setStreamUsage(_ dev: AudioObjectID, _ proc: AudioDeviceIOProcID,
+                                       scope: AudioObjectPropertyScope, _ on: [Bool]) {
         let offset = MemoryLayout<AudioHardwareIOProcStreamUsage>.offset(of: \AudioHardwareIOProcStreamUsage.mStreamIsOn) ?? 12
         let size = offset + on.count * MemoryLayout<UInt32>.size
         let raw = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 8)
@@ -677,7 +689,7 @@ final class SyncEngine {
         for (i, v) in on.enumerated() {
             raw.storeBytes(of: UInt32(v ? 1 : 0), toByteOffset: offset + i * 4, as: UInt32.self)
         }
-        var a = CA.addr(kAudioDevicePropertyIOProcStreamUsage, kAudioObjectPropertyScopeInput)
+        var a = CA.addr(kAudioDevicePropertyIOProcStreamUsage, scope)
         let err = AudioObjectSetPropertyData(dev, &a, 0, nil, UInt32(size), raw)
         if err != noErr { print("SpeakerSync: stream usage error \(err)") }
     }

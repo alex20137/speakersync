@@ -1415,9 +1415,15 @@ final class AppModel: ObservableObject {
         plan.useCurrentDelays = false
         plan.sweepDuration = nil
 
-        let geomOffsets: [String: Double] = Dictionary(uniqueKeysWithValues: ids.compactMap { uid in
+        let rawGeom: [String: Double] = Dictionary(uniqueKeysWithValues: ids.compactMap { uid in
             configs[uid]?.macMicGeomOffsetMs.map { (uid, $0) }
         })
+        let geomOffsets: [String: Double] = {
+            guard rawGeom.count == ids.count,
+                  let lo = rawGeom.values.min(), let hi = rawGeom.values.max(),
+                  hi - lo <= 30.0 else { return [:] }
+            return rawGeom
+        }()
 
         MicRecorder.requestPermission { [weak self] ok in
             guard let self else { return }
@@ -1631,8 +1637,19 @@ final class AppModel: ObservableObject {
             if let dev = devices.first(where: { $0.uid == m.id }) {
                 cfgs[m.id]?.calibratedReportedLatencyMs = dev.latencyMs
             }
-            if planFromPhone, !plan.useCurrentDelays, let macOff = lastMacDualOffsets[m.id] {
-                cfgs[m.id]?.macMicGeomOffsetMs = ((m.offsetMs - macOff) * 10).rounded() / 10
+        }
+        if planFromPhone, !plan.useCurrentDelays {
+            let diffs = good.compactMap { m in lastMacDualOffsets[m.id].map { (m.id, m.offsetMs - $0) } }
+            if good.count == plan.slotIDs.count && diffs.count == good.count,
+               let minDiff = diffs.map(\.1).min(), let maxDiff = diffs.map(\.1).max(),
+               maxDiff - minDiff <= 30.0 {
+                for (id, d) in diffs {
+                    cfgs[id]?.macMicGeomOffsetMs = ((d - minDiff) * 10).rounded() / 10
+                }
+            } else {
+                for id in plan.slotIDs {
+                    cfgs[id]?.macMicGeomOffsetMs = nil
+                }
             }
         }
 

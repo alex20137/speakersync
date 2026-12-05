@@ -38,6 +38,7 @@ struct UpmixLayout {
     var bassOn = false
     /// Number of front-hemisphere virtual speakers (abs(az) < 65°).
     var frontCount: Int = 0
+    var frontAsymmetric: Bool = false
     /// Widest front-hemisphere speaker angle (degrees) and wide-gap geometry flags.
     var frontMaxAz: Float = 45
     var hasWideSideGap = false
@@ -423,6 +424,9 @@ struct UpmixLayout {
         // Side-balanced so adding an off-center front speaker doesn't pull harmonics L/R.
         let frontIdx = (0..<n).filter { abs(az[$0]) < 65 }
         frontCount = frontIdx.count
+        let maxFL = frontIdx.filter { az[$0] < -5 }.map { abs(az[$0]) }.max() ?? 0
+        let maxFR = frontIdx.filter { az[$0] > 5 }.map { abs(az[$0]) }.max() ?? 0
+        frontAsymmetric = abs(maxFL - maxFR) > 15
         var sumFL = 0.0, sumFR = 0.0
         for v in frontIdx {
             if abs(az[v]) <= 5 { sumFL += 0.5; sumFR += 0.5 }
@@ -3267,7 +3271,7 @@ final class RenderState {
         let invN = 1 / Float(n)
         let atk = tdAtk, rel = tdRel, airA = tdAirAlpha
         let ring = RenderState.ringSize
-        let singleFrontPair = lay.pointee.frontCount <= 2
+        let directFrontStereo = lay.pointee.frontCount <= 2 || lay.pointee.frontAsymmetric
         let hasWideGap = lay.pointee.hasWideSideGap
         var effW = stageWidth
         if hasWideGap && effW <= 60 {
@@ -3354,8 +3358,9 @@ final class RenderState {
                 let rearSpk = lay.pointee.isRear[v]
                 var y: Float = 0
                 if !rearSpk {
-                    // Front speakers play rock-steady, untouched time-domain stereo (never ducked!).
-                    if singleFrontPair {
+                    // Front speakers play rock-steady stereo on pairs or asymmetric fronts; symmetric
+                    // multi-front arrays keep full center/side pan steering.
+                    if directFrontStereo {
                         y = lay.pointee.frontStereoL[v] * lg + lay.pointee.frontStereoR[v] * rg
                     } else {
                         let directness = 1 - 0.5 * wideness
