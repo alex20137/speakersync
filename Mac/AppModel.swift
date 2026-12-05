@@ -726,6 +726,7 @@ final class AppModel: ObservableObject {
         reconnectWorkItem?.cancel()
         detachedSpeakers.removeAll()
         stopSurroundCheck()
+        engine.restoreHardwareVolumes()
         restoreDefaultOutput()
         videoDelayMs = 0
         engineQueue.async { [engine, lipSync] in
@@ -748,6 +749,7 @@ final class AppModel: ObservableObject {
         volumeKeyTap.stop()
         driverVolumeObserver?.invalidate()
         saveNow()
+        engine.restoreHardwareVolumes()
         restoreDefaultOutput()
         engineQueue.sync {
             lipSync.deactivate()

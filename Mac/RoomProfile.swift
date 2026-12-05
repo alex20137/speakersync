@@ -222,7 +222,7 @@ final class RoomProfileStore: ObservableObject {
             nightEQ.apply(lateNight)
         }
         var nightBass = baseBass
-        nightBass.levelDB = max(-12, min(baseBass.levelDB - 4, -2))
+        nightBass.levelDB = max(-24, min(baseBass.levelDB - 4, -2))
 
         return [
             RoomProfile(
