@@ -210,6 +210,66 @@ struct AnalyzerTest {
                 }
             }
         }
+        // CoreAudio Bluetooth aggregate baseline IO offsets (+200 ms and +260 ms): must never wrap by -400 ms!
+        let aggCases: [(lat: [Double], gain: [Float], t0: Double, spacings: [Double])] = [
+            ([28, 137, 231], [0.8, 0.2, 0.08], 0.200, [0.75, 0.40]),
+            ([20, 150, 320], [0.8, 0.15, 0.08], 0.260, [0.75]),
+        ]
+        for (ai, c) in aggCases.enumerated() {
+            for sp in c.spacings {
+                for sr in [44100.0, 48000.0] {
+                    let ids = c.lat.indices.map { "a\($0)" }
+                    var plan = CalibrationPlan(id: UUID(), slotIDs: ids, slotNames: ids)
+                    plan.reps = 2; plan.spacing = sp; plan.chirpDuration = 0.08; plan.preroll = 0.25
+                    let total = Int((plan.preroll + Double(ids.count * plan.reps) * sp + 0.95) * sr)
+                    var rec = noise(total, 0.01, seed: 5151 + UInt32(ai))
+                    let chirp = Chirp.forPlan(plan, sampleRate: sr)
+                    for r in 0..<plan.reps {
+                        for k in ids.indices {
+                            let t = plan.preroll + c.t0 + Double(r * ids.count + k) * sp + c.lat[k] / 1000
+                            addFrac(&rec, chirp, at: t, sr: sr, gain: c.gain[k])
+                            addFrac(&rec, chirp, at: t + 0.007, sr: sr, gain: c.gain[k] * 0.8)
+                        }
+                    }
+                    let minLat = c.lat.min()!
+                    do {
+                        let off = try CalibrationAnalyzer.quickTimingOffsets(recording: rec, sampleRate: sr, plan: plan)
+                        let errs = ids.indices.map { abs((off[ids[$0]] ?? 9999) - (c.lat[$0] - minLat)) }
+                        let pass = errs.allSatisfy { $0 < 1.0 }
+                        if !pass { failures += 1 }
+                        print(String(format: "quick agg %d (t0=+%.0fms sp=%.2f) sr %.0f: %@ (true %@)  %@", ai, c.t0 * 1000, sp, sr,
+                                     ids.map { String(format: "%.1f", off[$0] ?? -1) }.joined(separator: "/"),
+                                     c.lat.map { String(format: "%.0f", $0 - minLat) }.joined(separator: "/"), pass ? "OK" : "FAIL"))
+                    } catch {
+                        print("quick agg \(ai) error: \(error)  FAIL"); failures += 1
+                    }
+                }
+            }
+        }
+        // Missing-speaker guard: silent slot 2 must throw CalibrationError.speakersNotHeard instead of returning partial offsets.
+        do {
+            let sr = 48000.0
+            let ids = ["m", "j", "s"]
+            var plan = CalibrationPlan(id: UUID(), slotIDs: ids, slotNames: ["Mac", "JBL", "Spark"])
+            plan.reps = 2; plan.spacing = 0.75; plan.chirpDuration = 0.08; plan.preroll = 0.25
+            let total = Int((plan.preroll + Double(ids.count * plan.reps) * plan.spacing + 0.90) * sr)
+            var rec = noise(total, 0.01, seed: 6161)
+            let chirp = Chirp.forPlan(plan, sampleRate: sr)
+            for r in 0..<plan.reps {
+                for k in 0..<2 {
+                    let t = plan.preroll + 0.20 + Double(r * ids.count + k) * plan.spacing + (k == 0 ? 0.028 : 0.137)
+                    addFrac(&rec, chirp, at: t, sr: sr, gain: k == 0 ? 0.8 : 0.2)
+                }
+            }
+            var threwMissing = false
+            do {
+                _ = try CalibrationAnalyzer.quickTimingOffsets(recording: rec, sampleRate: sr, plan: plan)
+            } catch CalibrationError.speakersNotHeard(let names) {
+                threwMissing = names == ["Spark"]
+            } catch {}
+            if !threwMissing { failures += 1 }
+            print("quick missing-speaker guard: \(threwMissing ? "OK" : "FAIL")")
+        }
         return failures
     }
 

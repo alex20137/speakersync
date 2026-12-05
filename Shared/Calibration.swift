@@ -1195,65 +1195,111 @@ enum CalibrationAnalyzer {
         let J = n * reps
         guard n > 0, reps > 0 else { throw CalibrationError.noSignal }
 
-        // 1. Window boundaries: lags [b, b + spacing) after each scheduled time. b defaults to −50 ms
-        //    and moves (−150…−10 ms) to where the boundaries cross the least energy.
-        let g = Int(0.012 * sr)
-        func boundaryEnergy(_ b: Int) -> Float {
-            var e: Float = 0
-            for j in 0...J {
-                let c = Int(N0 + Double(j) * S) + b
-                let lo = max(0, c - g), hi = min(outLen, c + g)
-                if hi > lo { e += argmax(env, lo..<hi).value }
-            }
-            return e
-        }
-        let bDefault = -Int(0.05 * sr)
-        let cands = Swift.stride(from: -Int(0.15 * sr), through: -Int(0.01 * sr), by: max(1, Int(0.001 * sr))).map { $0 }
-        let energies = cands.map(boundaryEnergy)
-        let eMin = energies.min() ?? 0
-        let quietEnough = eMin * 1.5 + mf.noise * 4 * Float(J + 1)
-        let b = cands.indices.filter { energies[$0] <= quietEnough }
-            .min { abs(cands[$0] - bDefault) < abs(cands[$1] - bDefault) }.map { cands[$0] } ?? bDefault
-        let winLen = Int(S)
-
         var rawOffsets: [String: Double] = [:]
         var missing: [String] = []
-        for k in 0..<n {
-            // 2. Comb over the repetitions: the lag where this speaker's chirps line up.
-            var comb = [Float](repeating: 0, count: winLen)
-            for r in 0..<reps {
-                let base = Int(N0 + Double(r * n + k) * S) + b
-                for l in 0..<winLen where base + l >= 0 && base + l < outLen { comb[l] += env[base + l] }
+
+        if plan.spacing >= 0.65 {
+            // Wide-spacing anchored path: locate slot 0's first chirp, then search ±45% of spacing
+            // around each scheduled rep (works for any CoreAudio aggregate offset and BT order).
+            let searchLo = max(0, Int((plan.preroll - 0.15) * sr))
+            let searchHi = min(outLen, Int((plan.preroll + min(0.65, 0.75 * plan.spacing)) * sr))
+            let thr = max(mf.noise * 12, mf.gmax * 0.03)
+            var anchor = Int((plan.preroll + 0.2) * sr)
+            if searchLo < searchHi {
+                let pk = pickArrival(env, searchLo..<searchHi, sampleRate: sr)
+                if pk.value > thr { anchor = pk.index }
             }
-            let lag = pickArrival(comb, 0..<winLen, sampleRate: sr).index
-            // 3. Each repetition near that lag, inside its own window only.
-            var repMs: [Double] = []
-            var repSnr: [Double] = []
-            for r in 0..<reps {
-                let sched = N0 + Double(r * n + k) * S
-                let wLo = Int(sched) + b, wHi = wLo + winLen
-                let lo = max(0, max(wLo, Int(sched) + b + lag - Int(0.015 * sr)))
-                let hi = min(outLen, min(wHi, Int(sched) + b + lag + Int(0.015 * sr)))
-                guard hi - lo > 2 else { continue }
-                let pk = pickArrival(env, lo..<hi, sampleRate: sr)
-                let snr = 20 * log10(max(Double(pk.value), 1e-12) / Double(mf.noise))
-                if snr >= 12.0 {
-                    repMs.append((refinePeak(env, pk.index) - sched) / sr * 1000.0)
-                    repSnr.append(snr)
+            let half = Int(S * 0.45)
+            for k in 0..<n {
+                var repMs: [Double] = []
+                var repSnr: [Double] = []
+                for r in 0..<reps {
+                    let j = r * n + k
+                    let center = anchor + Int((Double(j) * S).rounded())
+                    let lo = max(0, center - half)
+                    let hi = min(outLen, center + half)
+                    guard hi - lo > mf.m / 2 else { continue }
+                    let pk = pickArrival(env, lo..<hi, sampleRate: sr)
+                    let snr = 20 * log10(max(Double(pk.value), 1e-12) / Double(mf.noise))
+                    if snr >= 12.0 {
+                        repMs.append((refinePeak(env, pk.index) - Double(center)) / sr * 1000.0)
+                        repSnr.append(snr)
+                    }
+                }
+                let maxSnr = repSnr.max() ?? 0
+                let kept = repMs.indices.filter { repSnr[$0] >= max(12.0, maxSnr - 18.0) }.map { repMs[$0] }
+                if kept.count >= 2 && abs(kept.max()! - kept.min()!) <= 15.0 {
+                    rawOffsets[plan.slotIDs[k]] = median(kept) + (geometricOffsetsMs[plan.slotIDs[k]] ?? 0.0)
+                } else if kept.count == 1 && maxSnr >= 18.0 {
+                    rawOffsets[plan.slotIDs[k]] = kept[0] + (geometricOffsetsMs[plan.slotIDs[k]] ?? 0.0)
+                } else {
+                    missing.append(k < plan.slotNames.count ? plan.slotNames[k] : plan.slotIDs[k])
                 }
             }
-            let maxSnr = repSnr.max() ?? 0
-            let kept = repMs.indices.filter { repSnr[$0] >= max(12.0, maxSnr - 18.0) }.map { repMs[$0] }
-            if kept.count >= 2 && abs(kept.max()! - kept.min()!) <= 15.0 {
-                rawOffsets[plan.slotIDs[k]] = median(kept) + (geometricOffsetsMs[plan.slotIDs[k]] ?? 0.0)
-            } else if kept.count == 1 && maxSnr >= 18.0 {
-                // Allow a single strong chirp if rep 0 woke up a sleeping BT speaker.
-                rawOffsets[plan.slotIDs[k]] = kept[0] + (geometricOffsetsMs[plan.slotIDs[k]] ?? 0.0)
-            } else {
-                missing.append(k < plan.slotNames.count ? plan.slotNames[k] : plan.slotIDs[k])
+        } else {
+            // 1. Window boundaries: lags [b, b + spacing) after each scheduled time. Search −150…+280 ms
+            //    with an outside-range penalty so positive aggregate offsets never wrap the last BT chirp.
+            let g = Int(0.012 * sr)
+            func boundaryEnergy(_ b: Int) -> Float {
+                var e: Float = 0
+                for j in 0...J {
+                    let c = Int(N0 + Double(j) * S) + b
+                    let lo = max(0, c - g), hi = min(outLen, c + g)
+                    if hi > lo { e += argmax(env, lo..<hi).value }
+                }
+                let preHi = max(0, Int(N0) + b - g)
+                let preMax = preHi > 0 ? argmax(env, 0..<preHi).value : 0
+                let postLo = min(outLen, Int(N0 + Double(J) * S) + b + g)
+                let postMax = postLo < outLen ? argmax(env, postLo..<outLen).value : 0
+                let outPenalty: Float = (preMax > mf.noise * 12 ? preMax * 4 : 0) + (postMax > mf.noise * 12 ? postMax * 4 : 0)
+                return e + outPenalty
+            }
+            let bDefault = -Int(0.05 * sr)
+            let cands = Swift.stride(from: -Int(0.15 * sr), through: Int(0.28 * sr), by: max(1, Int(0.001 * sr))).map { $0 }
+            let energies = cands.map(boundaryEnergy)
+            let eMin = energies.min() ?? 0
+            let quietEnough = eMin * 1.5 + mf.noise * 4 * Float(J + 1)
+            let b = cands.indices.filter { energies[$0] <= quietEnough }
+                .min { abs(cands[$0] - bDefault) < abs(cands[$1] - bDefault) }.map { cands[$0] } ?? bDefault
+            let winLen = Int(S)
+
+            for k in 0..<n {
+                // 2. Comb over the repetitions: the lag where this speaker's chirps line up.
+                var comb = [Float](repeating: 0, count: winLen)
+                for r in 0..<reps {
+                    let base = Int(N0 + Double(r * n + k) * S) + b
+                    for l in 0..<winLen where base + l >= 0 && base + l < outLen { comb[l] += env[base + l] }
+                }
+                let lag = pickArrival(comb, 0..<winLen, sampleRate: sr).index
+                // 3. Each repetition near that lag, inside its own window only.
+                var repMs: [Double] = []
+                var repSnr: [Double] = []
+                for r in 0..<reps {
+                    let sched = N0 + Double(r * n + k) * S
+                    let wLo = Int(sched) + b, wHi = wLo + winLen
+                    let lo = max(0, max(wLo, Int(sched) + b + lag - Int(0.015 * sr)))
+                    let hi = min(outLen, min(wHi, Int(sched) + b + lag + Int(0.015 * sr)))
+                    guard hi - lo > 2 else { continue }
+                    let pk = pickArrival(env, lo..<hi, sampleRate: sr)
+                    let snr = 20 * log10(max(Double(pk.value), 1e-12) / Double(mf.noise))
+                    if snr >= 12.0 {
+                        repMs.append((refinePeak(env, pk.index) - sched) / sr * 1000.0)
+                        repSnr.append(snr)
+                    }
+                }
+                let maxSnr = repSnr.max() ?? 0
+                let kept = repMs.indices.filter { repSnr[$0] >= max(12.0, maxSnr - 18.0) }.map { repMs[$0] }
+                if kept.count >= 2 && abs(kept.max()! - kept.min()!) <= 15.0 {
+                    rawOffsets[plan.slotIDs[k]] = median(kept) + (geometricOffsetsMs[plan.slotIDs[k]] ?? 0.0)
+                } else if kept.count == 1 && maxSnr >= 18.0 {
+                    // Allow a single strong chirp if rep 0 woke up a sleeping BT speaker.
+                    rawOffsets[plan.slotIDs[k]] = kept[0] + (geometricOffsetsMs[plan.slotIDs[k]] ?? 0.0)
+                } else {
+                    missing.append(k < plan.slotNames.count ? plan.slotNames[k] : plan.slotIDs[k])
+                }
             }
         }
-        guard !rawOffsets.isEmpty else { throw CalibrationError.speakersNotHeard(missing) }
+        guard missing.isEmpty, !rawOffsets.isEmpty else { throw CalibrationError.speakersNotHeard(missing) }
         let minO = rawOffsets.values.min() ?? 0.0
         return rawOffsets.mapValues { (($0 - minO) * 10).rounded() / 10 }
     }

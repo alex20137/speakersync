@@ -1354,7 +1354,7 @@ final class AppModel: ObservableObject {
         let names = ids.map { uid in engine.slots.first { $0.uid == uid }?.name ?? uid }
         var plan = CalibrationPlan(id: UUID(), slotIDs: ids, slotNames: names)
         plan.reps = 2
-        plan.spacing = 0.40
+        plan.spacing = 0.75
         plan.chirpDuration = 0.08
         plan.preroll = 0.25
         plan.useCurrentDelays = false
@@ -1387,7 +1387,7 @@ final class AppModel: ObservableObject {
                 self.calibPhase = .failed("A speaker dropped out before re-syncing. Try again.")
                 return
             }
-            let dur = plan.preroll + Double(ids.count * plan.reps) * plan.spacing + 0.65
+            let dur = plan.preroll + Double(ids.count * plan.reps) * plan.spacing + 0.90
             self.calibPhase = .recording(start: Date(), duration: dur, viaPhone: false)
             DispatchQueue.main.asyncAfter(deadline: .now() + dur) { [weak self] in
                 guard let self, self.micRecorder === rec else { return }
@@ -1400,19 +1400,19 @@ final class AppModel: ObservableObject {
                         let offsets = try CalibrationAnalyzer.quickTimingOffsets(
                             recording: samples,
                             sampleRate: sr,
-                            slotIDs: ids,
-                            slotNames: names,
-                            spacing: plan.spacing,
-                            reps: plan.reps,
-                            chirpDuration: plan.chirpDuration,
-                            f0: plan.f0,
-                            f1: plan.f1,
-                            preroll: plan.preroll,
+                            plan: plan,
                             geometricOffsetsMs: geomOffsets
                         )
                         DispatchQueue.main.async {
                             self.quickResyncInProgress = false
                             let maxO = offsets.values.max() ?? 0
+                            let summary = ids.compactMap { uid in
+                                offsets[uid].map {
+                                    let nm = self.engine.slots.first { $0.uid == uid }?.name ?? uid
+                                    return String(format: "%@=%.1fms", nm, maxO - $0)
+                                }
+                            }.joined(separator: ", ")
+                            Self.log.notice("quick resync: \(summary, privacy: .public)")
                             var cfgs = self.configs
                             for (uid, off) in offsets {
                                 cfgs[uid]?.alignMs = ((maxO - off) * 10).rounded() / 10
@@ -1425,7 +1425,7 @@ final class AppModel: ObservableObject {
                             self.calibratedSet.formUnion(offsets.keys)
                             self.resyncPrompt = nil
                             let geomNote = geomOffsets.count == ids.count ? " (seat-compensated)" : ""
-                            self.status = "Quick re-synced \(offsets.count) speakers in 2.5 s\(geomNote)"
+                            self.status = "Quick synced \(offsets.count) speakers\(geomNote)"
                             self.calibPhase = .done
                             self.save()
                             self.scheduleBroadcast()

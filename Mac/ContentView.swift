@@ -59,7 +59,7 @@ struct ContentView: View {
                 Text(prompt)
                     .font(.callout)
                 Spacer()
-                Button("Quick Sync (2.5 s)") { model.quickResyncWithMacMic() }
+                Button("Quick Sync") { model.quickResyncWithMacMic() }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                 Button("Dismiss") { model.resyncPrompt = nil }

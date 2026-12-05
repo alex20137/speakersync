@@ -54,9 +54,9 @@ struct CalibrationPanel: View {
                     Button {
                         model.quickResyncWithMacMic()
                     } label: {
-                        Label("Quick 2.5s", systemImage: "bolt.fill")
+                        Label("Quick Sync", systemImage: "bolt.fill")
                     }
-                    .help("Fast 2.5-second timing re-sync using the Mac mic without disturbing EQ or levels")
+                    .help("Fast timing-only re-sync using the Mac mic (no sweeps, preserves EQ and levels)")
                     .disabled(!model.running)
                 }
                 .disabled(busy || model.activeDevices.isEmpty)

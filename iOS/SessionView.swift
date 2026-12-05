@@ -215,7 +215,7 @@ private struct RoomTabView: View {
                             Button {
                                 model.send(.quickResync)
                             } label: {
-                                Label("Quick Sync (2.5 s)", systemImage: "bolt.fill")
+                                Label("Quick Sync", systemImage: "bolt.fill")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
@@ -1053,7 +1053,7 @@ struct CalibrateCard: View {
                 Button {
                     model.send(.quickResync)
                 } label: {
-                    Label("Quick 2.5s", systemImage: "bolt.fill")
+                    Label("Quick Sync", systemImage: "bolt.fill")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
@@ -1098,7 +1098,7 @@ struct CalibrateCard: View {
 
     private var subtitle: String {
         switch model.calib {
-        case .idle: model.state?.calibrated == true ? "Run Quick 2.5s (timing only, no sweeps) after a Bluetooth reconnect." : "Takes ~18 s (warm chirps & gentle sweeps)."
+        case .idle: model.state?.calibrated == true ? "Run Quick Sync (timing only, no sweeps) after a Bluetooth reconnect." : "Takes ~18 s (warm chirps & gentle sweeps)."
         case .requesting: "Starting the microphone."
         case .recording: "Playing soft chirps and sweeps in turn."
         case .analyzing: "Extracting impulse response and room modes."
