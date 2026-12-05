@@ -1411,7 +1411,7 @@ final class AppModel: ObservableObject {
         plan.reps = 2
         plan.spacing = 0.75
         plan.chirpDuration = 0.08
-        plan.preroll = 0.25
+        plan.preroll = 0.65
         plan.useCurrentDelays = false
         plan.sweepDuration = nil
 
@@ -1492,6 +1492,7 @@ final class AppModel: ObservableObject {
                             self.scheduleBroadcast()
                         }
                     } catch {
+                        Self.log.error("quick resync failed: \(error.localizedDescription, privacy: .public)")
                         DispatchQueue.main.async {
                             self.quickResyncInProgress = false
                             self.calibPhase = .failed(error.localizedDescription)

@@ -1199,15 +1199,60 @@ enum CalibrationAnalyzer {
         var missing: [String] = []
 
         if plan.spacing >= 0.65 {
-            // Wide-spacing anchored path: locate slot 0's first chirp, then search ±45% of spacing
-            // around each scheduled rep (works for any CoreAudio aggregate offset and BT order).
+            // Wide-spacing anchored path: locate slot 0's first chirp using a multi-rep comb
+            // across all repetitions (rejects single preroll transients), then search ±45% of spacing
+            // around each scheduled rep.
             let searchLo = max(0, Int((plan.preroll - 0.15) * sr))
             let searchHi = min(outLen, Int((plan.preroll + min(0.65, 0.75 * plan.spacing)) * sr))
             let thr = max(mf.noise * 12, mf.gmax * 0.03)
             var anchor = Int((plan.preroll + 0.2) * sr)
+            var usedComb = false
             if searchLo < searchHi {
-                let pk = pickArrival(env, searchLo..<searchHi, sampleRate: sr)
-                if pk.value > thr { anchor = pk.index }
+                let repStride = Int((Double(n) * S).rounded())
+                if reps >= 2, repStride > 0 {
+                    let jit = max(1, Int(0.006 * sr))
+                    let winMax = min(outLen, searchHi + (reps - 1) * repStride + jit)
+                    var dq = [Int](repeating: 0, count: max(1, winMax))
+                    var head = 0, tail = 0
+                    var envWide = [Float](repeating: 0, count: winMax)
+                    var rIdx = 0
+                    for k in 0..<winMax {
+                        let hiIdx = min(winMax - 1, k + jit)
+                        while rIdx <= hiIdx {
+                            while head < tail && env[dq[tail - 1]] <= env[rIdx] { tail -= 1 }
+                            dq[tail] = rIdx
+                            tail += 1
+                            rIdx += 1
+                        }
+                        let loIdx = k - jit
+                        while head < tail && dq[head] < loIdx { head += 1 }
+                        if head < tail { envWide[k] = env[dq[head]] }
+                    }
+                    var comb = [Float](repeating: 0, count: searchHi - searchLo)
+                    for idx in 0..<comb.count {
+                        let i = searchLo + idx
+                        var m = env[i]
+                        for r in 1..<reps {
+                            let rk = i + r * repStride
+                            if rk < winMax {
+                                m = min(m, envWide[rk])
+                            } else {
+                                m = 0
+                                break
+                            }
+                        }
+                        comb[idx] = m
+                    }
+                    let pk = pickArrival(comb, 0..<comb.count, sampleRate: sr)
+                    if pk.value > thr {
+                        anchor = searchLo + pk.index
+                        usedComb = true
+                    }
+                }
+                if !usedComb {
+                    let pk = pickArrival(env, searchLo..<searchHi, sampleRate: sr)
+                    if pk.value > thr { anchor = pk.index }
+                }
             }
             let half = Int(S * 0.45)
             for k in 0..<n {
@@ -1216,9 +1261,11 @@ enum CalibrationAnalyzer {
                 for r in 0..<reps {
                     let j = r * n + k
                     let center = anchor + Int((Double(j) * S).rounded())
-                    let lo = max(0, center - half)
-                    let hi = min(outLen, center + half)
-                    guard hi - lo > mf.m / 2 else { continue }
+                    let narrow = usedComb && k == 0 && r == 0
+                    let w = narrow ? min(half, max(16, Int(0.030 * sr))) : half
+                    let lo = max(0, center - w)
+                    let hi = min(outLen, center + w)
+                    guard hi - lo > (narrow ? 16 : mf.m / 2) else { continue }
                     let pk = pickArrival(env, lo..<hi, sampleRate: sr)
                     let snr = 20 * log10(max(Double(pk.value), 1e-12) / Double(mf.noise))
                     if snr >= 12.0 {
@@ -1230,7 +1277,7 @@ enum CalibrationAnalyzer {
                 let kept = repMs.indices.filter { repSnr[$0] >= max(12.0, maxSnr - 18.0) }.map { repMs[$0] }
                 if kept.count >= 2 && abs(kept.max()! - kept.min()!) <= 15.0 {
                     rawOffsets[plan.slotIDs[k]] = median(kept) + (geometricOffsetsMs[plan.slotIDs[k]] ?? 0.0)
-                } else if kept.count == 1 && maxSnr >= 18.0 {
+                } else if reps == 1 && kept.count == 1 && maxSnr >= 18.0 {
                     rawOffsets[plan.slotIDs[k]] = kept[0] + (geometricOffsetsMs[plan.slotIDs[k]] ?? 0.0)
                 } else {
                     missing.append(k < plan.slotNames.count ? plan.slotNames[k] : plan.slotIDs[k])

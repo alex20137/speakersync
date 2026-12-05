@@ -270,6 +270,37 @@ struct AnalyzerTest {
             if !threwMissing { failures += 1 }
             print("quick missing-speaker guard: \(threwMissing ? "OK" : "FAIL")")
         }
+        // Preroll-transient regression: loud single false chirp before MacBook's real first chirp must not hijack anchor.
+        do {
+            let sr = 44100.0
+            let ids = ["m", "j", "s"]
+            var plan = CalibrationPlan(id: UUID(), slotIDs: ids, slotNames: ["Mac", "JBL", "Spark"])
+            plan.reps = 2; plan.spacing = 0.75; plan.chirpDuration = 0.08; plan.preroll = 0.65
+            let latMs = [0.0, 142.0, 181.0]
+            let t0 = 0.20
+            let total = Int((plan.preroll + t0 + Double(ids.count * plan.reps) * plan.spacing + 0.90) * sr)
+            var rec = noise(total, 0.008, seed: 7272)
+            let chirp = Chirp.forPlan(plan, sampleRate: sr)
+            addFrac(&rec, chirp, at: 0.55, sr: sr, gain: 0.95)
+            for r in 0..<plan.reps {
+                for k in 0..<ids.count {
+                    let t = plan.preroll + t0 + Double(r * ids.count + k) * plan.spacing + latMs[k] / 1000.0
+                    addFrac(&rec, chirp, at: t, sr: sr, gain: k == 0 ? 0.75 : 0.25)
+                }
+            }
+            var pass = false
+            do {
+                let off = try CalibrationAnalyzer.quickTimingOffsets(recording: rec, sampleRate: sr, plan: plan)
+                let errs = ids.indices.map { abs((off[ids[$0]] ?? 9999) - latMs[$0]) }
+                pass = errs.allSatisfy { $0 < 1.0 }
+                print(String(format: "quick preroll-transient: %@ (true 0.0/142.0/181.0)  %@",
+                             ids.map { String(format: "%.1f", off[$0] ?? -1) }.joined(separator: "/"),
+                             pass ? "OK" : "FAIL"))
+            } catch {
+                print("quick preroll-transient: THREW \(error)  FAIL")
+            }
+            if !pass { failures += 1 }
+        }
         return failures
     }
 
