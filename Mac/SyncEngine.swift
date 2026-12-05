@@ -193,6 +193,7 @@ final class SyncEngine {
     private var _sampleRate: Double = 48000
     private var _slots: [AudioDeviceInfo] = []
     private var _ioBufferFrames = 512
+    private var _aggregateOutputLatencyMs: Double = 0
     private(set) var sampleRate: Double {
         get { stateLock.withLock { _sampleRate } }
         set { stateLock.withLock { _sampleRate = newValue } }
@@ -206,6 +207,11 @@ final class SyncEngine {
     private(set) var ioBufferFrames: Int {
         get { stateLock.withLock { _ioBufferFrames } }
         set { stateLock.withLock { _ioBufferFrames = newValue } }
+    }
+    /// Measured output latency of the running aggregate (ms), including CoreAudio's slowest-subdevice floor.
+    private(set) var aggregateOutputLatencyMs: Double {
+        get { stateLock.withLock { _aggregateOutputLatencyMs } }
+        set { stateLock.withLock { _aggregateOutputLatencyMs = newValue } }
     }
     /// Called on the main queue if the clock device's sample rate changes while running.
     var onRateChange: (() -> Void)?
@@ -442,6 +448,11 @@ final class SyncEngine {
             sampleRate = clockRate
             rs.updateSampleRate(clockRate)
         }
+        let aggOutFrames = CA.outputLatencyFrames(agg)
+        let aggMs = sampleRate > 0 ? Double(aggOutFrames) / sampleRate * 1000 : 0
+        let maxSubMs = slots.map(\.latencyMs).max() ?? 0
+        aggregateOutputLatencyMs = max(aggMs, maxSubMs)
+        Self.log.notice("aggregate output latency: \(self.aggregateOutputLatencyMs, format: .fixed(precision: 1)) ms (\(aggOutFrames) frames)")
         logSubdeviceDiagnostics(slots)
         installClockRateListener(clockID: clock.objectID)
         installBluetoothLatencyListeners(slots)
@@ -473,6 +484,7 @@ final class SyncEngine {
             AudioHardwareDestroyAggregateDevice(aggregateID)
             aggregateID = AudioObjectID(kAudioObjectUnknown)
         }
+        aggregateOutputLatencyMs = 0
         if tapID != AudioObjectID(kAudioObjectUnknown) {
             AudioHardwareDestroyProcessTap(tapID)
             tapID = AudioObjectID(kAudioObjectUnknown)

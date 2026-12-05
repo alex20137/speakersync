@@ -4231,6 +4231,7 @@ final class RenderState {
             }
             // ... + bass lane x bass level (already in lowRing), independent of the slot gain.
             if isBass {
+                let btKeepAlive = subOnly && slotIsBluetooth[s] && (bg0 > 0 || bg1 > 0) && !masterMuted && inputPeak > 1e-5
                 for i in 0..<n {
                     var lo = lowRing[Int(lStart1 + Int64(i)) & mask]
                     if d0 != d1 {
@@ -4238,7 +4239,9 @@ final class RenderState {
                         let l0 = lowRing[Int(lStart0 + Int64(i)) & mask]
                         lo = l0 + (lo - l0) * t
                     }
-                    dst[i] += lo * lowShare * (bg0 + (bg1 - bg0) * Float(i) * invN)
+                    var outLo = lo * lowShare * (bg0 + (bg1 - bg0) * Float(i) * invN)
+                    if btKeepAlive { outLo += nextPink() * 2e-4 }   // -74 dBFS keeps BT Class-D amps awake between bass hits
+                    dst[i] += outLo
                 }
             }
             // A/B crossfade in progress: processed x cos, Original (bypass slot only) x sin.

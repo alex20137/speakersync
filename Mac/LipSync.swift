@@ -148,21 +148,24 @@ final class LipSyncDevice {
     }
 
     /// Puts the previous default output back and removes/resets the lip-sync device.
-    func deactivate() {
+    /// Pass `restoreDefault: false` when only disabling lip-sync latency compensation while keeping `SpeakerSync.driver` active.
+    func deactivate(restoreDefault: Bool = true) {
         guard isActive else { return }
         let dev = deviceID
         if usingVirtualDriver {
             SpeakerSyncDriver.setOutputLatency(frames: 0)
         }
-        if CA.defaultOutput() == dev {
-            if let prev = previousDefault, prev != dev,
-               CA.ids(CA.system, CA.addr(kAudioHardwarePropertyDevices)).contains(prev) {
-                CA.setDefaultOutput(prev)
-            } else if let builtIn = CA.outputDevices().first(where: \.isBuiltIn) {
-                CA.setDefaultOutput(builtIn.objectID)
+        if restoreDefault {
+            if CA.defaultOutput() == dev {
+                if let prev = previousDefault, prev != dev,
+                   CA.ids(CA.system, CA.addr(kAudioHardwarePropertyDevices)).contains(prev) {
+                    CA.setDefaultOutput(prev)
+                } else if let builtIn = CA.outputDevices().first(where: \.isBuiltIn) {
+                    CA.setDefaultOutput(builtIn.objectID)
+                }
             }
+            previousDefault = nil
         }
-        previousDefault = nil
         destroy()
         Self.log.notice("lip-sync off")
     }

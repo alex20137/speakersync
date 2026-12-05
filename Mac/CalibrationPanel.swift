@@ -106,7 +106,15 @@ struct CalibrationPanel: View {
                     Divider()
                 }
 
-                Text("Sound").font(.title3.weight(.semibold))
+                HStack {
+                    Text("Sound").font(.title3.weight(.semibold))
+                    Spacer()
+                    Button("Reset") { model.resetSoundTweaks() }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .help("Reset EQ, speaker bass shelves, Front punch, and lip-sync adjust to clean defaults (keeps calibration timing & Room EQ).")
+                }
 
                 Picker("Mode", selection: $model.upmix.mode) {
                     ForEach(UpmixMode.allCases) { m in Text(m.label).tag(m) }
@@ -149,6 +157,10 @@ struct CalibrationPanel: View {
                                 .font(.caption.monospacedDigit()).frame(width: 54, alignment: .trailing)
                         }
                         .help("Deep non-localizable sub-bass output level on the bass speaker.")
+                        Toggle("Subwoofer only (bass isolated)", isOn: $model.bass.subOnly)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .help("Sends only deep bass below crossover to the bass speaker so you can turn up bass without pulling voices or treble.")
                     }
                 }
 

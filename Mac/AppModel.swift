@@ -85,6 +85,10 @@ enum SourceChoice: Hashable {
     }
 
     var isSurround: Bool { if case .surround = self { return true } else { return false } }
+    var isSpeakerSyncDriver: Bool {
+        if case .surround(let uid, _) = self { return uid == SpeakerSyncDriver.uid }
+        return false
+    }
     var isTestSource: Bool { self == .orbit || self == .channelWalk || self == .noise }
 
     var capture: SyncEngine.Capture {
@@ -329,11 +333,15 @@ final class AppModel: ObservableObject {
         return upmix.mode == .surround ? "3D" : "Stereo"
     }
 
+    private var isRoutingThroughVirtualDriver: Bool {
+        lipSync.usingVirtualDriver || (running && source.isSpeakerSyncDriver && SpeakerSyncDriver.isInstalled)
+    }
+
     private func setupVolumeKeys() {
         // Yield automatically when the native SpeakerSync.driver HAL volume control is handling F10/F11/F12 + macOS OSD.
         volumeKeyTap.isActive = { [weak self] in
             guard let self else { return false }
-            return self.running && !self.lipSync.usingVirtualDriver
+            return self.running && !self.isRoutingThroughVirtualDriver
         }
         volumeKeyTap.onVolumeStep = { [weak self] step in
             guard let self else { return }
@@ -377,7 +385,7 @@ final class AppModel: ObservableObject {
         driverVolumeObserver = nil
         guard SpeakerSyncDriver.isInstalled else { return }
         driverVolumeObserver = SpeakerSyncDriver.observeVolume(queue: .main) { [weak self] db, muted in
-            guard let self, self.running, self.lipSync.usingVirtualDriver else { return }
+            guard let self, self.running, self.isRoutingThroughVirtualDriver else { return }
             self.syncingFromDriver = true
             let clamped = max(-40.0, min(6.0, Double(db)))
             if abs(self.masterDB - clamped) > 0.05 { self.masterDB = clamped }
@@ -387,7 +395,7 @@ final class AppModel: ObservableObject {
     }
 
     private func syncVolumeToDriverIfNeeded() {
-        guard !syncingFromDriver, running, lipSync.usingVirtualDriver else { return }
+        guard !syncingFromDriver, running, isRoutingThroughVirtualDriver else { return }
         SpeakerSyncDriver.setVolumeDB(Float(max(-40, min(0, masterDB))))
         SpeakerSyncDriver.setMuted(masterMuted)
     }
@@ -446,6 +454,28 @@ final class AppModel: ObservableObject {
                 }
                 reconnectWorkItem = item
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: item)
+            }
+
+            // 2b. Detect active speaker whose CoreAudio AudioObjectID was replaced in-place (short BT blip < 1s).
+            let liveByUID = Dictionary(uniqueKeysWithValues: list.map { ($0.uid, $0) })
+            let replacedNames: [String] = engine.slots.compactMap { slot in
+                guard activeUIDs.contains(slot.uid),
+                      let live = liveByUID[slot.uid],
+                      live.objectID != slot.objectID else { return nil }
+                return live.name
+            }
+            if !replacedNames.isEmpty && lostUIDs.isEmpty {
+                reconnectWorkItem?.cancel()
+                let label = replacedNames.joined(separator: ", ")
+                let item = DispatchWorkItem { [weak self] in
+                    guard let self, self.running, !self.starting else { return }
+                    self.status = "\(label) reconnected — rejoining…"
+                    self.resyncPrompt = "\(label) reconnected — Bluetooth delay may have shifted."
+                    self.start()
+                    self.scheduleBroadcast()
+                }
+                reconnectWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: item)
             }
         } else {
             detachedSpeakers.removeAll()
@@ -932,6 +962,31 @@ final class AppModel: ObservableObject {
         scheduleLipSync()
     }
 
+    /// Resets messy sound tweaks (per-speaker bass shelves, Sub power, Front punch, EQ, lip-sync adjust)
+    /// while preserving calibrated timing delays, level-matching, Room EQ filters, and room placement.
+    func resetSoundTweaks() {
+        loading = true
+        var cfgs = configs
+        for uid in cfgs.keys {
+            cfgs[uid]?.bassDB = 0
+        }
+        configs = cfgs
+        bass.levelDB = 0
+        bass.virtualBass = 0.25
+        bass.steepCrossover = false
+        bass.keepFrontBass = true
+        eq.on = false
+        upmix.surroundLevel = 1.0
+        upmix.stageWidth = 80
+        videoAdjustMs = 0
+        loading = false
+        save()
+        pushParams()
+        updateLipSync()
+        scheduleBroadcast()
+        status = "Sound tweaks reset (calibration kept)"
+    }
+
     // MARK: Bass management
 
     /// The speaker that plays the deep bass: your pick if it's on, otherwise the most capable guess
@@ -986,27 +1041,25 @@ final class AppModel: ObservableObject {
     /// Total acoustic arrival time relative to macOS output handoff (including 5 ms lookahead limiter).
     func autoVideoDelayMs(builtIn: AudioDeviceInfo?) -> Double {
         let eff = effectiveDelays()
+        let baseOutMs = max(engine.aggregateOutputLatencyMs, builtIn?.latencyMs ?? 0)
         let arrival: Double
         if let builtIn, activeUIDs.contains(builtIn.uid), let d = eff[builtIn.uid] {
-            arrival = builtIn.latencyMs + d
+            arrival = baseOutMs + d
         } else {
-            arrival = activeUIDs.compactMap { uid in
-                devices.first { $0.uid == uid }.map { $0.latencyMs + (eff[uid] ?? 0) }
-            }.max() ?? (builtIn?.latencyMs ?? 0)
+            arrival = baseOutMs + (eff.values.max() ?? 0)
         }
         let rate = max(engine.sampleRate, 1)
-        // Tap -> engine -> speaker costs ~2 IO cycles + 5 ms brickwall lookahead limiter; 3D mode adds STFT window.
-        var pipeline = 2 * Double(engine.ioBufferFrames) / rate * 1000 + RenderState.limiterLookaheadMs + 5
-        if upmix.mode == .surround && !source.isSurround {
-            pipeline += Double(RenderState.processingLatency) / rate * 1000
-        }
+        // 1 input capture IO cycle + ~12 ms driver loopback buffer + 5 ms brickwall lookahead limiter + 5 ms margin.
+        // (Output aggregate IO buffer is already included in `aggregateOutputLatencyMs`.)
+        let pipeline = Double(engine.ioBufferFrames) / rate * 1000 + RenderState.limiterLookaheadMs + 17
         return arrival + pipeline
     }
 
     func updateLipSync() {
         guard running, !starting, lipSyncOn, !tapBlocked else {
             videoDelayMs = 0
-            engineQueue.async { [lipSync] in lipSync.deactivate() }
+            let keepDriverDefault = running && !starting && source.isSpeakerSyncDriver && !tapBlocked
+            engineQueue.async { [lipSync] in lipSync.deactivate(restoreDefault: !keepDriverDefault) }
             return
         }
         let builtIn = devices.first(where: \.isBuiltIn)
