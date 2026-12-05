@@ -234,7 +234,20 @@ final class SyncEngine {
 
         // 1. Common sample rate (aggregates are happiest when every sub-device runs at the same rate).
         let rate = Self.chooseRate(slots, clock: clock)
-        for d in slots { CA.setNominalRate(d.objectID, rate) }
+        for d in slots {
+            CA.setNominalRate(d.objectID, rate)
+            for elem in [AudioObjectPropertyElement(kAudioObjectPropertyElementMain), 1, 2] {
+                var muteAddr = CA.addr(kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, elem)
+                var settable: DarwinBoolean = false
+                if AudioObjectHasProperty(d.objectID, &muteAddr),
+                   AudioObjectIsPropertySettable(d.objectID, &muteAddr, &settable) == noErr,
+                   settable.boolValue,
+                   CA.value(d.objectID, muteAddr, UInt32(0)) != 0 {
+                    let err = CA.set(d.objectID, muteAddr, UInt32(0))
+                    Self.log.notice("unmuted hardware-muted subdevice \(d.name, privacy: .public) elem \(elem) (err \(err))")
+                }
+            }
+        }
         if case .device(let uid) = capture, let sdev = CA.device(forUID: uid) {
             CA.setNominalRate(sdev, rate)
         }

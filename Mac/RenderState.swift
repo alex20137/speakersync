@@ -1999,10 +1999,10 @@ final class RenderState {
         let doVB = vbGain > 0.001 && source != .channelWalk
         let maxF = RenderState.maxFrames
 
-        // Dynamic bass compressor constants (-9 dBFS threshold, 3:1 ratio, 15 ms atk / 150 ms rel).
+        // Dynamic bass compressor constants (-4.5 dBFS threshold, 3:1 ratio, 15 ms atk / 150 ms rel).
         let cAtk = Float(1.0 - exp(-1.0 / (0.015 * rtRate)))
         let cRel = Float(1.0 - exp(-1.0 / (0.150 * rtRate)))
-        let compThresh: Float = 0.35481339  // -9 dBFS
+        let compThresh: Float = 0.59566214  // -4.5 dBFS
         // MaxxBass envelope constants (5 ms atk / 80 ms rel).
         let vbAtk = 1.0 - exp(-1.0 / (0.005 * rtRate))
         let vbRel = 1.0 - exp(-1.0 / (0.080 * rtRate))

@@ -820,7 +820,7 @@ private struct RemoteBassControls: View {
                     ForEach(slots) { s in Text(s.name).tag(s.id) }
                 }
                 sliderRow("Crossover", "\(Int(local.crossoverHz)) Hz", value: \.crossoverHz, range: 60...140, step: 5)
-                sliderRow("Sub power", String(format: "%+.1f dB", local.levelDB), value: \.levelDB, range: -12...12, step: 0.5)
+                sliderRow("Sub power", String(format: "%+.1f dB", local.levelDB), value: \.levelDB, range: -12...24, step: 0.5)
                 sliderRow("Front punch (MaxxBass)", "\(Int(local.virtualBass * 100))%", value: \.virtualBass, range: 0...1, step: 0.05)
                 Toggle("Keep front bass (Sub assist)", isOn: Binding(get: { local.keepFrontBass }, set: { local.keepFrontBass = $0; push() }))
                 Toggle("LR8 steep crossover (48 dB/oct)", isOn: Binding(get: { local.steepCrossover }, set: { local.steepCrossover = $0; push() }))

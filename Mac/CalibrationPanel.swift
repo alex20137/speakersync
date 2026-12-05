@@ -144,7 +144,7 @@ struct CalibrationPanel: View {
                     if model.bass.on {
                         HStack(spacing: 8) {
                             Text("Sub power").font(.caption).foregroundStyle(.secondary).frame(width: 68, alignment: .leading)
-                            Slider(value: $model.bass.levelDB, in: -12...12, step: 0.5)
+                            Slider(value: $model.bass.levelDB, in: -12...24, step: 0.5)
                             Text(String(format: "%+.1f dB", model.bass.levelDB))
                                 .font(.caption.monospacedDigit()).frame(width: 54, alignment: .trailing)
                         }
