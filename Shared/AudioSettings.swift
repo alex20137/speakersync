@@ -116,6 +116,21 @@ struct ToneSettings: Codable, Equatable {
     }
 }
 
+/// Peak/excursion protection on the dedicated bass lane.
+/// `strong` protects small portable/BT speakers from popping on sudden drops;
+/// `gentle` keeps more punch for medium speakers; `off` leaves full dynamics to the per-speaker limiter.
+enum BassProtection: String, Codable, CaseIterable, Identifiable {
+    case off, gentle, strong
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .off: "Off"
+        case .gentle: "Gentle"
+        case .strong: "Strong"
+        }
+    }
+}
+
 /// Where the deep bass goes. Below ~80–95 Hz your ears can't tell direction, so a receiver sends it
 /// steeply (LR8 48 dB/oct) to the bass speaker while routing MaxxBass harmonics to the front speakers.
 struct BassSettings: Codable, Equatable {
@@ -134,6 +149,8 @@ struct BassSettings: Codable, Equatable {
     var virtualBass: Double = 0.35
     /// ISO 226 dynamic loudness compensation (boosts lows/highs smoothly at quiet listening volumes).
     var dynEQ = false
+    /// Sudden-bass peak/excursion cap for the bass speaker.
+    var protection: BassProtection = .strong
 
     init() {}
     init(from decoder: Decoder) throws {
@@ -147,6 +164,7 @@ struct BassSettings: Codable, Equatable {
         steepCrossover = try c.decodeIfPresent(Bool.self, forKey: .steepCrossover) ?? true
         virtualBass = try c.decodeIfPresent(Double.self, forKey: .virtualBass) ?? 0.35
         dynEQ = try c.decodeIfPresent(Bool.self, forKey: .dynEQ) ?? false
+        protection = try c.decodeIfPresent(BassProtection.self, forKey: .protection) ?? .strong
     }
 }
 

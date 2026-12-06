@@ -747,10 +747,12 @@ final class RenderState {
     private var bmPendingOn = false, bmPendingSlot: Int32 = -1, bmPendingLevel: Float = 1
     private var bmPendingSubOnly = false, bmPendingSteep = true, bmPendingKeepFront = true
     private var bmPendingVB: Float = 0.35
+    private var bmPendingProtection: Int32 = 2
     private var bmOn = false
     private var bmSteep = true
     private var bmKeepFront = true
     private var bmVirtualBass: Float = 0.35
+    private var bmProtection: Int32 = 2
     /// Slot that plays the bass lane (-1 = none).
     private(set) var bassSlot: Int32 = -1
     private var bmLevel: Float = 1
@@ -1855,7 +1857,7 @@ final class RenderState {
     /// `keepFrontBass`: Sub Assist (LFE+Main) — keep full-range front bass (with 42 Hz subsonic protection) while boosting deep sub-bass on `slot`.
     func setBassManagement(on: Bool, slot: Int, crossoverHz: Double, levelDB: Double, subOnly: Bool = false,
                            steep: Bool = true, virtualBass: Double = 0.35, keepFrontBass: Bool = true,
-                           sampleRate rate: Double? = nil) {
+                           protection: BassProtection = .strong, sampleRate rate: Double? = nil) {
         let sr = rate ?? sampleRate
         let q1 = 0.5411961001461970  // 1 / (2 * cos(pi/8))  -- 4th-order Butterworth section 1
         let q2 = 1.3065629648763766  // 1 / (2 * cos(3pi/8)) -- 4th-order Butterworth section 2
@@ -1891,6 +1893,11 @@ final class RenderState {
         bmPendingSteep = useSteep
         bmPendingKeepFront = keepFrontBass
         bmPendingVB = Float(max(0, min(1, virtualBass)))
+        bmPendingProtection = switch protection {
+        case .off: 0
+        case .gentle: 1
+        case .strong: 2
+        }
         endWrite(RenderState.hkBm)
     }
 
@@ -1932,8 +1939,9 @@ final class RenderState {
             stageD.update(from: bmPending, count: RenderState.bmCoefCount)
             let pOn = bmPendingOn, pSlot = bmPendingSlot, pLevel = bmPendingLevel, pSub = bmPendingSubOnly
             let pSteep = bmPendingSteep, pKeep = bmPendingKeepFront, pVB = bmPendingVB, pXo = bmPendingXo
+            let pProt = bmPendingProtection
             if readValidate(RenderState.hkBm, seq) {
-                adoptBassManagement(pOn, pSlot, pLevel, pSub, pSteep, pKeep, pVB)
+                adoptBassManagement(pOn, pSlot, pLevel, pSub, pSteep, pKeep, pVB, pProt)
                 bmXo = pXo
             }
         }
@@ -1942,7 +1950,7 @@ final class RenderState {
 
     /// Render thread: commits a validated bass-management handoff from `stageD` + scalars.
     private func adoptBassManagement(_ pOn: Bool, _ pSlot: Int32, _ pLevel: Float, _ pSub: Bool,
-                                     _ pSteep: Bool, _ pKeep: Bool, _ pVB: Float) {
+                                     _ pSteep: Bool, _ pKeep: Bool, _ pVB: Float, _ pProt: Int32) {
         do {
             bmCoef.update(from: stageD, count: RenderState.bmCoefCount)
             if (pOn && !bmOn) || (pSteep != bmSteep) || (pKeep != bmKeepFront) {
@@ -1956,6 +1964,8 @@ final class RenderState {
                 vbState.update(repeating: 0, count: 12)
                 vbEnv = 0
                 bmCompEnv = 0
+            } else if pProt != bmProtection {
+                bmCompEnv = 0
             }
             bmOn = pOn
             bassSlot = pSlot
@@ -1964,6 +1974,7 @@ final class RenderState {
             bmSteep = pSteep
             bmKeepFront = pKeep
             bmVirtualBass = pVB
+            bmProtection = pProt
         }
     }
 
@@ -2014,10 +2025,14 @@ final class RenderState {
         let doVB = vbGain > 0.001 && source != .channelWalk
         let maxF = RenderState.maxFrames
 
-        // Dynamic bass compressor constants (-6.0 dBFS threshold, 4:1 ratio, 2 ms fast atk / 120 ms rel).
-        let cAtk = Float(1.0 - exp(-1.0 / (0.002 * rtRate)))
-        let cRel = Float(1.0 - exp(-1.0 / (0.120 * rtRate)))
-        let compThresh: Float = 0.50118723  // -6.0 dBFS
+        // Dynamic bass protection parameters per mode (0 = off, 1 = gentle, 2 = strong).
+        let prot = bmProtection
+        let cAtk = Float(1.0 - exp(-1.0 / ((prot == 1 ? 0.008 : 0.002) * rtRate)))
+        let cRel = Float(1.0 - exp(-1.0 / ((prot == 1 ? 0.140 : 0.120) * rtRate)))
+        let compThresh: Float = prot == 1 ? 0.59566214 : 0.50118723  // -4.5 dBFS / -6.0 dBFS
+        let compExp: Float = prot == 1 ? (-2.0 / 3.0) : -0.75         // 3:1 / 4:1
+        let ceilKnee: Float = prot == 1 ? 0.78 : 0.58
+        let ceilHead: Float = prot == 1 ? 0.14 : 0.20
         // MaxxBass envelope constants (5 ms atk / 80 ms rel).
         let vbAtk = 1.0 - exp(-1.0 / (0.005 * rtRate))
         let vbRel = 1.0 - exp(-1.0 / (0.080 * rtRate))
@@ -2064,18 +2079,19 @@ final class RenderState {
                 subProt = biquad(subProt, laneCoef + b * 5, bmLaneState + b * 2)
             }
             var lowOut = Float(subProt) * lvl * g
-            // Soft dynamic compressor on lowRing protects small bass speaker excursion without ducking mains.
-            let aLow = abs(lowOut)
-            bmCompEnv += (aLow > bmCompEnv ? cAtk : cRel) * (aLow - bmCompEnv)
-            if bmCompEnv > compThresh {
-                let over = bmCompEnv / compThresh
-                lowOut *= powf(over, -0.75)
-            }
-            // Smooth excursion ceiling prevents sudden sub-bass slams from bottoming out small drivers (no hard pop).
-            let absOut = abs(lowOut)
-            if absOut > 0.58 {
-                let capped = 0.58 + 0.20 * tanhf((absOut - 0.58) / 0.20)
-                lowOut = lowOut >= 0 ? capped : -capped
+            // Soft dynamic compressor & smooth excursion ceiling protect small drivers from popping when enabled.
+            if prot > 0 {
+                let aLow = abs(lowOut)
+                bmCompEnv += (aLow > bmCompEnv ? cAtk : cRel) * (aLow - bmCompEnv)
+                if bmCompEnv > compThresh {
+                    let over = bmCompEnv / compThresh
+                    lowOut *= powf(over, compExp)
+                }
+                let absOut = abs(lowOut)
+                if absOut > ceilKnee {
+                    let capped = ceilKnee + ceilHead * tanhf((absOut - ceilKnee) / ceilHead)
+                    lowOut = lowOut >= 0 ? capped : -capped
+                }
             }
             lowRing[idx] = lowOut
             bmSubPeak = max(bmSubPeak, abs(lowOut))

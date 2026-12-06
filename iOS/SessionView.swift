@@ -826,6 +826,16 @@ private struct RemoteBassControls: View {
                 Toggle("LR8 steep crossover (48 dB/oct)", isOn: Binding(get: { local.steepCrossover }, set: { local.steepCrossover = $0; push() }))
                 Toggle("Dynamic loudness (DynEQ)", isOn: Binding(get: { local.dynEQ }, set: { local.dynEQ = $0; push() }))
                 Toggle("Subwoofer only (isolated bass)", isOn: Binding(get: { local.subOnly }, set: { local.subOnly = $0; push() }))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Bass pop protection")
+                    Picker("Bass pop protection", selection: Binding(
+                        get: { local.protection },
+                        set: { local.protection = $0; push() }
+                    )) {
+                        ForEach(BassProtection.allCases) { p in Text(p.label).tag(p) }
+                    }
+                    .pickerStyle(.segmented)
+                }
             }
         }
         .padding(.vertical, 4)

@@ -1780,11 +1780,11 @@ struct RenderTest {
             let f = 50.0
             let sig = (0..<48000).map { Float(0.05 * sin(2 * Double.pi * f * Double($0) / 48000)) }
             let keep = (0..<48000).map { Float(3.5e-4 * sin(2 * Double.pi * 3000 * Double($0) / 48000)) }
-            func bassRig(_ fmt: SurroundFormat?, levelDB: Double = 0) -> Rig {
+            func bassRig(_ fmt: SurroundFormat?, levelDB: Double = 0, protection: BassProtection = .strong) -> Rig {
                 var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
                 let r = Rig(slots: userLay, settings: st)
                 r.rs.setBassManagement(on: true, slot: 2, crossoverHz: 100, levelDB: levelDB, subOnly: true, steep: true,
-                                       virtualBass: 0, keepFrontBass: false, sampleRate: 48000)
+                                       virtualBass: 0, keepFrontBass: false, protection: protection, sampleRate: 48000)
                 if let fmt { r.rs.setDiscreteChannels(chans(fmt)) }
                 return r
             }
@@ -1820,22 +1820,31 @@ struct RenderTest {
                   String(format: "bass lane headroom, L+R+C+LFE 50 Hz at -6 dBFS (+5 dB bass): bass speaker peak %.3f, rms %+.1f dBFS, MacBook peak %.3f, limiter %.1f dB (want <= 0.944, GR > -6 dB)",
                          pkSpark, laneRMS, pkMac, rh.rs.limiterGainReductionDB))
 
-            // Sudden bass pop cap: full-scale 50 Hz LFE slam at +12 dB after silence must cap <= 0.80 cleanly;
-            // normal moderate LFE (-14 dBFS, 0 dB vs -6 dB) stays linear within ±0.5 dB.
-            var rsSlam = bassRig(.s51, levelDB: 12)
-            _ = rsSlam.runMulti([4: keep], cycles: 5)
+            // Sudden bass pop cap: full-scale 50 Hz LFE slam at +12 dB after silence scales across
+            // Strong (<= 0.80), Gentle (0.82..0.93), and Off (0.90..0.945 at per-speaker limiter ceiling),
+            // while normal moderate LFE (-14 dBFS, 0 dB vs -6 dB) stays linear within ±0.5 dB.
             let slam = (0..<48000).map { Float(sin(2 * Double.pi * f * Double($0) / 48000)) }
-            let slamOut = rsSlam.runMulti([3: slam, 4: keep], cycles: 20)
-            let slamPk = slamOut[2][0].map { abs($0) }.max() ?? 99
-            let slamFinite = slamOut[2][0].allSatisfy(\.isFinite)
+            func measureSlam(_ protection: BassProtection) -> (peak: Float, finite: Bool) {
+                var r = bassRig(.s51, levelDB: 12, protection: protection)
+                _ = r.runMulti([4: keep], cycles: 5)
+                let out = r.runMulti([3: slam, 4: keep], cycles: 20)[2][0]
+                return (out.map { abs($0) }.max() ?? 99, out.allSatisfy(\.isFinite))
+            }
+            let slamStrong = measureSlam(.strong)
+            let slamGentle = measureSlam(.gentle)
+            let slamOff = measureSlam(.off)
             var rMod0 = bassRig(.s51, levelDB: 0), rModM6 = bassRig(.s51, levelDB: -6)
             let modLFE = (0..<48000).map { Float(0.2 * sin(2 * Double.pi * f * Double($0) / 48000)) }
             let lvl0 = lane(rMod0.runMulti([3: modLFE, 4: keep], cycles: 70))
             let lvlM6 = lane(rModM6.runMulti([3: modLFE, 4: keep], cycles: 70))
             let linDiff = lvl0 - lvlM6
-            check(slamFinite && slamPk <= 0.80 && abs(linDiff - 6.0) < 0.5,
-                  String(format: "sudden bass pop cap: slam(+12dB) peak %.3f (<= 0.80), moderate LFE linearity %+.2f dB (want +6.0)",
-                         slamPk, linDiff))
+            check(slamStrong.finite && slamGentle.finite && slamOff.finite &&
+                  slamStrong.peak <= 0.80 &&
+                  slamGentle.peak > 0.82 && slamGentle.peak <= 0.93 &&
+                  slamOff.peak > 0.90 && slamOff.peak <= 0.945 &&
+                  abs(linDiff - 6.0) < 0.5,
+                  String(format: "sudden bass pop cap: strong %.3f (<=0.80), gentle %.3f (0.82..0.93), off %.3f (0.90..0.945), linear %+.2f dB",
+                         slamStrong.peak, slamGentle.peak, slamOff.peak, linDiff))
         }
 
         // 44. Discrete <-> 3D upmix: a discrete stream holds discrete through a 5 s stereo-only scene, falls back

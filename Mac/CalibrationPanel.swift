@@ -161,6 +161,18 @@ struct CalibrationPanel: View {
                             .toggleStyle(.switch)
                             .controlSize(.small)
                             .help("Sends only deep bass below crossover to the bass speaker so you can turn up bass without pulling voices or treble.")
+                        HStack {
+                            Text("Pop protection").font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Picker("Pop protection", selection: $model.bass.protection) {
+                                ForEach(BassProtection.allCases) { p in Text(p.label).tag(p) }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .controlSize(.small)
+                            .frame(width: 186)
+                        }
+                        .help("Limits sudden sub-bass spikes to stop small speakers popping. Use Gentle or Off for larger powered subwoofers.")
                     }
                 }
 
@@ -601,6 +613,22 @@ struct BassAdvancedControls: View {
                     .font(.callout)
                 Toggle("Subwoofer only (isolated bass)", isOn: $model.bass.subOnly)
                     .font(.callout)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Bass pop protection").font(.callout)
+                        Spacer()
+                        Picker("Bass pop protection", selection: $model.bass.protection) {
+                            ForEach(BassProtection.allCases) { p in Text(p.label).tag(p) }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 196)
+                    }
+                    Text("Strong stops small Bluetooth speakers from popping on sudden drops; Gentle or Off unlocks full dynamics for powered subwoofers.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             } else {
                 Text("Turn on Sub-bass boost above to configure crossover & sub assist.")
                     .font(.caption)

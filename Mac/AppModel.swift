@@ -910,6 +910,7 @@ final class AppModel: ObservableObject {
                 steep: bass.steepCrossover,
                 virtualBass: bass.virtualBass,
                 keepFrontBass: bass.keepFrontBass,
+                protection: bass.protection,
                 sampleRate: engine.sampleRate
             )
             lastBass = (bass, bi, engine.sampleRate)
