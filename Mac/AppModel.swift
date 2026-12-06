@@ -447,15 +447,18 @@ final class AppModel: ObservableObject {
                 disconnectGraceWorkItem = nil
             }
 
-            // 2. Detect returning detached speaker(s) -> auto-rejoin after 1.2 s BT settle + suggest Quick Sync.
-            let returned = detachedSpeakers.keys.filter { present.contains($0) }
-            if !returned.isEmpty {
+            // 2. Detect enabled speakers present in macOS that aren't in the running engine yet
+            //    (returning detached speakers, or speakers powered on while already playing).
+            let activeSet = Set(activeUIDs)
+            let unjoined = activeDevices.prefix(RenderState.maxSlots).filter { !activeSet.contains($0.uid) }
+            if !unjoined.isEmpty {
                 reconnectWorkItem?.cancel()
+                let unjoinedUIDs = unjoined.map(\.uid)
                 let item = DispatchWorkItem { [weak self] in
-                    self?.handleDetachedRejoin(returned)
+                    self?.handleSpeakerRejoin(unjoinedUIDs)
                 }
                 reconnectWorkItem = item
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: item)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
             }
 
             // 2b. Detect active speaker whose CoreAudio AudioObjectID was replaced in-place (short BT blip < 1s).
@@ -479,7 +482,7 @@ final class AppModel: ObservableObject {
                 reconnectWorkItem = item
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: item)
             }
-        } else {
+        } else if !running && !starting {
             detachedSpeakers.removeAll()
         }
 
@@ -515,18 +518,19 @@ final class AppModel: ObservableObject {
         scheduleBroadcast()
     }
 
-    private func handleDetachedRejoin(_ returnedUIDs: [String]) {
-        let present = Set(devices.map(\.uid))
-        let ready = returnedUIDs.filter { present.contains($0) && detachedSpeakers[$0] != nil }
+    private func handleSpeakerRejoin(_ joiningUIDs: [String]) {
+        guard running, !starting else { return }
+        let activeSet = Set(activeUIDs)
+        let ready = activeDevices.prefix(RenderState.maxSlots).filter {
+            joiningUIDs.contains($0.uid) && !activeSet.contains($0.uid)
+        }
         guard !ready.isEmpty else { return }
 
-        let names = ready.compactMap { detachedSpeakers.removeValue(forKey: $0) }
-        let label = names.joined(separator: ", ")
-        resyncPrompt = "\(label) reconnected — Bluetooth delay may have shifted."
-        if running && !starting {
-            status = "\(label) reconnected — rejoining…"
-            start()
-        }
+        for d in ready { detachedSpeakers.removeValue(forKey: d.uid) }
+        let label = ready.map(\.name).joined(separator: ", ")
+        resyncPrompt = "\(label) connected — Bluetooth delay may have shifted."
+        status = "\(label) connected — joining…"
+        start()
         scheduleBroadcast()
     }
 
@@ -709,6 +713,8 @@ final class AppModel: ObservableObject {
             status = "Max \(RenderState.maxSlots) speakers."
         }
         refreshVolumeKeyPermission()
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
         let capture = tapBlocked ? SyncEngine.Capture.none : source.capture
         let clock = clockUID
         if source.isSurround { configureSurroundDevice() } else { restoreDefaultOutput() }
@@ -737,6 +743,7 @@ final class AppModel: ObservableObject {
         starting = false
         running = true
         activeUIDs = engine.slots.map(\.uid)
+        for uid in activeUIDs { detachedSpeakers.removeValue(forKey: uid) }
         if !isCalibrated { applyLatencyEstimate(markUncalibrated: false) }
         silentTapSince = nil
         lastFrame = -1
@@ -758,6 +765,12 @@ final class AppModel: ObservableObject {
             pendingCalibration = nil
             // Give Bluetooth speakers a second to wake up before chirping.
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.beginCalibration(verify: p.verify, phone: p.phone) }
+        }
+        // Catch any speaker that appeared or disappeared while the engine was starting up.
+        if Set(activeDevices.prefix(RenderState.maxSlots).map(\.uid)) != Set(activeUIDs) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                self?.refreshDevices()
+            }
         }
     }
 
