@@ -238,7 +238,10 @@ struct OnboardingView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Run once in Terminal from the repo folder (requires admin password):").font(.caption).foregroundStyle(.secondary)
+                    Text("Installed via DMG? Open \"Install Driver.command\" inside the SpeakerSync disk image. Building from source? Run once in Terminal from the repo folder:")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     HStack {
                         Text(driverCmd)
                             .font(.system(.callout, design: .monospaced))

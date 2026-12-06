@@ -81,7 +81,18 @@ Like an AV receiver with a dedicated subwoofer:
 - **Pop protection (`Off | Gentle | Strong`):** **Strong** (default) caps sudden sub-bass transients and limits excursion so compact Bluetooth/portable speakers don't pop on heavy drops; **Gentle** adds dynamic headroom for medium speakers; **Off** bypasses bass compression completely for powered subwoofers.
 - **Plays the bass (`Automatic`):** Prefers dedicated subs/soundbars, then full-size wired/external speakers, then built-in speakers, ahead of tiny pocket Bluetooth speakers.
 
-## Build & run
+## Download (macOS 14.4+)
+
+Grab the latest universal (Apple Silicon + Intel) `.dmg` from [**GitHub Releases**](https://github.com/alex20137/speakersync/releases/latest):
+
+1. Open the `.dmg` and drag **SpeakerSync.app** to **Applications**.
+2. **First launch:** Because this free open-source release is ad-hoc signed (not notarized with a paid Apple Developer ID certificate), macOS Gatekeeper blocks it on first launch. Open **System Settings › Privacy & Security** and click **Open Anyway**, or run:
+   ```bash
+   xattr -cr /Applications/SpeakerSync.app
+   ```
+3. **Optional (recommended):** Double-click **Install Driver.command** inside the `.dmg` to install `SpeakerSync.driver` for 7.1.4 Dolby Atmos input, automatic video lip-sync, and keyboard volume keys.
+
+## Build from source
 
 Requirements: Xcode 16+, macOS 14.4+, iOS 17+.
 

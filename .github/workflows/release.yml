@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-dmg:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Run offline analyzer tests
+        run: ./Tests/run-analyzer-test.sh
+
+      - name: Run offline renderer tests
+        run: ./Tests/run-render-test.sh
+
+      - name: Package universal DMG
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          ./Scripts/package-dmg.sh "$TAG"
+
+      - name: Upload GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          DMG="build/dist/SpeakerSync-$TAG.dmg"
+          SUMS="build/dist/SHA256SUMS.txt"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG" "$SUMS" --clobber
+          else
+            gh release create "$TAG" "$DMG" "$SUMS" --title "SpeakerSync $TAG" --generate-notes
+          fi

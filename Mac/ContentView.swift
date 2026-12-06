@@ -580,7 +580,7 @@ struct SurroundSetupSheet: View {
 
             GroupBox("Recommended: Built-in SpeakerSync Virtual Driver") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Combines 7.1.4 Dolby Atmos, dynamic Video Lip-Sync, and native Mac keyboard volume keys (F10/F11/F12) in a single lightweight HAL driver:")
+                    Text("Combines 7.1.4 Dolby Atmos, dynamic Video Lip-Sync, and native Mac keyboard volume keys (F10/F11/F12) in a single lightweight HAL driver. (DMG users can run \"Install Driver.command\" from the disk image; source users run below.)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
