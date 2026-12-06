@@ -87,9 +87,12 @@ struct ContentView: View {
         if let hfp = model.hfpMicWarning {
             HStack(spacing: 10) {
                 Image(systemName: "mic.slash.fill").foregroundStyle(.red)
-                Text("macOS default input is \"\(hfp)\" — opening its microphone forces Bluetooth into low-quality mono HFP. Switch Sound › Input to MacBook Microphone.")
+                Text("macOS default mic is Bluetooth (\"\(hfp)\") — opening it switches Bluetooth into HFP call mode and can throw speakers out of sync.")
                     .font(.caption)
                 Spacer()
+                Button("Use Mac Mic") { model.switchDefaultInputToBuiltInMic() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                 Button("Sound settings") {
                     if let url = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension") {
                         NSWorkspace.shared.open(url)

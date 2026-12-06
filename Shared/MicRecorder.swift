@@ -1,5 +1,9 @@
 import Foundation
 import AVFoundation
+#if os(macOS)
+import CoreAudio
+import AudioToolbox
+#endif
 
 /// Records audio from the default microphone into memory: mono, or (iPhone) stereo from the
 /// built-in mic array for finding speaker directions.
@@ -66,6 +70,21 @@ final class MicRecorder {
     private func startEngine(wantStereo: Bool) throws {
         let engine = AVAudioEngine()
         let input = engine.inputNode
+        #if os(macOS)
+        // Pin Mac-mic calibration & Quick Sync to the Mac's built-in microphone so opening the mic
+        // never drags Bluetooth devices (e.g. AirPods Pro) into HFP/eSCO and breaks speaker sync.
+        if let builtInID = Self.builtInInputDeviceID(), let audioUnit = input.audioUnit {
+            var dev = builtInID
+            AudioUnitSetProperty(
+                audioUnit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &dev,
+                UInt32(MemoryLayout<AudioObjectID>.size)
+            )
+        }
+        #endif
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw RecorderError.noInput }
         sampleRate = format.sampleRate
@@ -111,4 +130,47 @@ final class MicRecorder {
         defer { lock.unlock() }
         return (l, samplesR)
     }
+
+    #if os(macOS)
+    private static func builtInInputDeviceID() -> AudioObjectID? {
+        var devsAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &devsAddr, 0, nil, &size) == noErr,
+              size > 0 else { return nil }
+        let count = Int(size) / MemoryLayout<AudioObjectID>.stride
+        var devs = [AudioObjectID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &devsAddr, 0, nil, &size, &devs) == noErr else {
+            return nil
+        }
+        for dev in devs {
+            var trAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyTransportType,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var tr: UInt32 = 0
+            var trSize = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(dev, &trAddr, 0, nil, &trSize, &tr) == noErr,
+                  tr == kAudioDeviceTransportTypeBuiltIn else { continue }
+            var cfgAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreamConfiguration,
+                mScope: kAudioObjectPropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var cfgSize: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(dev, &cfgAddr, 0, nil, &cfgSize) == noErr, cfgSize > 0 else { continue }
+            let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(cfgSize), alignment: 16)
+            defer { raw.deallocate() }
+            guard AudioObjectGetPropertyData(dev, &cfgAddr, 0, nil, &cfgSize, raw) == noErr else { continue }
+            let abl = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+            let chs = abl.reduce(0) { $0 + Int($1.mNumberChannels) }
+            if chs > 0 { return dev }
+        }
+        return nil
+    }
+    #endif
 }

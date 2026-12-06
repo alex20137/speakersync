@@ -47,12 +47,14 @@ private func surroundInputIOProc(
 /// - Telemetry-only master Output Volume & Mute controls enabling native macOS keyboard keys & HUD
 enum SpeakerSyncDriver {
     static let uid = "com.speakersync.driver"
+    static let loopbackUID = "com.speakersync.driver.loopback"
     /// Custom property: CFPropertyList (CFNumber SInt32) output latency in frames.
     static let latencySelector: AudioObjectPropertySelector = 0x7373_6C74 // 'sslt'
     /// Custom property: CFString ("2.0", "5.1", "7.1", "7.1.4").
     static let layoutSelector: AudioObjectPropertySelector = 0x7373_6C79  // 'ssly'
 
     static var deviceID: AudioObjectID? { CA.device(forUID: uid) }
+    static var loopbackDeviceID: AudioObjectID? { CA.device(forUID: loopbackUID) }
     static var isInstalled: Bool { deviceID != nil }
 
     @discardableResult
@@ -433,9 +435,16 @@ final class SyncEngine {
         }
         let _ = surroundStreams
 
-        // Attach surround virtual input device (`SpeakerSync.driver` or BlackHole) on its own independent
-        // IOProc + lock-free bridge so its lip-sync output latency never leaks into our output aggregate.
-        if let surroundUID, let sdev = CA.device(forUID: surroundUID) {
+        // Attach surround virtual input device (`SpeakerSync Loopback` / legacy duplex driver / BlackHole)
+        // on its own independent IOProc + lock-free bridge so lip-sync latency never leaks into `agg`.
+        let captureDev = surroundUID.flatMap { uid -> AudioObjectID? in
+            if uid == SpeakerSyncDriver.uid {
+                return SpeakerSyncDriver.loopbackDeviceID ?? CA.device(forUID: uid)
+            }
+            return CA.device(forUID: uid)
+        }
+        if let sdev = captureDev {
+            CA.setNominalRate(sdev, rate)
             rs.resetSurroundBridge()
             rs.useSurroundBridge = true
             var spid: AudioDeviceIOProcID?
@@ -698,20 +707,26 @@ final class SyncEngine {
         return btSlots.first?.nominalRate ?? clock.nominalRate
     }
 
-    /// Returns the speaker's name if macOS's default input device is one of our active Bluetooth
-    /// output speakers (opening its microphone drops A2DP stereo into 16 kHz mono HFP/SCO).
+    /// Returns the default input device's name if macOS's default input is a Bluetooth microphone while
+    /// SpeakerSync has any active Bluetooth speaker (using any BT mic switches the Mac's Bluetooth radio
+    /// to HFP/eSCO and disrupts sync across connected Bluetooth speakers).
     static func defaultInputIsBluetoothOutput(_ activeUIDs: [String]) -> String? {
         guard !activeUIDs.isEmpty else { return nil }
         let inDev = CA.value(CA.system, CA.addr(kAudioHardwarePropertyDefaultInputDevice), AudioObjectID(kAudioObjectUnknown))
         guard inDev != AudioObjectID(kAudioObjectUnknown) else { return nil }
-        let transport = CA.value(inDev, CA.addr(kAudioDevicePropertyTransportType), UInt32(0))
-        guard transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE else {
+        let inTransport = CA.value(inDev, CA.addr(kAudioDevicePropertyTransportType), UInt32(0))
+        guard inTransport == kAudioDeviceTransportTypeBluetooth || inTransport == kAudioDeviceTransportTypeBluetoothLE else {
             return nil
         }
         let inUID = CA.uid(inDev) ?? ""
         let inBase = bluetoothBaseUID(inUID)
         let activeBases = Set(activeUIDs.map(bluetoothBaseUID))
-        if activeUIDs.contains(inUID) || (!inBase.isEmpty && activeBases.contains(inBase)) {
+        let hasActiveBT = activeUIDs.contains { uid in
+            guard let dev = CA.device(forUID: uid) else { return false }
+            let t = CA.value(dev, CA.addr(kAudioDevicePropertyTransportType), UInt32(0))
+            return t == kAudioDeviceTransportTypeBluetooth || t == kAudioDeviceTransportTypeBluetoothLE
+        }
+        if hasActiveBT || activeUIDs.contains(inUID) || (!inBase.isEmpty && activeBases.contains(inBase)) {
             return CA.string(inDev, CA.addr(kAudioObjectPropertyName)) ?? inUID
         }
         return nil

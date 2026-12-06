@@ -40,6 +40,10 @@
 #define kDeviceUID          CFSTR("com.speakersync.driver")
 #define kDeviceModelUID     CFSTR("com.speakersync.driver.model")
 
+#define kLoopbackDeviceName     CFSTR("SpeakerSync Loopback")
+#define kLoopbackDeviceUID      CFSTR("com.speakersync.driver.loopback")
+#define kLoopbackDeviceModelUID CFSTR("com.speakersync.driver.loopback.model")
+
 #define kNumChannels            16U
 #define kRingBufferFrames       65536U   // Power of two (~1.36 s @ 48 kHz)
 #define kRingBufferMask         (kRingBufferFrames - 1U)
@@ -58,12 +62,17 @@ enum {
 
 enum {
     kObjectID_PlugIn              = kAudioObjectPlugInObject, // 1
-    kObjectID_Device              = 2,
+    kObjectID_Device              = 2,  // Output-only public device (Default Output / Atmos sink)
     kObjectID_Stream_Input        = 3,
     kObjectID_Stream_Output       = 4,
     kObjectID_Volume_Output       = 5,
-    kObjectID_Mute_Output         = 6
+    kObjectID_Mute_Output         = 6,
+    kObjectID_LoopbackDevice      = 7   // Input-only hidden loopback device read exclusively by SpeakerSync
 };
+
+static Boolean IsDeviceObjectID(AudioObjectID objID) {
+    return objID == kObjectID_Device || objID == kObjectID_LoopbackDevice;
+}
 
 enum {
     kLayoutMode_2_0   = 0,
@@ -73,9 +82,10 @@ enum {
 };
 
 enum {
-    kConfigChange_SampleRate = 1,
-    kConfigChange_Latency    = 2,
-    kConfigChange_Layout     = 3
+    kConfigChange_SampleRate       = 1,
+    kConfigChange_Latency          = 2,
+    kConfigChange_Layout           = 3,
+    kConfigChange_LoopbackRateSync = 4
 };
 
 // MARK: - Global Driver State
@@ -96,7 +106,8 @@ static _Atomic float             gVolumeScalar = 0.85f;
 static _Atomic uint32_t          gMuteValue = 0;
 
 // IO & timing state
-static UInt64                    gIOClientCount = 0;
+static UInt64                    gOutIOClientCount = 0;
+static UInt64                    gInIOClientCount = 0;
 static UInt64                    gAnchorHostTime = 0;
 static Float64                   gHostTicksPerFrame = 0.0;
 static UInt64                    gClockSeed = 1;
@@ -378,11 +389,11 @@ static void NotifyPropertiesAsync(AudioObjectID objID, UInt32 count, const Audio
     });
 }
 
-static void RequestConfigChangeAsync(UInt64 action) {
+static void RequestConfigChangeAsync(AudioObjectID devID, UInt64 action) {
     if (!gPlugInHost) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         if (gPlugInHost) {
-            gPlugInHost->RequestDeviceConfigurationChange(gPlugInHost, kObjectID_Device, action, NULL);
+            gPlugInHost->RequestDeviceConfigurationChange(gPlugInHost, devID, action, NULL);
         }
     });
 }
@@ -458,14 +469,14 @@ static OSStatus SpeakerSync_AddDeviceClient(AudioServerPlugInDriverRef inDriver,
                                             AudioObjectID inDeviceObjectID,
                                             const AudioServerPlugInClientInfo* inClientInfo) {
     (void)inDriver; (void)inClientInfo;
-    return (inDeviceObjectID == kObjectID_Device) ? kAudioHardwareNoError : kAudioHardwareBadObjectError;
+    return IsDeviceObjectID(inDeviceObjectID) ? kAudioHardwareNoError : kAudioHardwareBadObjectError;
 }
 
 static OSStatus SpeakerSync_RemoveDeviceClient(AudioServerPlugInDriverRef inDriver,
                                                AudioObjectID inDeviceObjectID,
                                                const AudioServerPlugInClientInfo* inClientInfo) {
     (void)inDriver; (void)inClientInfo;
-    return (inDeviceObjectID == kObjectID_Device) ? kAudioHardwareNoError : kAudioHardwareBadObjectError;
+    return IsDeviceObjectID(inDeviceObjectID) ? kAudioHardwareNoError : kAudioHardwareBadObjectError;
 }
 
 static OSStatus SpeakerSync_PerformDeviceConfigurationChange(AudioServerPlugInDriverRef inDriver,
@@ -473,7 +484,7 @@ static OSStatus SpeakerSync_PerformDeviceConfigurationChange(AudioServerPlugInDr
                                                              UInt64 inChangeAction,
                                                              void* inChangeInfo) {
     (void)inDriver; (void)inChangeInfo;
-    if (inDeviceObjectID != kObjectID_Device) return kAudioHardwareBadObjectError;
+    if (!IsDeviceObjectID(inDeviceObjectID)) return kAudioHardwareBadObjectError;
 
     pthread_mutex_lock(&gStateMutex);
     switch (inChangeAction) {
@@ -490,6 +501,7 @@ static OSStatus SpeakerSync_PerformDeviceConfigurationChange(AudioServerPlugInDr
         case kConfigChange_Layout:
             gLayoutMode = gPendingLayoutMode;
             break;
+        case kConfigChange_LoopbackRateSync:
         default:
             break;
     }
@@ -512,6 +524,12 @@ static OSStatus SpeakerSync_PerformDeviceConfigurationChange(AudioServerPlugInDr
             kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
         };
         NotifyPropertiesAsync(kObjectID_Device, 1, &addr);
+        RequestConfigChangeAsync(kObjectID_LoopbackDevice, kConfigChange_LoopbackRateSync);
+    } else if (inChangeAction == kConfigChange_LoopbackRateSync) {
+        AudioObjectPropertyAddress addr = {
+            kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+        };
+        NotifyPropertiesAsync(kObjectID_LoopbackDevice, 1, &addr);
     }
     return kAudioHardwareNoError;
 }
@@ -549,10 +567,12 @@ static OSStatus PlugIn_GetPropertyDataSize(const AudioObjectPropertyAddress* add
             *outSize = sizeof(AudioClassID);
             return kAudioHardwareNoError;
         case kAudioObjectPropertyOwner:
-        case kAudioObjectPropertyOwnedObjects:
-        case kAudioPlugInPropertyDeviceList:
         case kAudioPlugInPropertyTranslateUIDToDevice:
             *outSize = sizeof(AudioObjectID);
+            return kAudioHardwareNoError;
+        case kAudioObjectPropertyOwnedObjects:
+        case kAudioPlugInPropertyDeviceList:
+            *outSize = 2 * sizeof(AudioObjectID);
             return kAudioHardwareNoError;
         case kAudioObjectPropertyManufacturer:
         case kAudioPlugInPropertyResourceBundle:
@@ -588,16 +608,23 @@ static OSStatus PlugIn_GetPropertyData(const AudioObjectPropertyAddress* addr,
             *outDataSize = sizeof(CFStringRef);
             return kAudioHardwareNoError;
         case kAudioObjectPropertyOwnedObjects:
-        case kAudioPlugInPropertyDeviceList:
-            if (inDataSize < sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
-            *(AudioObjectID*)outData = kObjectID_Device;
-            *outDataSize = sizeof(AudioObjectID);
+        case kAudioPlugInPropertyDeviceList: {
+            AudioObjectID* list = (AudioObjectID*)outData;
+            UInt32 maxItems = inDataSize / sizeof(AudioObjectID);
+            UInt32 count = 0;
+            if (count < maxItems) list[count++] = kObjectID_Device;
+            if (count < maxItems) list[count++] = kObjectID_LoopbackDevice;
+            *outDataSize = count * sizeof(AudioObjectID);
             return kAudioHardwareNoError;
+        }
         case kAudioPlugInPropertyTranslateUIDToDevice: {
             if (inQualSize < sizeof(CFStringRef) || !inQualData) return kAudioHardwareBadPropertySizeError;
             if (inDataSize < sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
             CFStringRef uid = *(const CFStringRef*)inQualData;
-            *(AudioObjectID*)outData = (uid && CFEqual(uid, kDeviceUID)) ? kObjectID_Device : kAudioObjectUnknown;
+            AudioObjectID devID = kAudioObjectUnknown;
+            if (uid && CFEqual(uid, kDeviceUID)) devID = kObjectID_Device;
+            else if (uid && CFEqual(uid, kLoopbackDeviceUID)) devID = kObjectID_LoopbackDevice;
+            *(AudioObjectID*)outData = devID;
             *outDataSize = sizeof(AudioObjectID);
             return kAudioHardwareNoError;
         }
@@ -690,11 +717,9 @@ static OSStatus Device_GetPropertyDataSize(const AudioObjectPropertyAddress* add
             return kAudioHardwareNoError;
         case kAudioObjectPropertyOwnedObjects:
             if (addr->mScope == kAudioObjectPropertyScopeInput) {
-                *outSize = 1 * sizeof(AudioObjectID);
-            } else if (addr->mScope == kAudioObjectPropertyScopeOutput) {
-                *outSize = 3 * sizeof(AudioObjectID); // stream + volume + mute
+                *outSize = 0;
             } else {
-                *outSize = 4 * sizeof(AudioObjectID); // in stream + out stream + volume + mute
+                *outSize = 3 * sizeof(AudioObjectID); // out stream + volume + mute
             }
             return kAudioHardwareNoError;
         case kAudioObjectPropertyControlList:
@@ -705,10 +730,10 @@ static OSStatus Device_GetPropertyDataSize(const AudioObjectPropertyAddress* add
             }
             return kAudioHardwareNoError;
         case kAudioDevicePropertyStreams:
-            if (addr->mScope == kAudioObjectPropertyScopeInput || addr->mScope == kAudioObjectPropertyScopeOutput) {
-                *outSize = 1 * sizeof(AudioObjectID);
+            if (addr->mScope == kAudioObjectPropertyScopeInput) {
+                *outSize = 0;
             } else {
-                *outSize = 2 * sizeof(AudioObjectID);
+                *outSize = 1 * sizeof(AudioObjectID);
             }
             return kAudioHardwareNoError;
         case kAudioDevicePropertyTransportType:
@@ -794,21 +819,16 @@ static OSStatus Device_GetPropertyData(const AudioObjectPropertyAddress* addr,
             return kAudioHardwareNoError;
         }
         case kAudioObjectPropertyOwnedObjects: {
+            if (addr->mScope == kAudioObjectPropertyScopeInput) {
+                *outDataSize = 0;
+                return kAudioHardwareNoError;
+            }
             AudioObjectID* list = (AudioObjectID*)outData;
             UInt32 maxItems = inDataSize / sizeof(AudioObjectID);
             UInt32 count = 0;
-            if (addr->mScope == kAudioObjectPropertyScopeInput) {
-                if (count < maxItems) list[count++] = kObjectID_Stream_Input;
-            } else if (addr->mScope == kAudioObjectPropertyScopeOutput) {
-                if (count < maxItems) list[count++] = kObjectID_Stream_Output;
-                if (count < maxItems) list[count++] = kObjectID_Volume_Output;
-                if (count < maxItems) list[count++] = kObjectID_Mute_Output;
-            } else {
-                if (count < maxItems) list[count++] = kObjectID_Stream_Input;
-                if (count < maxItems) list[count++] = kObjectID_Stream_Output;
-                if (count < maxItems) list[count++] = kObjectID_Volume_Output;
-                if (count < maxItems) list[count++] = kObjectID_Mute_Output;
-            }
+            if (count < maxItems) list[count++] = kObjectID_Stream_Output;
+            if (count < maxItems) list[count++] = kObjectID_Volume_Output;
+            if (count < maxItems) list[count++] = kObjectID_Mute_Output;
             *outDataSize = count * sizeof(AudioObjectID);
             return kAudioHardwareNoError;
         }
@@ -826,17 +846,14 @@ static OSStatus Device_GetPropertyData(const AudioObjectPropertyAddress* addr,
             return kAudioHardwareNoError;
         }
         case kAudioDevicePropertyStreams: {
+            if (addr->mScope == kAudioObjectPropertyScopeInput) {
+                *outDataSize = 0;
+                return kAudioHardwareNoError;
+            }
             AudioObjectID* list = (AudioObjectID*)outData;
             UInt32 maxItems = inDataSize / sizeof(AudioObjectID);
             UInt32 count = 0;
-            if (addr->mScope == kAudioObjectPropertyScopeInput) {
-                if (count < maxItems) list[count++] = kObjectID_Stream_Input;
-            } else if (addr->mScope == kAudioObjectPropertyScopeOutput) {
-                if (count < maxItems) list[count++] = kObjectID_Stream_Output;
-            } else {
-                if (count < maxItems) list[count++] = kObjectID_Stream_Input;
-                if (count < maxItems) list[count++] = kObjectID_Stream_Output;
-            }
+            if (count < maxItems) list[count++] = kObjectID_Stream_Output;
             *outDataSize = count * sizeof(AudioObjectID);
             return kAudioHardwareNoError;
         }
@@ -851,6 +868,10 @@ static OSStatus Device_GetPropertyData(const AudioObjectPropertyAddress* addr,
             *outDataSize = sizeof(AudioObjectID);
             return kAudioHardwareNoError;
         case kAudioDevicePropertyClockDomain:
+            if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+            *(UInt32*)outData = 1;
+            *outDataSize = sizeof(UInt32);
+            return kAudioHardwareNoError;
         case kAudioDevicePropertyIsHidden:
             if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
             *(UInt32*)outData = 0;
@@ -865,14 +886,13 @@ static OSStatus Device_GetPropertyData(const AudioObjectPropertyAddress* addr,
         case kAudioDevicePropertyDeviceCanBeDefaultDevice:
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
             if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-            // Allow as default output (system / Atmos sink), not as default microphone input.
             *(UInt32*)outData = (addr->mScope == kAudioObjectPropertyScopeInput) ? 0 : 1;
             *outDataSize = sizeof(UInt32);
             return kAudioHardwareNoError;
         case kAudioDevicePropertyDeviceIsRunning:
             if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
             pthread_mutex_lock(&gStateMutex);
-            *(UInt32*)outData = (gIOClientCount > 0) ? 1 : 0;
+            *(UInt32*)outData = (gOutIOClientCount > 0) ? 1 : 0;
             pthread_mutex_unlock(&gStateMutex);
             *outDataSize = sizeof(UInt32);
             return kAudioHardwareNoError;
@@ -975,7 +995,7 @@ static OSStatus Device_SetPropertyData(const AudioObjectPropertyAddress* addr,
             gPendingSampleRate = rate;
             pthread_mutex_unlock(&gStateMutex);
 
-            if (changed) RequestConfigChangeAsync(kConfigChange_SampleRate);
+            if (changed) RequestConfigChangeAsync(kObjectID_Device, kConfigChange_SampleRate);
             return kAudioHardwareNoError;
         }
         case kAudioDevicePropertyPreferredChannelLayout: {
@@ -1001,7 +1021,7 @@ static OSStatus Device_SetPropertyData(const AudioObjectPropertyAddress* addr,
             Boolean changed = (newMode != gLayoutMode);
             gPendingLayoutMode = newMode;
             pthread_mutex_unlock(&gStateMutex);
-            if (changed) RequestConfigChangeAsync(kConfigChange_Layout);
+            if (changed) RequestConfigChangeAsync(kObjectID_Device, kConfigChange_Layout);
             return kAudioHardwareNoError;
         }
         case kSpeakerSyncPropertyOutputLatency: {
@@ -1021,7 +1041,7 @@ static OSStatus Device_SetPropertyData(const AudioObjectPropertyAddress* addr,
             gPendingOutputLatencyFrames = frames;
             pthread_mutex_unlock(&gStateMutex);
 
-            if (changed) RequestConfigChangeAsync(kConfigChange_Latency);
+            if (changed) RequestConfigChangeAsync(kObjectID_Device, kConfigChange_Latency);
             return kAudioHardwareNoError;
         }
         case kSpeakerSyncPropertyChannelLayout: {
@@ -1035,12 +1055,137 @@ static OSStatus Device_SetPropertyData(const AudioObjectPropertyAddress* addr,
             gPendingLayoutMode = newMode;
             pthread_mutex_unlock(&gStateMutex);
 
-            if (changed) RequestConfigChangeAsync(kConfigChange_Layout);
+            if (changed) RequestConfigChangeAsync(kObjectID_Device, kConfigChange_Layout);
             return kAudioHardwareNoError;
         }
         default:
             return kAudioHardwareUnknownPropertyError;
     }
+}
+
+// MARK: - Property Helpers: Hidden Input-Only Loopback Device
+
+static Boolean LoopbackDevice_HasProperty(const AudioObjectPropertyAddress* addr) {
+    switch (addr->mSelector) {
+        case kAudioObjectPropertyBaseClass:
+        case kAudioObjectPropertyClass:
+        case kAudioObjectPropertyOwner:
+        case kAudioObjectPropertyName:
+        case kAudioObjectPropertyManufacturer:
+        case kAudioObjectPropertyOwnedObjects:
+        case kAudioObjectPropertyControlList:
+        case kAudioDevicePropertyDeviceUID:
+        case kAudioDevicePropertyModelUID:
+        case kAudioDevicePropertyTransportType:
+        case kAudioDevicePropertyRelatedDevices:
+        case kAudioDevicePropertyClockDomain:
+        case kAudioDevicePropertyDeviceIsAlive:
+        case kAudioDevicePropertyDeviceIsRunning:
+        case kAudioDevicePropertyDeviceCanBeDefaultDevice:
+        case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
+        case kAudioDevicePropertyLatency:
+        case kAudioDevicePropertyStreams:
+        case kAudioDevicePropertySafetyOffset:
+        case kAudioDevicePropertyNominalSampleRate:
+        case kAudioDevicePropertyAvailableNominalSampleRates:
+        case kAudioDevicePropertyIsHidden:
+        case kAudioDevicePropertyPreferredChannelsForStereo:
+        case kAudioDevicePropertyPreferredChannelLayout:
+        case kAudioDevicePropertyZeroTimeStampPeriod:
+        case kAudioDevicePropertyClockAlgorithm:
+        case kAudioDevicePropertyClockIsStable:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static OSStatus LoopbackDevice_IsPropertySettable(const AudioObjectPropertyAddress* addr, Boolean* outSettable) {
+    *outSettable = (addr->mSelector == kAudioDevicePropertyNominalSampleRate);
+    return kAudioHardwareNoError;
+}
+
+static OSStatus LoopbackDevice_GetPropertyDataSize(const AudioObjectPropertyAddress* addr, UInt32* outSize) {
+    switch (addr->mSelector) {
+        case kAudioObjectPropertyOwnedObjects:
+        case kAudioDevicePropertyStreams:
+            *outSize = (addr->mScope == kAudioObjectPropertyScopeOutput) ? 0 : sizeof(AudioObjectID);
+            return kAudioHardwareNoError;
+        case kAudioObjectPropertyControlList:
+            *outSize = 0;
+            return kAudioHardwareNoError;
+        default:
+            return Device_GetPropertyDataSize(addr, outSize);
+    }
+}
+
+static OSStatus LoopbackDevice_GetPropertyData(const AudioObjectPropertyAddress* addr,
+                                               UInt32 inDataSize, UInt32* outDataSize, void* outData) {
+    switch (addr->mSelector) {
+        case kAudioObjectPropertyName:
+            if (inDataSize < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
+            *(CFStringRef*)outData = CFRetain(kLoopbackDeviceName);
+            *outDataSize = sizeof(CFStringRef);
+            return kAudioHardwareNoError;
+        case kAudioDevicePropertyDeviceUID:
+            if (inDataSize < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
+            *(CFStringRef*)outData = CFRetain(kLoopbackDeviceUID);
+            *outDataSize = sizeof(CFStringRef);
+            return kAudioHardwareNoError;
+        case kAudioDevicePropertyModelUID:
+            if (inDataSize < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
+            *(CFStringRef*)outData = CFRetain(kLoopbackDeviceModelUID);
+            *outDataSize = sizeof(CFStringRef);
+            return kAudioHardwareNoError;
+        case kAudioObjectPropertyOwnedObjects:
+        case kAudioDevicePropertyStreams: {
+            if (addr->mScope == kAudioObjectPropertyScopeOutput) {
+                *outDataSize = 0;
+                return kAudioHardwareNoError;
+            }
+            if (inDataSize < sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
+            *(AudioObjectID*)outData = kObjectID_Stream_Input;
+            *outDataSize = sizeof(AudioObjectID);
+            return kAudioHardwareNoError;
+        }
+        case kAudioObjectPropertyControlList:
+            *outDataSize = 0;
+            return kAudioHardwareNoError;
+        case kAudioDevicePropertyRelatedDevices:
+            if (inDataSize < sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
+            *(AudioObjectID*)outData = kObjectID_LoopbackDevice;
+            *outDataSize = sizeof(AudioObjectID);
+            return kAudioHardwareNoError;
+        case kAudioDevicePropertyIsHidden:
+            if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+            *(UInt32*)outData = 1;
+            *outDataSize = sizeof(UInt32);
+            return kAudioHardwareNoError;
+        case kAudioDevicePropertyDeviceCanBeDefaultDevice:
+        case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
+        case kAudioDevicePropertyLatency:
+            if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+            *(UInt32*)outData = 0;
+            *outDataSize = sizeof(UInt32);
+            return kAudioHardwareNoError;
+        case kAudioDevicePropertyDeviceIsRunning:
+            if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+            pthread_mutex_lock(&gStateMutex);
+            *(UInt32*)outData = (gInIOClientCount > 0) ? 1 : 0;
+            pthread_mutex_unlock(&gStateMutex);
+            *outDataSize = sizeof(UInt32);
+            return kAudioHardwareNoError;
+        default:
+            return Device_GetPropertyData(addr, inDataSize, outDataSize, outData);
+    }
+}
+
+static OSStatus LoopbackDevice_SetPropertyData(const AudioObjectPropertyAddress* addr,
+                                               UInt32 inDataSize, const void* inData) {
+    if (addr->mSelector != kAudioDevicePropertyNominalSampleRate) {
+        return kAudioHardwareUnknownPropertyError;
+    }
+    return Device_SetPropertyData(addr, inDataSize, inData);
 }
 
 // MARK: - Property Helpers: Streams
@@ -1122,7 +1267,7 @@ static OSStatus Stream_GetPropertyData(AudioObjectID streamID, const AudioObject
             return kAudioHardwareNoError;
         case kAudioObjectPropertyOwner:
             if (inDataSize < sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
-            *(AudioObjectID*)outData = kObjectID_Device;
+            *(AudioObjectID*)outData = isInput ? kObjectID_LoopbackDevice : kObjectID_Device;
             *outDataSize = sizeof(AudioObjectID);
             return kAudioHardwareNoError;
         case kAudioStreamPropertyIsActive:
@@ -1138,7 +1283,7 @@ static OSStatus Stream_GetPropertyData(AudioObjectID streamID, const AudioObject
             return kAudioHardwareNoError;
         case kAudioStreamPropertyTerminalType:
             if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-            *(UInt32*)outData = isInput ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker;
+            *(UInt32*)outData = isInput ? kAudioStreamTerminalTypeLine : kAudioStreamTerminalTypeSpeaker;
             *outDataSize = sizeof(UInt32);
             return kAudioHardwareNoError;
         case kAudioStreamPropertyLatency:
@@ -1194,7 +1339,7 @@ static OSStatus Stream_SetPropertyData(const AudioObjectPropertyAddress* addr,
     Boolean changed = (fabs(rate - gSampleRate) > 1.0);
     gPendingSampleRate = rate;
     pthread_mutex_unlock(&gStateMutex);
-    if (changed) RequestConfigChangeAsync(kConfigChange_SampleRate);
+    if (changed) RequestConfigChangeAsync(kObjectID_Device, kConfigChange_SampleRate);
     return kAudioHardwareNoError;
 }
 
@@ -1441,13 +1586,14 @@ static Boolean SpeakerSync_HasProperty(AudioServerPlugInDriverRef inDriver,
     (void)inDriver; (void)inClientPID;
     if (!inAddress) return false;
     switch (inObjectID) {
-        case kObjectID_PlugIn:        return PlugIn_HasProperty(inAddress);
-        case kObjectID_Device:        return Device_HasProperty(inAddress);
+        case kObjectID_PlugIn:         return PlugIn_HasProperty(inAddress);
+        case kObjectID_Device:         return Device_HasProperty(inAddress);
+        case kObjectID_LoopbackDevice: return LoopbackDevice_HasProperty(inAddress);
         case kObjectID_Stream_Input:
-        case kObjectID_Stream_Output: return Stream_HasProperty(inAddress);
-        case kObjectID_Volume_Output: return Volume_HasProperty(inAddress);
-        case kObjectID_Mute_Output:   return Mute_HasProperty(inAddress);
-        default:                      return false;
+        case kObjectID_Stream_Output:  return Stream_HasProperty(inAddress);
+        case kObjectID_Volume_Output:  return Volume_HasProperty(inAddress);
+        case kObjectID_Mute_Output:    return Mute_HasProperty(inAddress);
+        default:                       return false;
     }
 }
 
@@ -1464,6 +1610,8 @@ static OSStatus SpeakerSync_IsPropertySettable(AudioServerPlugInDriverRef inDriv
             return kAudioHardwareNoError;
         case kObjectID_Device:
             return Device_IsPropertySettable(inAddress, outIsSettable);
+        case kObjectID_LoopbackDevice:
+            return LoopbackDevice_IsPropertySettable(inAddress, outIsSettable);
         case kObjectID_Stream_Input:
         case kObjectID_Stream_Output:
             return Stream_IsPropertySettable(inAddress, outIsSettable);
@@ -1486,13 +1634,14 @@ static OSStatus SpeakerSync_GetPropertyDataSize(AudioServerPlugInDriverRef inDri
     (void)inDriver; (void)inClientPID; (void)inQualifierDataSize; (void)inQualifierData;
     if (!inAddress || !outDataSize) return kAudioHardwareIllegalOperationError;
     switch (inObjectID) {
-        case kObjectID_PlugIn:        return PlugIn_GetPropertyDataSize(inAddress, outDataSize);
-        case kObjectID_Device:        return Device_GetPropertyDataSize(inAddress, outDataSize);
+        case kObjectID_PlugIn:         return PlugIn_GetPropertyDataSize(inAddress, outDataSize);
+        case kObjectID_Device:         return Device_GetPropertyDataSize(inAddress, outDataSize);
+        case kObjectID_LoopbackDevice: return LoopbackDevice_GetPropertyDataSize(inAddress, outDataSize);
         case kObjectID_Stream_Input:
-        case kObjectID_Stream_Output: return Stream_GetPropertyDataSize(inAddress, outDataSize);
-        case kObjectID_Volume_Output: return Volume_GetPropertyDataSize(inAddress, outDataSize);
-        case kObjectID_Mute_Output:   return Mute_GetPropertyDataSize(inAddress, outDataSize);
-        default:                      return kAudioHardwareBadObjectError;
+        case kObjectID_Stream_Output:  return Stream_GetPropertyDataSize(inAddress, outDataSize);
+        case kObjectID_Volume_Output:  return Volume_GetPropertyDataSize(inAddress, outDataSize);
+        case kObjectID_Mute_Output:    return Mute_GetPropertyDataSize(inAddress, outDataSize);
+        default:                       return kAudioHardwareBadObjectError;
     }
 }
 
@@ -1512,6 +1661,8 @@ static OSStatus SpeakerSync_GetPropertyData(AudioServerPlugInDriverRef inDriver,
             return PlugIn_GetPropertyData(inAddress, inQualifierDataSize, inQualifierData, inDataSize, outDataSize, outData);
         case kObjectID_Device:
             return Device_GetPropertyData(inAddress, inDataSize, outDataSize, outData);
+        case kObjectID_LoopbackDevice:
+            return LoopbackDevice_GetPropertyData(inAddress, inDataSize, outDataSize, outData);
         case kObjectID_Stream_Input:
         case kObjectID_Stream_Output:
             return Stream_GetPropertyData(inObjectID, inAddress, inDataSize, outDataSize, outData);
@@ -1535,12 +1686,13 @@ static OSStatus SpeakerSync_SetPropertyData(AudioServerPlugInDriverRef inDriver,
     (void)inDriver; (void)inClientPID; (void)inQualifierDataSize; (void)inQualifierData;
     if (!inAddress || !inData) return kAudioHardwareIllegalOperationError;
     switch (inObjectID) {
-        case kObjectID_Device:        return Device_SetPropertyData(inAddress, inDataSize, inData);
+        case kObjectID_Device:         return Device_SetPropertyData(inAddress, inDataSize, inData);
+        case kObjectID_LoopbackDevice: return LoopbackDevice_SetPropertyData(inAddress, inDataSize, inData);
         case kObjectID_Stream_Input:
-        case kObjectID_Stream_Output: return Stream_SetPropertyData(inAddress, inDataSize, inData);
-        case kObjectID_Volume_Output: return Volume_SetPropertyData(inAddress, inDataSize, inData);
-        case kObjectID_Mute_Output:   return Mute_SetPropertyData(inAddress, inDataSize, inData);
-        default:                      return kAudioHardwareBadObjectError;
+        case kObjectID_Stream_Output:  return Stream_SetPropertyData(inAddress, inDataSize, inData);
+        case kObjectID_Volume_Output:  return Volume_SetPropertyData(inAddress, inDataSize, inData);
+        case kObjectID_Mute_Output:    return Mute_SetPropertyData(inAddress, inDataSize, inData);
+        default:                       return kAudioHardwareBadObjectError;
     }
 }
 
@@ -1550,10 +1702,10 @@ static OSStatus SpeakerSync_StartIO(AudioServerPlugInDriverRef inDriver,
                                     AudioObjectID inDeviceObjectID,
                                     UInt32 inClientID) {
     (void)inDriver; (void)inClientID;
-    if (inDeviceObjectID != kObjectID_Device) return kAudioHardwareBadObjectError;
+    if (!IsDeviceObjectID(inDeviceObjectID)) return kAudioHardwareBadObjectError;
 
     pthread_mutex_lock(&gStateMutex);
-    if (gIOClientCount == 0) {
+    if (gOutIOClientCount + gInIOClientCount == 0) {
         UpdateHostTicksPerFrameLocked();
         gAnchorHostTime = mach_absolute_time();
         if (gRingBuffer) {
@@ -1562,7 +1714,11 @@ static OSStatus SpeakerSync_StartIO(AudioServerPlugInDriverRef inDriver,
         atomic_store_explicit(&gLastWriteStart, 0, memory_order_relaxed);
         atomic_store_explicit(&gLastWriteEnd, 0, memory_order_release);
     }
-    gIOClientCount += 1;
+    if (inDeviceObjectID == kObjectID_Device) {
+        gOutIOClientCount += 1;
+    } else {
+        gInIOClientCount += 1;
+    }
     pthread_mutex_unlock(&gStateMutex);
     return kAudioHardwareNoError;
 }
@@ -1571,13 +1727,19 @@ static OSStatus SpeakerSync_StopIO(AudioServerPlugInDriverRef inDriver,
                                    AudioObjectID inDeviceObjectID,
                                    UInt32 inClientID) {
     (void)inDriver; (void)inClientID;
-    if (inDeviceObjectID != kObjectID_Device) return kAudioHardwareBadObjectError;
+    if (!IsDeviceObjectID(inDeviceObjectID)) return kAudioHardwareBadObjectError;
 
     pthread_mutex_lock(&gStateMutex);
-    if (gIOClientCount > 0) {
-        gIOClientCount -= 1;
-        if (gIOClientCount == 0) {
-            atomic_store_explicit(&gLastWriteEnd, 0, memory_order_release);
+    if (inDeviceObjectID == kObjectID_Device) {
+        if (gOutIOClientCount > 0) {
+            gOutIOClientCount -= 1;
+            if (gOutIOClientCount == 0) {
+                atomic_store_explicit(&gLastWriteEnd, 0, memory_order_release);
+            }
+        }
+    } else {
+        if (gInIOClientCount > 0) {
+            gInIOClientCount -= 1;
         }
     }
     pthread_mutex_unlock(&gStateMutex);
@@ -1591,7 +1753,7 @@ static OSStatus SpeakerSync_GetZeroTimeStamp(AudioServerPlugInDriverRef inDriver
                                              UInt64* outHostTime,
                                              UInt64* outSeed) {
     (void)inDriver; (void)inClientID;
-    if (inDeviceObjectID != kObjectID_Device) return kAudioHardwareBadObjectError;
+    if (!IsDeviceObjectID(inDeviceObjectID)) return kAudioHardwareBadObjectError;
 
     // Lock-free: gAnchorHostTime, gHostTicksPerFrame, gClockSeed only mutate when IO is stopped
     UInt64 now = mach_absolute_time();
@@ -1612,19 +1774,14 @@ static OSStatus SpeakerSync_WillDoIOOperation(AudioServerPlugInDriverRef inDrive
                                               Boolean* outWillDo,
                                               Boolean* outWillDoInPlace) {
     (void)inDriver; (void)inClientID;
-    if (inDeviceObjectID != kObjectID_Device) return kAudioHardwareBadObjectError;
+    if (!IsDeviceObjectID(inDeviceObjectID)) return kAudioHardwareBadObjectError;
 
-    switch (inOperationID) {
-        case kAudioServerPlugInIOOperationWriteMix:
-        case kAudioServerPlugInIOOperationReadInput:
-            *outWillDo = true;
-            *outWillDoInPlace = true;
-            break;
-        default:
-            *outWillDo = false;
-            *outWillDoInPlace = true;
-            break;
+    if (inDeviceObjectID == kObjectID_Device) {
+        *outWillDo = (inOperationID == kAudioServerPlugInIOOperationWriteMix);
+    } else {
+        *outWillDo = (inOperationID == kAudioServerPlugInIOOperationReadInput);
     }
+    *outWillDoInPlace = true;
     return kAudioHardwareNoError;
 }
 
@@ -1649,14 +1806,14 @@ static OSStatus SpeakerSync_DoIOOperation(AudioServerPlugInDriverRef inDriver,
                                           void* ioMainBuffer,
                                           void* ioSecondaryBuffer) {
     (void)inDriver; (void)inStreamObjectID; (void)inClientID; (void)ioSecondaryBuffer;
-    if (inDeviceObjectID != kObjectID_Device || !ioMainBuffer || !gRingBuffer || inIOBufferFrameSize == 0) {
+    if (!IsDeviceObjectID(inDeviceObjectID) || !ioMainBuffer || !gRingBuffer || inIOBufferFrameSize == 0) {
         return kAudioHardwareNoError;
     }
 
     const UInt32 frames = (inIOBufferFrameSize <= kRingBufferFrames) ? inIOBufferFrameSize : kRingBufferFrames;
     const size_t frameBytes = (size_t)kNumChannels * sizeof(Float32);
 
-    if (inOperationID == kAudioServerPlugInIOOperationWriteMix) {
+    if (inDeviceObjectID == kObjectID_Device && inOperationID == kAudioServerPlugInIOOperationWriteMix) {
         if (inIOCycleInfo->mOutputTime.mSampleTime < 0.0) return kAudioHardwareNoError;
         // Telemetry-only volume/mute: copy bit-perfect Float32 into the ring buffer without scaling.
         uint64_t outStart = (uint64_t)inIOCycleInfo->mOutputTime.mSampleTime;
@@ -1672,7 +1829,7 @@ static OSStatus SpeakerSync_DoIOOperation(AudioServerPlugInDriverRef inDriver,
         }
         atomic_store_explicit(&gLastWriteStart, outStart, memory_order_relaxed);
         atomic_store_explicit(&gLastWriteEnd, outStart + frames, memory_order_release);
-    } else if (inOperationID == kAudioServerPlugInIOOperationReadInput) {
+    } else if (inDeviceObjectID == kObjectID_LoopbackDevice && inOperationID == kAudioServerPlugInIOOperationReadInput) {
         if (inIOCycleInfo->mInputTime.mSampleTime < 0.0) {
             memset(ioMainBuffer, 0, (size_t)inIOBufferFrameSize * frameBytes);
             return kAudioHardwareNoError;

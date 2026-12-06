@@ -256,21 +256,43 @@ enum SurroundFormat: String, Codable, CaseIterable, Identifiable {
 }
 
 extension CA {
-    /// Devices with enough input channels to carry surround (e.g. BlackHole 16ch).
+    /// Devices with enough input/loopback channels to carry surround (SpeakerSync.driver or BlackHole 16ch).
     static func surroundCapableInputs() -> [InputDeviceInfo] {
         ids(system, addr(kAudioHardwarePropertyDevices)).compactMap { dev in
             guard let uid = uid(dev), !uid.hasPrefix(SyncEngine.aggregateUIDPrefix) else { return nil }
             let inputs = channelCount(dev, scope: kAudioObjectPropertyScopeInput)
+            let loopbackInputs = (uid == SpeakerSyncDriver.uid ? SpeakerSyncDriver.loopbackDeviceID.map { channelCount($0, scope: kAudioObjectPropertyScopeInput) } : nil) ?? 0
+            let effectiveInputs = max(inputs, loopbackInputs)
             let outputs = channelCount(dev, scope: kAudioObjectPropertyScopeOutput)
             let transport = value(dev, addr(kAudioDevicePropertyTransportType), UInt32(0))
-            guard inputs >= 6, outputs >= 6, transport != kAudioDeviceTransportTypeAggregate else { return nil }
+            guard effectiveInputs >= 6, outputs >= 6, transport != kAudioDeviceTransportTypeAggregate else { return nil }
             return InputDeviceInfo(objectID: dev, uid: uid, name: string(dev, addr(kAudioObjectPropertyName)) ?? uid,
-                                   inputChannels: inputs, outputChannels: outputs)
+                                   inputChannels: effectiveInputs, outputChannels: outputs)
         }
     }
 
     static func device(forUID uid: String) -> AudioObjectID? {
-        ids(system, addr(kAudioHardwarePropertyDevices)).first { CA.uid($0) == uid }
+        var a = addr(kAudioHardwarePropertyTranslateUIDToDevice)
+        var cfUID = uid as CFString
+        var dev = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        let err = withUnsafeMutablePointer(to: &cfUID) { q in
+            AudioObjectGetPropertyData(system, &a, UInt32(MemoryLayout<CFString>.size), q, &size, &dev)
+        }
+        if err == noErr && dev != AudioObjectID(kAudioObjectUnknown) { return dev }
+        return ids(system, addr(kAudioHardwarePropertyDevices)).first { CA.uid($0) == uid }
+    }
+
+    static func builtInInputDevice() -> AudioObjectID? {
+        ids(system, addr(kAudioHardwarePropertyDevices)).first { dev in
+            value(dev, addr(kAudioDevicePropertyTransportType), UInt32(0)) == kAudioDeviceTransportTypeBuiltIn &&
+            channelCount(dev, scope: kAudioObjectPropertyScopeInput) > 0
+        }
+    }
+
+    @discardableResult
+    static func setDefaultInput(_ dev: AudioObjectID) -> Bool {
+        set(system, addr(kAudioHardwarePropertyDefaultInputDevice), dev) == noErr
     }
 
     static func defaultOutput() -> AudioObjectID {

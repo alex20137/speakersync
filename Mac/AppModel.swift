@@ -545,6 +545,13 @@ final class AppModel: ObservableObject {
         if prev != hfpMicWarning { scheduleBroadcast() }
     }
 
+    func switchDefaultInputToBuiltInMic() {
+        if let mic = CA.builtInInputDevice() {
+            CA.setDefaultInput(mic)
+        }
+        refreshHFPWarning()
+    }
+
     /// Generic default placement: built-in speakers form the front stereo center; newly discovered
     /// external speakers start disabled at clean non-overlapping angles so users opt in intentionally.
     static func defaultConfig(for d: AudioDeviceInfo, existingAngles: [Double] = []) -> SpeakerConfig {
