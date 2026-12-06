@@ -21,6 +21,13 @@ struct SpeakerSyncApp: App {
                 }
         }
         .windowToolbarStyle(.unified(showsTitle: false))
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Setup Guide…") {
+                    NotificationCenter.default.post(name: .speakerSyncShowOnboarding, object: nil)
+                }
+            }
+        }
 
         MenuBarExtra {
             MenuBarView()

@@ -20,6 +20,9 @@ jobs:
       - name: Renderer tests
         run: ./Tests/run-render-test.sh
 
+      - name: Build HAL driver
+        run: ./Scripts/install-driver.sh --build-only
+
       - name: Build Mac app
         run: >
           xcodebuild -project SpeakerSync.xcodeproj -target SpeakerSync

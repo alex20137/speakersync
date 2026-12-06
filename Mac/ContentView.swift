@@ -3,7 +3,9 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject var profileStore: RoomProfileStore
+    @AppStorage("onboarding.completed.v1") private var onboardingCompleted = false
     @State private var showSaveProfile = false
+    @State private var showOnboarding = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -46,7 +48,20 @@ struct ContentView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) { StatusBar() }
         .sheet(isPresented: $model.showSurroundHelp) { SurroundSetupSheet() }
         .sheet(isPresented: $showSaveProfile) { SaveProfileSheet() }
-        .toolbar { TransportBar(showSaveProfile: $showSaveProfile) }
+        .sheet(isPresented: $showOnboarding) {
+            OnboardingView { onboardingCompleted = true }
+                .environmentObject(model)
+                .environmentObject(model.meters)
+        }
+        .onAppear {
+            if !onboardingCompleted && model.calibratedSet.isEmpty {
+                showOnboarding = true
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .speakerSyncShowOnboarding)) { _ in
+            showOnboarding = true
+        }
+        .toolbar { TransportBar(showSaveProfile: $showSaveProfile, showOnboarding: $showOnboarding) }
     }
 
     @ViewBuilder
@@ -160,6 +175,7 @@ struct TransportBar: ToolbarContent {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject var profileStore: RoomProfileStore
     @Binding var showSaveProfile: Bool
+    @Binding var showOnboarding: Bool
 
     private enum ABChoice: Hashable {
         case surround, stereo, original
@@ -297,6 +313,13 @@ struct TransportBar: ToolbarContent {
                     .labelStyle(.titleAndIcon)
             }
             .fixedSize()
+
+            Button {
+                showOnboarding = true
+            } label: {
+                Label("Setup", systemImage: "questionmark.circle")
+            }
+            .help("Open first-time setup guide")
         }
         ToolbarItem(placement: .primaryAction) {
             HStack(spacing: 6) {

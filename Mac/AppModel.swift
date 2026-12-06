@@ -422,7 +422,8 @@ final class AppModel: ObservableObject {
 
         var cfgs = configs
         for d in list where cfgs[d.uid] == nil {
-            cfgs[d.uid] = Self.defaultConfig(for: d)
+            let used = list.compactMap { cfgs[$0.uid]?.azimuth }
+            cfgs[d.uid] = Self.defaultConfig(for: d, existingAngles: used)
         }
         devices = list
         surroundInputs = CA.surroundCapableInputs()
@@ -544,17 +545,22 @@ final class AppModel: ObservableObject {
         if prev != hfpMicWarning { scheduleBroadcast() }
     }
 
-    /// Your setup by default: JBL on the left, MacBook in the middle (stereo), Spark on the right.
-    static func defaultConfig(for d: AudioDeviceInfo) -> SpeakerConfig {
+    /// Generic default placement: built-in speakers form the front stereo center; newly discovered
+    /// external speakers start disabled at clean non-overlapping angles so users opt in intentionally.
+    static func defaultConfig(for d: AudioDeviceInfo, existingAngles: [Double] = []) -> SpeakerConfig {
         var c = SpeakerConfig()
-        let n = d.name.lowercased()
         if d.isBuiltIn {
             c.enabled = true; c.azimuth = 0; c.stereoPair = true; c.spread = 15
-        } else if n.contains("jbl") || n.contains("go 4") || n.contains("go4") {
-            c.enabled = true; c.azimuth = -45
-        } else if n.contains("spark") {
-            c.enabled = true; c.azimuth = 45
+            return c
         }
+        let candidates: [Double] = [-135, 135, -45, 45, -90, 90, 180]
+        let pick = candidates.first { cand in
+            existingAngles.allSatisfy { ang in
+                let diff = abs(((cand - ang + 540).truncatingRemainder(dividingBy: 360)) - 180)
+                return diff >= 20
+            }
+        } ?? 45
+        c.azimuth = pick
         return c
     }
 
@@ -1003,7 +1009,7 @@ final class AppModel: ObservableObject {
     // MARK: Bass management
 
     /// The speaker that plays the deep bass: your pick if it's on, otherwise the most capable guess
-    /// (a Spark, then the built-in speakers, then anything that isn't a tiny "Go" or "Clip" speaker).
+    /// (subwoofer/soundbar first, then wired/external full-size speakers, built-in speakers, and compact/pocket BT speakers last).
     var bassSpeakerUID: String? {
         let on = running ? activeUIDs : activeDevices.map(\.uid)
         guard on.count > 1 else { return nil }
@@ -1012,12 +1018,15 @@ final class AppModel: ObservableObject {
     }
 
     static func autoBassSpeaker(_ devs: [AudioDeviceInfo]) -> String? {
+        let subWords: Set<String> = ["sub", "subwoofer", "woofer", "lfe", "soundbar"]
+        let tinyWords: Set<String> = ["go", "go2", "go3", "go4", "clip", "micro", "pocket", "nano", "airpods", "buds", "earbuds", "headphones"]
         func score(_ d: AudioDeviceInfo) -> Int {
-            let n = d.name.lowercased()
-            if n.contains("spark") { return 3 }
-            if d.isBuiltIn { return 2 }
-            if n.contains("go") || n.contains("clip") || n.contains("mini") { return 0 }
-            return 1
+            let tokens = Set(d.name.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init))
+            if !tokens.isDisjoint(with: subWords) { return 4 }
+            if !d.isBuiltIn && !d.isBluetooth && tokens.isDisjoint(with: tinyWords) { return 3 }
+            if !d.isBuiltIn && tokens.isDisjoint(with: tinyWords) { return 2 }
+            if d.isBuiltIn { return 1 }
+            return 0
         }
         return devs.max { score($0) < score($1) }?.uid
     }
