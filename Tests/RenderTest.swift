@@ -1058,9 +1058,13 @@ struct RenderTest {
             let win = 2400
             var frontDBs: [Double] = []
             for start in stride(from: 9600, to: 90000 - win, by: win) {
-                let e = (start..<(start + win)).reduce(0.0) { acc, i in
-                    acc + Double(out[0][0][i] * out[0][0][i] + out[0][1][i] * out[0][1][i])
-                } / Double(win)
+                var sum = 0.0
+                let fL = out[0][0], fR = out[0][1]
+                for i in start..<(start + win) {
+                    let l = Double(fL[i]), r = Double(fR[i])
+                    sum += l * l + r * r
+                }
+                let e = sum / Double(win)
                 frontDBs.append(10 * log10(e + 1e-20))
             }
             let oscSpan = (frontDBs.max() ?? 0) - (frontDBs.min() ?? 0)
@@ -2018,6 +2022,18 @@ struct RenderTest {
                   String(format: "leveler weights vs L: Ls(110°) %+.2f, Lss(90°) %+.2f, Lrs(145°) %+.2f dB (want +1.49 / +1.49 / 0; Lrs was +1.49)", ls - l, lss - l, lrs - l))
         }
 
+        func maxPanStep(_ t: [[Float]], cols: Int) -> Float {
+            var worst: Float = 0
+            for d in 0..<360 {
+                let next = (d + 1) % 360
+                for c in 0..<cols {
+                    let step = abs(t[next][c] - t[d][c])
+                    if step > worst { worst = step }
+                }
+            }
+            return worst
+        }
+
         // 49. 7.1 rules for wide side gaps (MacBook pair + JBL -145° + Spark +115°): each side snaps to its
         //     rear speaker, the rear gap favours the nearer speaker, power is constant, and symmetric layouts
         //     (all gaps <= 90°, or ±30/±110) keep the plain table. The seat flag no longer changes the table.
@@ -2035,7 +2051,7 @@ struct RenderTest {
                         SlotLayout(azimuth: 115, stereoPair: false, spread: 0, channels: 1)]
             let t = table(mine)
             let pw = t.map { $0.reduce(0) { $0 + Double($1 * $1) } }
-            let maxStep = (0..<360).map { d in (0..<4).map { abs(t[(d + 1) % 360][$0] - t[d][$0]) }.max() ?? 0 }.max() ?? 0
+            let maxStep = maxPanStep(t, cols: 4)
             check(abs((pw.max() ?? 0) - 1) < 1e-4 && abs((pw.min() ?? 0) - 1) < 1e-4 && maxStep < 0.0785,
                   String(format: "7.1 rules: constant power (%.5f...%.5f), largest step %.3f per degree (< 0.0785)", pw.min() ?? 0, pw.max() ?? 0, maxStep))
             check(t[90][3] > 0.99 && t[270][2] > 0.99,
@@ -2046,7 +2062,7 @@ struct RenderTest {
             // Opt-in "Wider sides": the old calibrated-seat rules, by choice, whatever the seat flag says.
             let w = table(mine, wider: true)
             let wpw = w.map { $0.reduce(0) { $0 + Double($1 * $1) } }
-            let wStep = (0..<360).map { d in (0..<4).map { abs(w[(d + 1) % 360][$0] - w[d][$0]) }.max() ?? 0 }.max() ?? 0
+            let wStep = maxPanStep(w, cols: 4)
             // At -40° (front-left, wider than the MacBook's left speaker) part of the sound comes from the JBL;
             // the Spark (+115°, lateral) still owns the right side; the JBL (-145°, too deep) no longer snaps -90°.
             check(w != t && w == table(mine, cal: false, wider: true) && w[320][2] > 0.3 && w[90][3] > 0.99 && w[270][2] < 0.99,
@@ -2076,7 +2092,7 @@ struct RenderTest {
             let mac = SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2)
             let jblOnly = table([mac, SlotLayout(azimuth: -145, stereoPair: false, spread: 0, channels: 1)])
             let pw = jblOnly.map { $0.reduce(0) { $0 + Double($1 * $1) } }
-            let maxStep = (0..<360).map { d in (0..<3).map { abs(jblOnly[(d + 1) % 360][$0] - jblOnly[d][$0]) }.max() ?? 0 }.max() ?? 0
+            let maxStep = maxPanStep(jblOnly, cols: 3)
             check(jblOnly[90][1] > 0.99 && jblOnly[140][1] > 0.99 && jblOnly[90][2] < 0.01,
                   String(format: "only rear-left: +90° and +140° stay on the MacBook's right (%.2f / %.2f, JBL %.2f)", jblOnly[90][1], jblOnly[140][1], jblOnly[90][2]))
             check(jblOnly[215][2] > 0.99 && abs(jblOnly[180][1] - jblOnly[180][2]) < 0.01,
@@ -2087,7 +2103,7 @@ struct RenderTest {
             // and a lone side-ish rear (+95°) keeps the narrow-front anchor so plain stereo doesn't lean.
             for rearAz in [160.0, 170.0, 174.0, -170.0] {
                 let t2 = table([mac, SlotLayout(azimuth: rearAz, stereoPair: false, spread: 0, channels: 1)])
-                let st2 = (0..<360).map { d in (0..<3).map { abs(t2[(d + 1) % 360][$0] - t2[d][$0]) }.max() ?? 0 }.max() ?? 0
+                let st2 = maxPanStep(t2, cols: 3)
                 let behind = rearAz > 0 ? 190 : 170   // 10° past dead-behind, on the far side from the speaker
                 check(st2 < 0.0785 && t2[behind][2] > 0.5,
                       String(format: "rear at %.0f°: smooth (step %.3f) and %d° still mostly from it (%.2f)", rearAz, st2, behind, t2[behind][2]))
@@ -2140,7 +2156,11 @@ struct RenderTest {
                 var rig = Rig(slots: lay, settings: st)
                 rig.rs.testSoundMode = birds ? 2 : 0
                 let out = rig.runOrbit(cycles: 200)
-                let total = (0..<out[0][0].count).map { i in out[0][0][i] + out[0][1][i] + out[1][0][i] + out[2][0][i] }
+                let c0 = out[0][0], c1 = out[0][1], c2 = out[1][0], c3 = out[2][0]
+                var total = [Float](repeating: 0, count: c0.count)
+                for i in 0..<c0.count {
+                    total[i] = c0[i] + c1[i] + c2[i] + c3[i]
+                }
                 let pk = total.map { abs($0) }.max() ?? 0
                 let rms = (total.reduce(0.0) { $0 + Double($1 * $1) } / Double(total.count)).squareRoot()
                 let hf = hiShare(out[0][0], aboveHz: 10000)
@@ -2204,7 +2224,7 @@ struct RenderTest {
             check(abs(suBal.diffDB) < 0.65, String(format: "Bed Rux 3D Surround R-vs-L balance: %+.2f dB (< 0.65 dB)", suBal.diffDB))
             let (bedPan, bedLay) = table(bedRux)
             let bedPW = bedPan.map { $0.reduce(0.0) { $0 + Double($1 * $1) } }
-            let bedStep = (0..<360).map { d in (0..<3).map { abs(bedPan[(d + 1) % 360][$0] - bedPan[d][$0]) }.max() ?? 0 }.max() ?? 0
+            let bedStep = maxPanStep(bedPan, cols: 3)
             // L (-30° = idx 330), Lss (-90° = idx 270), Lrs (-135° = idx 225) stay off JBL (v2); R (+30° = idx 30) splits 50/50 between MacR & JBL.
             check(bedPan[330][0] > 0.99 && bedPan[270][0] > 0.99 && bedPan[225][0] > 0.99 &&
                   bedPan[330][2] < 0.01 && bedPan[270][2] < 0.01 && bedPan[225][2] < 0.01 &&
