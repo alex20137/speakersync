@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.png" width="96" alt="SpeakerSync logo" />
+</p>
+
 # SpeakerSync
 
 **Turn the mismatched speakers you already own into one synced surround system on your Mac.**

@@ -835,13 +835,21 @@ final class AppModel: ObservableObject {
 
     private func restoreDefaultOutput() {
         let live = CA.ids(CA.system, CA.addr(kAudioHardwarePropertyDevices))
+        let drvID = SpeakerSyncDriver.deviceID
+        let builtIn = CA.outputDevices().first(where: \.isBuiltIn)?.objectID
         if let prev = previousDefaultOutput {
             previousDefaultOutput = nil
             if live.contains(prev) { CA.setDefaultOutput(prev) }
         }
+        if let drvID, CA.defaultOutput() == drvID, let builtIn {
+            CA.setDefaultOutput(builtIn)
+        }
         if let prevSys = previousDefaultSystemOutput {
             previousDefaultSystemOutput = nil
             if live.contains(prevSys) { CA.setDefaultSystemOutput(prevSys) }
+        }
+        if let drvID, CA.defaultSystemOutput() == drvID, let builtIn {
+            CA.setDefaultSystemOutput(builtIn)
         }
     }
 

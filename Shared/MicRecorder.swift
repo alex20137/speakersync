@@ -2,13 +2,18 @@ import Foundation
 import AVFoundation
 #if os(macOS)
 import CoreAudio
-import AudioToolbox
 #endif
 
-/// Records audio from the default microphone into memory: mono, or (iPhone) stereo from the
-/// built-in mic array for finding speaker directions.
+/// Records audio from the microphone into memory: mono on Mac (via direct CoreAudio HAL capture
+/// on the built-in mic to avoid AVAudioEngine device-switching 0-sample issues and Bluetooth HFP),
+/// or mono / stereo on iOS via AVAudioEngine + AVAudioSession.
 final class MicRecorder {
+    #if os(macOS)
+    private var halDev = AudioObjectID(kAudioObjectUnknown)
+    private var halProcID: AudioDeviceIOProcID?
+    #else
     private var engine: AVAudioEngine?
+    #endif
     private var samples: [Float] = []
     private var samplesR: [Float] = []
     /// True when the recording really has two channels (stereo was asked for and is supported).
@@ -37,101 +42,101 @@ final class MicRecorder {
         #endif
     }
 
-    #if os(iOS)
-    /// `stereoOrientation`: record in stereo from the back mics, with left/right as seen by someone
-    /// holding the phone in that orientation (like filming video). nil = mono, measurement mode.
-    func start(stereoOrientation: AVAudioSession.StereoOrientation? = nil) throws {
-        let session = AVAudioSession.sharedInstance()
-        isStereo = false
-        if let orientation = stereoOrientation {
-            // Stereo capture needs the normal mode; .measurement only offers one mic.
-            // Activate the session first so built-in mic data sources and polar patterns apply.
-            try session.setCategory(.record, mode: .default, options: [])
-            try session.setActive(true)
-            guard let mic = session.availableInputs?.first(where: { $0.portType == .builtInMic }),
-                  let source = mic.dataSources?.first(where: { $0.orientation == .back })
-                    ?? mic.dataSources?.first(where: { $0.supportedPolarPatterns?.contains(.stereo) == true }),
-                  source.supportedPolarPatterns?.contains(.stereo) == true else { throw RecorderError.noStereo }
-            try session.setPreferredInput(mic)
-            try source.setPreferredPolarPattern(.stereo)
-            try mic.setPreferredDataSource(source)
-            try session.setPreferredInputOrientation(orientation)
-        } else {
-            // .measurement turns off AGC / noise suppression so timing and levels are honest.
-            try session.setCategory(.record, mode: .measurement, options: [])
-            try session.setActive(true)
-        }
-        try startEngine(wantStereo: stereoOrientation != nil)
+    #if os(macOS)
+    deinit {
+        stopMacHAL()
     }
-    #else
-    func start() throws { try startEngine(wantStereo: false) }
-    #endif
 
-    private func startEngine(wantStereo: Bool) throws {
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
-        #if os(macOS)
-        // Pin Mac-mic calibration & Quick Sync to the Mac's built-in microphone so opening the mic
-        // never drags Bluetooth devices (e.g. AirPods Pro) into HFP/eSCO and breaks speaker sync.
-        if let builtInID = Self.builtInInputDeviceID(), let audioUnit = input.audioUnit {
-            var dev = builtInID
-            AudioUnitSetProperty(
-                audioUnit,
-                kAudioOutputUnitProperty_CurrentDevice,
-                kAudioUnitScope_Global,
-                0,
-                &dev,
-                UInt32(MemoryLayout<AudioObjectID>.size)
-            )
+    func start() throws {
+        stopMacHAL()
+        guard let dev = Self.builtInInputDeviceID() ?? Self.defaultInputDeviceID() else {
+            throw RecorderError.noInput
         }
-        #endif
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else { throw RecorderError.noInput }
-        sampleRate = format.sampleRate
-        if wantStereo && format.channelCount < 2 { throw RecorderError.noStereo }
-        isStereo = wantStereo
-        let stereo = isStereo
+        let rate = Self.nominalSampleRate(dev)
+        sampleRate = rate > 0 ? rate : 48000
+        isStereo = false
+
         lock.lock()
         samples.removeAll(keepingCapacity: true)
         samplesR.removeAll(keepingCapacity: true)
-        samples.reserveCapacity(Int(format.sampleRate * 30))
+        samples.reserveCapacity(Int(sampleRate * 30))
         lock.unlock()
-        input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
-            guard let self, let ch = buffer.floatChannelData else { return }
-            let n = Int(buffer.frameLength)
-            self.lock.lock()
-            self.samples.append(contentsOf: UnsafeBufferPointer(start: ch[0], count: n))
-            if stereo { self.samplesR.append(contentsOf: UnsafeBufferPointer(start: ch[1], count: n)) }
-            self.lock.unlock()
+
+        var procID: AudioDeviceIOProcID?
+        let createErr = AudioDeviceCreateIOProcID(dev, macMicIOProc, Unmanaged.passUnretained(self).toOpaque(), &procID)
+        guard createErr == noErr, let procID else { throw RecorderError.noInput }
+
+        let startErr = AudioDeviceStart(dev, procID)
+        guard startErr == noErr else {
+            AudioDeviceDestroyIOProcID(dev, procID)
+            throw RecorderError.noInput
         }
-        engine.prepare()
-        try engine.start()
-        self.engine = engine
+        halDev = dev
+        halProcID = procID
     }
 
     func stop() -> [Float] {
-        if let engine {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-        }
-        engine = nil
-        #if os(iOS)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        #endif
+        stopMacHAL()
         lock.lock()
         defer { lock.unlock() }
         return samples
     }
 
-    /// Left and right channels of a stereo recording (call instead of `stop()`).
-    func stopStereo() -> (left: [Float], right: [Float]) {
-        let l = stop()
-        lock.lock()
-        defer { lock.unlock() }
-        return (l, samplesR)
+    private func stopMacHAL() {
+        if let proc = halProcID, halDev != AudioObjectID(kAudioObjectUnknown) {
+            AudioDeviceStop(halDev, proc)
+            AudioDeviceDestroyIOProcID(halDev, proc)
+        }
+        halProcID = nil
+        halDev = AudioObjectID(kAudioObjectUnknown)
     }
 
-    #if os(macOS)
+    fileprivate func appendMacInput(_ inputData: UnsafePointer<AudioBufferList>) {
+        let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
+        guard let buf = abl.first(where: { $0.mData != nil && $0.mDataByteSize >= 4 && $0.mNumberChannels > 0 }),
+              let raw = buf.mData else { return }
+        let ch = Int(buf.mNumberChannels)
+        let floats = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
+        let frames = floats / ch
+        guard frames > 0 else { return }
+        let ptr = raw.assumingMemoryBound(to: Float.self)
+
+        lock.lock()
+        if ch == 1 {
+            samples.append(contentsOf: UnsafeBufferPointer(start: ptr, count: frames))
+        } else {
+            samples.reserveCapacity(samples.count + frames)
+            for i in 0..<frames {
+                samples.append(ptr[i * ch])
+            }
+        }
+        lock.unlock()
+    }
+
+    private static func nominalSampleRate(_ dev: AudioObjectID) -> Double {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var rate: Float64 = 0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        return AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &rate) == noErr ? rate : 0
+    }
+
+    private static func defaultInputDeviceID() -> AudioObjectID? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dev = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr,
+              dev != AudioObjectID(kAudioObjectUnknown) else { return nil }
+        return dev
+    }
+
     private static func builtInInputDeviceID() -> AudioObjectID? {
         var devsAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
@@ -173,4 +178,95 @@ final class MicRecorder {
         return nil
     }
     #endif
+
+    #if os(iOS)
+    /// `stereoOrientation`: record in stereo from the back mics, with left/right as seen by someone
+    /// holding the phone in that orientation (like filming video). nil = mono, measurement mode.
+    func start(stereoOrientation: AVAudioSession.StereoOrientation? = nil) throws {
+        let session = AVAudioSession.sharedInstance()
+        isStereo = false
+        if let orientation = stereoOrientation {
+            // Stereo capture needs the normal mode; .measurement only offers one mic.
+            // Activate the session first so built-in mic data sources and polar patterns apply.
+            try session.setCategory(.record, mode: .default, options: [])
+            try session.setActive(true)
+            guard let mic = session.availableInputs?.first(where: { $0.portType == .builtInMic }),
+                  let source = mic.dataSources?.first(where: { $0.orientation == .back })
+                    ?? mic.dataSources?.first(where: { $0.supportedPolarPatterns?.contains(.stereo) == true }),
+                  source.supportedPolarPatterns?.contains(.stereo) == true else { throw RecorderError.noStereo }
+            try session.setPreferredInput(mic)
+            try source.setPreferredPolarPattern(.stereo)
+            try mic.setPreferredDataSource(source)
+            try session.setPreferredInputOrientation(orientation)
+        } else {
+            // .measurement turns off AGC / noise suppression so timing and levels are honest.
+            try session.setCategory(.record, mode: .measurement, options: [])
+            try session.setActive(true)
+        }
+        try startEngine(wantStereo: stereoOrientation != nil)
+    }
+
+    private func startEngine(wantStereo: Bool) throws {
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { throw RecorderError.noInput }
+        sampleRate = format.sampleRate
+        if wantStereo && format.channelCount < 2 { throw RecorderError.noStereo }
+        isStereo = wantStereo
+        let stereo = isStereo
+        lock.lock()
+        samples.removeAll(keepingCapacity: true)
+        samplesR.removeAll(keepingCapacity: true)
+        samples.reserveCapacity(Int(format.sampleRate * 30))
+        lock.unlock()
+        input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
+            guard let self, let ch = buffer.floatChannelData else { return }
+            let n = Int(buffer.frameLength)
+            self.lock.lock()
+            self.samples.append(contentsOf: UnsafeBufferPointer(start: ch[0], count: n))
+            if stereo { self.samplesR.append(contentsOf: UnsafeBufferPointer(start: ch[1], count: n)) }
+            self.lock.unlock()
+        }
+        engine.prepare()
+        try engine.start()
+        self.engine = engine
+    }
+
+    func stop() -> [Float] {
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+        }
+        engine = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        lock.lock()
+        defer { lock.unlock() }
+        return samples
+    }
+    #endif
+
+    /// Left and right channels of a stereo recording (call instead of `stop()`).
+    func stopStereo() -> (left: [Float], right: [Float]) {
+        let l = stop()
+        lock.lock()
+        defer { lock.unlock() }
+        return (l, samplesR)
+    }
 }
+
+#if os(macOS)
+private func macMicIOProc(
+    inDevice: AudioObjectID,
+    inNow: UnsafePointer<AudioTimeStamp>,
+    inInputData: UnsafePointer<AudioBufferList>,
+    inInputTime: UnsafePointer<AudioTimeStamp>,
+    outOutputData: UnsafeMutablePointer<AudioBufferList>,
+    inOutputTime: UnsafePointer<AudioTimeStamp>,
+    inClientData: UnsafeMutableRawPointer?
+) -> OSStatus {
+    guard let inClientData else { return noErr }
+    Unmanaged<MicRecorder>.fromOpaque(inClientData).takeUnretainedValue().appendMacInput(inInputData)
+    return noErr
+}
+#endif

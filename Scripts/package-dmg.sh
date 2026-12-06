@@ -30,6 +30,9 @@ xcodebuild -project SpeakerSync.xcodeproj \
 
 APP="$STAGE/SpeakerSync.app"
 ditto --norsrc --noextattr --noqtn "build/Release/SpeakerSync.app" "$APP"
+LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+"$LSREG" -u "$PWD/build/Release/SpeakerSync.app" >/dev/null 2>&1 || true
+rm -rf "$PWD/build/Release/SpeakerSync.app"
 xattr -cr "$APP"
 # Ad-hoc sign public releases so no personal developer certificate identity is embedded.
 codesign --force --deep --sign - "$APP"
