@@ -552,6 +552,9 @@ final class RenderState {
         case tap = 0, file = 1, noise = 2, silence = 3, orbit = 4, multichannel = 5, channelWalk = 6
     }
     static let maxInputChannels = 16
+    static let mcBridgeCap = 8192
+    static let mcBridgeMask = mcBridgeCap - 1
+    static let mcBridgeTargetFill = 1024
 
     /// What a discrete surround input channel is.
     enum ChannelKind: Int32 { case unused = 0, speaker = 1, lfe = 2, overhead = 3 }
@@ -967,6 +970,12 @@ final class RenderState {
 
     // Discrete multichannel input (5.1 / 7.1 / 7.1.4 from a virtual surround device)
     var surroundInputBuffer = -1
+    var useSurroundBridge = false
+    private let mcBridgeRing = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.mcBridgeCap * RenderState.maxInputChannels)
+    private var mcBridgeWritePos: Int64 = 0
+    private var mcBridgeReadPos: Double = 0
+    private var mcBridgePrimed = false
+    private var mcBridgeChannels: Int32 = 0
     private let mcIn = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxInputChannels * RenderState.maxFrames)
     let chAzimuth = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxInputChannels)
     let chKind = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxInputChannels)
@@ -1151,6 +1160,7 @@ final class RenderState {
         walkKind.initialize(repeating: 0, count: RenderState.maxInputChannels)
         walkGain.initialize(repeating: 0, count: RenderState.maxInputChannels)
         mcIn.initialize(repeating: 0, count: RenderState.maxInputChannels * RenderState.maxFrames)
+        mcBridgeRing.initialize(repeating: 0, count: RenderState.mcBridgeCap * RenderState.maxInputChannels)
         for p in [chAzimuth, chGain, inChPeak] { p.initialize(repeating: 0, count: RenderState.maxInputChannels) }
         chKind.initialize(repeating: 0, count: RenderState.maxInputChannels)
         mix.initialize(repeating: 0, count: RenderState.maxInputChannels * UpmixLayout.maxVirtual)
@@ -1208,7 +1218,7 @@ final class RenderState {
                   ovnBufL, ovnBufR, ovnGainL, ovnGainR,
                   scratchL, scratchR, rawL, rawR, targetGain, curGain, slotPeak,
                   eqCoef, eqPending, eqState, inHistL, inHistR, window, frame, ola,
-                  chirp, sweep, slotTmp, slotBlocks, noiseBuf, mcIn, chAzimuth, chGain, inChPeak, mix,
+                  chirp, sweep, slotTmp, slotBlocks, noiseBuf, mcIn, mcBridgeRing, chAzimuth, chGain, inChPeak, mix,
                   radarDirect, walkAz, walkGain, hgtAPFBuf, sideAPFBuf, sideMix, xfBuf, foldL, foldR,
                   limDelay, limDequeVal, limBoxRing, snapGain, limEnv] {
             p.deallocate()
@@ -1555,6 +1565,7 @@ final class RenderState {
         mcModeMix = 0
         ranUpmixLast = false
         ambTailFrames = 0
+        resetSurroundBridge()
         bmPrevDiscrete = false
         bmHighPassedBlock = false
         for p in [pLL, pRR, cR, cI, eFast, eSlow, bandResLL, bandResLR, bandResRR,
@@ -2003,10 +2014,10 @@ final class RenderState {
         let doVB = vbGain > 0.001 && source != .channelWalk
         let maxF = RenderState.maxFrames
 
-        // Dynamic bass compressor constants (-4.5 dBFS threshold, 3:1 ratio, 15 ms atk / 150 ms rel).
-        let cAtk = Float(1.0 - exp(-1.0 / (0.015 * rtRate)))
-        let cRel = Float(1.0 - exp(-1.0 / (0.150 * rtRate)))
-        let compThresh: Float = 0.59566214  // -4.5 dBFS
+        // Dynamic bass compressor constants (-6.0 dBFS threshold, 4:1 ratio, 2 ms fast atk / 120 ms rel).
+        let cAtk = Float(1.0 - exp(-1.0 / (0.002 * rtRate)))
+        let cRel = Float(1.0 - exp(-1.0 / (0.120 * rtRate)))
+        let compThresh: Float = 0.50118723  // -6.0 dBFS
         // MaxxBass envelope constants (5 ms atk / 80 ms rel).
         let vbAtk = 1.0 - exp(-1.0 / (0.005 * rtRate))
         let vbRel = 1.0 - exp(-1.0 / (0.080 * rtRate))
@@ -2058,7 +2069,13 @@ final class RenderState {
             bmCompEnv += (aLow > bmCompEnv ? cAtk : cRel) * (aLow - bmCompEnv)
             if bmCompEnv > compThresh {
                 let over = bmCompEnv / compThresh
-                lowOut *= powf(over, -2.0 / 3.0)
+                lowOut *= powf(over, -0.75)
+            }
+            // Smooth excursion ceiling prevents sudden sub-bass slams from bottoming out small drivers (no hard pop).
+            let absOut = abs(lowOut)
+            if absOut > 0.58 {
+                let capped = 0.58 + 0.20 * tanhf((absOut - 0.58) / 0.20)
+                lowOut = lowOut >= 0 ? capped : -capped
             }
             lowRing[idx] = lowOut
             bmSubPeak = max(bmSubPeak, abs(lowOut))
@@ -3709,6 +3726,74 @@ final class RenderState {
         return (pink.b0 + pink.b1 + pink.b2 + white * 0.1848) * 0.11
     }
 
+    func resetSurroundBridge() {
+        mcBridgeWritePos = 0
+        mcBridgeReadPos = 0
+        mcBridgePrimed = false
+        mcBridgeChannels = 0
+        mcBridgeRing.update(repeating: 0, count: RenderState.mcBridgeCap * RenderState.maxInputChannels)
+        OSMemoryBarrier()
+    }
+
+    /// Real-time producer callback from a dedicated surround virtual input device IOProc (e.g. SpeakerSync.driver).
+    /// Zero allocations, zero locks, zero ARC.
+    func pushSurroundInput(_ inData: UnsafePointer<AudioBufferList>) {
+        let inp = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
+        guard inp.count > 0 else { return }
+        let bMask = RenderState.mcBridgeMask
+        let bCap = RenderState.mcBridgeCap
+        let wPos = mcBridgeWritePos
+        let ch: Int
+        let m: Int
+        if inp.count == 1 || Int(inp[0].mNumberChannels) > 1 {
+            guard let raw = inp[0].mData else { return }
+            let bufCh = max(1, Int(inp[0].mNumberChannels))
+            m = min(bCap / 2, Int(inp[0].mDataByteSize) / (MemoryLayout<Float>.size * bufCh))
+            guard m > 0 else { return }
+            ch = min(bufCh, RenderState.maxInputChannels)
+            let p = raw.assumingMemoryBound(to: Float.self)
+            for j in 0..<RenderState.maxInputChannels {
+                let ring = mcBridgeRing + j * bCap
+                if j < ch {
+                    for i in 0..<m {
+                        let v = p[i * bufCh + j]
+                        ring[Int(wPos + Int64(i)) & bMask] = v.isFinite ? v : 0
+                    }
+                } else {
+                    for i in 0..<m {
+                        ring[Int(wPos + Int64(i)) & bMask] = 0
+                    }
+                }
+            }
+        } else {
+            ch = min(inp.count, RenderState.maxInputChannels)
+            guard inp[0].mData != nil else { return }
+            m = min(bCap / 2, Int(inp[0].mDataByteSize) / MemoryLayout<Float>.size)
+            guard m > 0 else { return }
+            for j in 0..<RenderState.maxInputChannels {
+                let ring = mcBridgeRing + j * bCap
+                if j < ch, let raw = inp[j].mData {
+                    let p = raw.assumingMemoryBound(to: Float.self)
+                    let cnt = min(m, Int(inp[j].mDataByteSize) / MemoryLayout<Float>.size)
+                    for i in 0..<cnt {
+                        let v = p[i]
+                        ring[Int(wPos + Int64(i)) & bMask] = v.isFinite ? v : 0
+                    }
+                    for i in cnt..<m {
+                        ring[Int(wPos + Int64(i)) & bMask] = 0
+                    }
+                } else {
+                    for i in 0..<m {
+                        ring[Int(wPos + Int64(i)) & bMask] = 0
+                    }
+                }
+            }
+        }
+        OSMemoryBarrier()
+        mcBridgeChannels = Int32(ch)
+        mcBridgeWritePos = wPos + Int64(m)
+    }
+
     private func fillSource(_ inData: UnsafePointer<AudioBufferList>, _ n: Int) {
         switch source {
         case .tap:
@@ -3746,31 +3831,89 @@ final class RenderState {
             }
             os_unfair_lock_unlock(fileLock)
         case .multichannel:
-            let inp = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
-            let bi = surroundInputBuffer
             let maxF = RenderState.maxFrames
-            guard bi >= 0, inp.count > bi, let d = inp[bi].mData else {
-                scratchL.update(repeating: 0, count: n)
-                scratchR.update(repeating: 0, count: n)
-                mcIn.update(repeating: 0, count: RenderState.maxInputChannels * maxF)
-                return
-            }
-            let ch = Int(inp[bi].mNumberChannels)
-            let p = d.assumingMemoryBound(to: Float.self)
-            let m = min(n, Int(inp[bi].mDataByteSize) / MemoryLayout<Float>.size / max(ch, 1))
             var surroundEnergy: Float = 0, frontEnergy: Float = 0
-            for j in 0..<RenderState.maxInputChannels {
-                let dst = mcIn + j * maxF
-                var pk: Float = 0
-                if j < ch {
-                    for i in 0..<m { let x = p[i * ch + j]; dst[i] = x; pk = max(pk, abs(x)) }
-                    if m < n { (dst + m).update(repeating: 0, count: n - m) }
-                } else {
-                    dst.update(repeating: 0, count: n)
+            if useSurroundBridge {
+                OSMemoryBarrier()
+                let wPos = mcBridgeWritePos
+                let ch = min(Int(mcBridgeChannels), RenderState.maxInputChannels)
+                let target = Double(RenderState.mcBridgeTargetFill)
+                let fill = Double(wPos) - mcBridgeReadPos
+                if !mcBridgePrimed {
+                    if fill >= target + Double(n) {
+                        mcBridgeReadPos = Double(wPos) - target
+                        mcBridgePrimed = true
+                    } else {
+                        scratchL.update(repeating: 0, count: n)
+                        scratchR.update(repeating: 0, count: n)
+                        mcIn.update(repeating: 0, count: RenderState.maxInputChannels * maxF)
+                        for j in 0..<RenderState.maxInputChannels { inChPeak[j] *= 0.85 }
+                        return
+                    }
                 }
-                inChPeak[j] = max(pk, inChPeak[j] * 0.85)
-                if j >= 2 && j < chCount && chKind[j] != ChannelKind.unused.rawValue { surroundEnergy = max(surroundEnergy, pk) }
-                if j < 2 { frontEnergy = max(frontEnergy, pk) }
+                let avail = Double(wPos) - mcBridgeReadPos
+                if avail < Double(n) + 2 || avail > Double(RenderState.mcBridgeCap - 512) {
+                    mcBridgeReadPos = Double(wPos) - target
+                    if wPos < Int64(n) || (Double(wPos) - mcBridgeReadPos) < Double(n) {
+                        scratchL.update(repeating: 0, count: n)
+                        scratchR.update(repeating: 0, count: n)
+                        mcIn.update(repeating: 0, count: RenderState.maxInputChannels * maxF)
+                        for j in 0..<RenderState.maxInputChannels { inChPeak[j] *= 0.85 }
+                        return
+                    }
+                }
+                let err = (Double(wPos) - mcBridgeReadPos) - target
+                let step = max(0.997, min(1.003, 1.0 + err * 2.0e-5))
+                let bMask = RenderState.mcBridgeMask
+                let bCap = RenderState.mcBridgeCap
+                for j in 0..<RenderState.maxInputChannels {
+                    let dst = mcIn + j * maxF
+                    var pk: Float = 0
+                    if j < ch {
+                        let ring = mcBridgeRing + j * bCap
+                        for i in 0..<n {
+                            let pos = mcBridgeReadPos + Double(i) * step
+                            let idx0 = Int(pos)
+                            let frac = Float(pos - Double(idx0))
+                            let a = ring[idx0 & bMask]
+                            let b = ring[(idx0 + 1) & bMask]
+                            let x = a + (b - a) * frac
+                            dst[i] = x
+                            pk = max(pk, abs(x))
+                        }
+                    } else {
+                        dst.update(repeating: 0, count: n)
+                    }
+                    inChPeak[j] = max(pk, inChPeak[j] * 0.85)
+                    if j >= 2 && j < chCount && chKind[j] != ChannelKind.unused.rawValue { surroundEnergy = max(surroundEnergy, pk) }
+                    if j < 2 { frontEnergy = max(frontEnergy, pk) }
+                }
+                mcBridgeReadPos += Double(n) * step
+            } else {
+                let inp = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
+                let bi = surroundInputBuffer
+                guard bi >= 0, inp.count > bi, let d = inp[bi].mData else {
+                    scratchL.update(repeating: 0, count: n)
+                    scratchR.update(repeating: 0, count: n)
+                    mcIn.update(repeating: 0, count: RenderState.maxInputChannels * maxF)
+                    return
+                }
+                let ch = Int(inp[bi].mNumberChannels)
+                let p = d.assumingMemoryBound(to: Float.self)
+                let m = min(n, Int(inp[bi].mDataByteSize) / MemoryLayout<Float>.size / max(ch, 1))
+                for j in 0..<RenderState.maxInputChannels {
+                    let dst = mcIn + j * maxF
+                    var pk: Float = 0
+                    if j < ch {
+                        for i in 0..<m { let x = p[i * ch + j]; dst[i] = x; pk = max(pk, abs(x)) }
+                        if m < n { (dst + m).update(repeating: 0, count: n - m) }
+                    } else {
+                        dst.update(repeating: 0, count: n)
+                    }
+                    inChPeak[j] = max(pk, inChPeak[j] * 0.85)
+                    if j >= 2 && j < chCount && chKind[j] != ChannelKind.unused.rawValue { surroundEnergy = max(surroundEnergy, pk) }
+                    if j < 2 { frontEnergy = max(frontEnergy, pk) }
+                }
             }
             scratchL.update(from: mcIn, count: n)
             scratchR.update(from: mcIn + maxF, count: n)

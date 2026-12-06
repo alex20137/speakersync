@@ -282,6 +282,15 @@ extension CA {
         set(system, addr(kAudioHardwarePropertyDefaultOutputDevice), dev) == noErr
     }
 
+    static func defaultSystemOutput() -> AudioObjectID {
+        value(system, addr(kAudioHardwarePropertyDefaultSystemOutputDevice), AudioObjectID(kAudioObjectUnknown))
+    }
+
+    @discardableResult
+    static func setDefaultSystemOutput(_ dev: AudioObjectID) -> Bool {
+        set(system, addr(kAudioHardwarePropertyDefaultSystemOutputDevice), dev) == noErr
+    }
+
     /// Tell macOS which speaker each channel of `dev` is (what Audio MIDI Setup › Configure Speakers does),
     /// so apps and the system's Dolby Atmos renderer send real discrete surround channels to it.
     @discardableResult

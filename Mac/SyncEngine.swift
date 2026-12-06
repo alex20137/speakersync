@@ -21,6 +21,23 @@ private func syncEngineIOProc(
     return noErr
 }
 
+/// Separate RT producer IOProc for the virtual surround input device (`SpeakerSync.driver` or BlackHole).
+/// Running this on its own device (outside the output aggregate) prevents `coreaudiod` from inheriting
+/// `SpeakerSync.driver`'s lip-sync latency onto the output aggregate.
+private func surroundInputIOProc(
+    _ inDevice: AudioObjectID,
+    _ inNow: UnsafePointer<AudioTimeStamp>,
+    _ inInputData: UnsafePointer<AudioBufferList>,
+    _ inInputTime: UnsafePointer<AudioTimeStamp>,
+    _ outOutputData: UnsafeMutablePointer<AudioBufferList>,
+    _ inOutputTime: UnsafePointer<AudioTimeStamp>,
+    _ inClientData: UnsafeMutableRawPointer?
+) -> OSStatus {
+    guard let ptr = inClientData else { return noErr }
+    Unmanaged<RenderState>.fromOpaque(ptr).takeUnretainedValue().pushSurroundInput(inInputData)
+    return noErr
+}
+
 /// Bridge to the optional native CoreAudio HAL driver (`Driver/SpeakerSyncDriver.c`,
 /// installed at `/Library/Audio/Plug-Ins/HAL/SpeakerSync.driver`).
 ///
@@ -188,6 +205,8 @@ final class SyncEngine {
     private(set) var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
+    private var surroundDevID = AudioObjectID(kAudioObjectUnknown)
+    private var surroundProcID: AudioDeviceIOProcID?
     /// Written on the engine queue, read on main: guarded so a read never sees a half-written array.
     private let stateLock = NSLock()
     private var _sampleRate: Double = 48000
@@ -255,10 +274,15 @@ final class SyncEngine {
                 }
             }
         }
+        var surroundDevice: AudioObjectID?
         if case .device(let uid) = capture, let sdev = CA.device(forUID: uid) {
             CA.setNominalRate(sdev, rate)
+            surroundDevice = sdev
         }
-        for _ in 0..<40 where slots.contains(where: { abs(CA.nominalRate($0.objectID) - rate) > 1 && $0.availableRates.contains(rate) }) {
+        for _ in 0..<40 {
+            let slotBusy = slots.contains(where: { abs(CA.nominalRate($0.objectID) - rate) > 1 && $0.availableRates.contains(rate) })
+            let surBusy = surroundDevice.map { abs(CA.nominalRate($0) - rate) > 1 } ?? false
+            if !slotBusy && !surBusy { break }
             Thread.sleep(forTimeInterval: 0.05)
         }
 
@@ -300,7 +324,7 @@ final class SyncEngine {
         // Bluetooth subdevices use HighQuality (instead of MaxQuality) to reduce HAL SRC filter
         // length and CPU spikes on high-drift BT clocks without audible loss over A2DP.
         let ordered = [clock] + slots.filter { $0.uid != clock.uid }
-        var subs: [[String: Any]] = ordered.map { d in
+        let subs: [[String: Any]] = ordered.map { d in
             let quality = d.isBluetooth
                 ? kAudioAggregateDriftCompensationHighQuality
                 : kAudioAggregateDriftCompensationMaxQuality
@@ -309,13 +333,6 @@ final class SyncEngine {
                 kAudioSubDeviceDriftCompensationKey: d.uid == clock.uid ? 0 : 1,
                 kAudioSubDeviceDriftCompensationQualityKey: quality,
             ]
-        }
-        if let surroundUID, !ordered.contains(where: { $0.uid == surroundUID }) {
-            subs.append([
-                kAudioSubDeviceUIDKey: surroundUID,
-                kAudioSubDeviceDriftCompensationKey: 1,
-                kAudioSubDeviceDriftCompensationQualityKey: kAudioAggregateDriftCompensationMediumQuality,
-            ])
         }
         let expectedSubs = subs.count
         var desc: [String: Any] = [
@@ -407,21 +424,43 @@ final class SyncEngine {
         procID = pid
 
         // Don't open speaker microphones (that would force Bluetooth speakers into low-quality
-        // hands-free mode). Only the tap's or surround device's input stream stays on.
+        // hands-free mode). Only the tap's input stream stays on.
         let totalInputs = CA.ids(agg, CA.addr(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput)).count
         if totalInputs > 0 {
             Self.setStreamUsage(agg, pid, scope: kAudioObjectPropertyScopeInput, (0..<totalInputs).map {
-                ($0 >= subInputStreams && tapUUID != nil) || surroundStreams.contains($0)
+                $0 >= subInputStreams && tapUUID != nil
             })
         }
-        // Only enable output streams belonging to actual speaker slots (never open surroundUID's
-        // loopback output stream inside the engine's aggregate).
-        let totalOutputs = CA.ids(agg, CA.addr(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput)).count
-        if totalOutputs > 0 {
-            let outUsage = (0..<totalOutputs).map { $0 < rs.bufferCount && rs.bufferSlot[$0] >= 0 }
-            if outUsage.contains(false) && outUsage.contains(true) {
-                Self.setStreamUsage(agg, pid, scope: kAudioObjectPropertyScopeOutput, outUsage)
+        let _ = surroundStreams
+
+        // Attach surround virtual input device (`SpeakerSync.driver` or BlackHole) on its own independent
+        // IOProc + lock-free bridge so its lip-sync output latency never leaks into our output aggregate.
+        if let surroundUID, let sdev = CA.device(forUID: surroundUID) {
+            rs.resetSurroundBridge()
+            rs.useSurroundBridge = true
+            var spid: AudioDeviceIOProcID?
+            let sErr = AudioDeviceCreateIOProcID(sdev, surroundInputIOProc, Unmanaged.passUnretained(rs).toOpaque(), &spid)
+            guard sErr == noErr, let spid else {
+                stop()
+                throw EngineError(message: "Couldn't attach surround input (error \(sErr)).")
             }
+            surroundDevID = sdev
+            surroundProcID = spid
+            let sOut = CA.ids(sdev, CA.addr(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput)).count
+            if sOut > 0 {
+                Self.setStreamUsage(sdev, spid, scope: kAudioObjectPropertyScopeOutput, [Bool](repeating: false, count: sOut))
+            }
+            let sIn = CA.ids(sdev, CA.addr(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput)).count
+            if sIn > 0 {
+                Self.setStreamUsage(sdev, spid, scope: kAudioObjectPropertyScopeInput, [Bool](repeating: true, count: sIn))
+            }
+            let sStartErr = AudioDeviceStart(sdev, spid)
+            guard sStartErr == noErr else {
+                stop()
+                throw EngineError(message: "Couldn't start surround input (error \(sStartErr)).")
+            }
+        } else {
+            rs.useSurroundBridge = false
         }
 
         let hasBluetooth = slots.contains(where: \.isBluetooth)
@@ -486,6 +525,13 @@ final class SyncEngine {
         }
         latencyListeners.removeAll()
         stateLock.withLock { _lastReportedLatencyMs.removeAll() }
+        if let sp = surroundProcID, surroundDevID != AudioObjectID(kAudioObjectUnknown) {
+            AudioDeviceStop(surroundDevID, sp)
+            AudioDeviceDestroyIOProcID(surroundDevID, sp)
+        }
+        surroundProcID = nil
+        surroundDevID = AudioObjectID(kAudioObjectUnknown)
+        rs.useSurroundBridge = false
         if let p = procID {
             AudioDeviceStop(aggregateID, p)
             AudioDeviceDestroyIOProcID(aggregateID, p)

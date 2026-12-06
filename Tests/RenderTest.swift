@@ -1819,6 +1819,23 @@ struct RenderTest {
             check(finite && pkSpark <= 0.945 && pkMac <= 0.945 && rh.rs.limiterGainReductionDB > -6,
                   String(format: "bass lane headroom, L+R+C+LFE 50 Hz at -6 dBFS (+5 dB bass): bass speaker peak %.3f, rms %+.1f dBFS, MacBook peak %.3f, limiter %.1f dB (want <= 0.944, GR > -6 dB)",
                          pkSpark, laneRMS, pkMac, rh.rs.limiterGainReductionDB))
+
+            // Sudden bass pop cap: full-scale 50 Hz LFE slam at +12 dB after silence must cap <= 0.80 cleanly;
+            // normal moderate LFE (-14 dBFS, 0 dB vs -6 dB) stays linear within ±0.5 dB.
+            var rsSlam = bassRig(.s51, levelDB: 12)
+            _ = rsSlam.runMulti([4: keep], cycles: 5)
+            let slam = (0..<48000).map { Float(sin(2 * Double.pi * f * Double($0) / 48000)) }
+            let slamOut = rsSlam.runMulti([3: slam, 4: keep], cycles: 20)
+            let slamPk = slamOut[2][0].map { abs($0) }.max() ?? 99
+            let slamFinite = slamOut[2][0].allSatisfy(\.isFinite)
+            var rMod0 = bassRig(.s51, levelDB: 0), rModM6 = bassRig(.s51, levelDB: -6)
+            let modLFE = (0..<48000).map { Float(0.2 * sin(2 * Double.pi * f * Double($0) / 48000)) }
+            let lvl0 = lane(rMod0.runMulti([3: modLFE, 4: keep], cycles: 70))
+            let lvlM6 = lane(rModM6.runMulti([3: modLFE, 4: keep], cycles: 70))
+            let linDiff = lvl0 - lvlM6
+            check(slamFinite && slamPk <= 0.80 && abs(linDiff - 6.0) < 0.5,
+                  String(format: "sudden bass pop cap: slam(+12dB) peak %.3f (<= 0.80), moderate LFE linearity %+.2f dB (want +6.0)",
+                         slamPk, linDiff))
         }
 
         // 44. Discrete <-> 3D upmix: a discrete stream holds discrete through a 5 s stereo-only scene, falls back
@@ -2215,6 +2232,45 @@ struct RenderTest {
                               SlotLayout(azimuth: 115, stereoPair: false, spread: 0, channels: 1)]
             let hrSt = lrBalance(heavyRight, mode: .stereo)
             check(abs(hrSt.diffDB) < 0.05, String(format: "3-right vs 1-left Stereo balance: %+.2f dB (< 0.05 dB)", hrSt.diffDB))
+        }
+
+        // 53. Decoupled surround SPSC bridge: pushSurroundInput + useSurroundBridge routes 5.1 discrete channels cleanly.
+        do {
+            var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+            var rig = Rig(slots: ringLay, settings: st)
+            rig.rs.setDiscreteChannels(chans(.s51))
+            rig.rs.resetSurroundBridge()
+            rig.rs.useSurroundBridge = true
+            let nB = 512, chB = 6
+            let inP = UnsafeMutablePointer<Float>.allocate(capacity: nB * chB)
+            let bList = AudioBufferList.allocate(maximumBuffers: 1)
+            bList[0] = AudioBuffer(mNumberChannels: UInt32(chB), mDataByteSize: UInt32(nB * chB * 4), mData: inP)
+            var outMac = [Float](), outRearL = [Float]()
+            var ph = 0.0
+            let w0 = 2.0 * Double.pi * 400.0 / 48000.0
+            for cyc in 0..<40 {
+                inP.update(repeating: 0, count: nB * chB)
+                for i in 0..<nB {
+                    inP[i * chB + 4] = Float(0.25 * sin(ph))   // Ls (-110°) -> rear left
+                    ph += w0
+                }
+                rig.rs.pushSurroundInput(UnsafePointer(bList.unsafePointer))
+                if cyc >= 3 {
+                    rig.rs.source = .multichannel
+                    rig.rs.render(UnsafePointer(rig.inABL.unsafePointer), rig.outABL.unsafeMutablePointer)
+                    for i in 0..<nB {
+                        outMac.append(rig.bufs[0][i * 2])
+                        outRearL.append(rig.bufs[1][i])
+                    }
+                }
+            }
+            let eMac = energy(outMac, from: 4096)
+            let eRear = energy(outRearL, from: 4096)
+            let finite = outMac.allSatisfy(\.isFinite) && outRearL.allSatisfy(\.isFinite)
+            check(finite && rig.rs.discreteActive && eRear > eMac * 5,
+                  String(format: "surround SPSC bridge (Ls 400Hz): discrete=%@, rearE=%.3f macE=%.4f",
+                         rig.rs.discreteActive ? "yes" : "no", eRear, eMac))
+            inP.deallocate()
         }
 
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")

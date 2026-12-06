@@ -185,6 +185,7 @@ final class AppModel: ObservableObject {
     }
     @Published var showSurroundHelp = false
     private var previousDefaultOutput: AudioObjectID?
+    private var previousDefaultSystemOutput: AudioObjectID?
     @Published var fileURL: URL?
     @Published var filePlaying = true { didSet { pushParams(); scheduleBroadcast() } }
     @Published var clockUID: String? { didSet { if oldValue != clockUID { save(); if running { start() } } } }
@@ -792,11 +793,7 @@ final class AppModel: ObservableObject {
         guard case .surround(let uid, _) = source, let dev = CA.device(forUID: uid) else { return }
         if uid == SpeakerSyncDriver.uid && SpeakerSyncDriver.isInstalled {
             SpeakerSyncDriver.setLayout(surroundFormat)
-            let current = CA.defaultOutput()
-            if current != dev {
-                if previousDefaultOutput == nil { previousDefaultOutput = current }
-                CA.setDefaultOutput(dev)
-            }
+            switchDefaultAndSystemOutput(to: dev)
             return
         }
         // Take any non-surround lip-sync device out first so it isn't remembered as the output to go back to.
@@ -805,18 +802,33 @@ final class AppModel: ObservableObject {
         let chans = CA.channelCount(dev, scope: kAudioObjectPropertyScopeOutput)
         let err = CA.setPreferredLayout(dev, format: surroundFormat, totalChannels: chans)
         if err != noErr { print("SpeakerSync: couldn't set speaker layout (\(err))") }
+        switchDefaultAndSystemOutput(to: dev)
+    }
+
+    /// Switches both Default Output and System Alerts Output to `dev` so macOS notification bonks
+    /// never fire raw at 100% straight into an external Bluetooth speaker.
+    private func switchDefaultAndSystemOutput(to dev: AudioObjectID) {
         let current = CA.defaultOutput()
         if current != dev {
             if previousDefaultOutput == nil { previousDefaultOutput = current }
             CA.setDefaultOutput(dev)
         }
+        let curSys = CA.defaultSystemOutput()
+        if curSys != dev {
+            if previousDefaultSystemOutput == nil { previousDefaultSystemOutput = curSys }
+            CA.setDefaultSystemOutput(dev)
+        }
     }
 
     private func restoreDefaultOutput() {
-        guard let prev = previousDefaultOutput else { return }
-        previousDefaultOutput = nil
-        if CA.ids(CA.system, CA.addr(kAudioHardwarePropertyDevices)).contains(prev) {
-            CA.setDefaultOutput(prev)
+        let live = CA.ids(CA.system, CA.addr(kAudioHardwarePropertyDevices))
+        if let prev = previousDefaultOutput {
+            previousDefaultOutput = nil
+            if live.contains(prev) { CA.setDefaultOutput(prev) }
+        }
+        if let prevSys = previousDefaultSystemOutput {
+            previousDefaultSystemOutput = nil
+            if live.contains(prevSys) { CA.setDefaultSystemOutput(prevSys) }
         }
     }
 
@@ -1049,9 +1061,10 @@ final class AppModel: ObservableObject {
             arrival = baseOutMs + (eff.values.max() ?? 0)
         }
         let rate = max(engine.sampleRate, 1)
-        // 1 input capture IO cycle + ~12 ms driver loopback buffer + 5 ms brickwall lookahead limiter + 5 ms margin.
-        // (Output aggregate IO buffer is already included in `aggregateOutputLatencyMs`.)
-        let pipeline = Double(engine.ioBufferFrames) / rate * 1000 + RenderState.limiterLookaheadMs + 17
+        // 1 output IO cycle + decoupled bridge buffer (~23 ms if surround) + driver loopback + 5 ms limiter + margin.
+        // (Aggregate subdevice floor is already in `aggregateOutputLatencyMs`.)
+        let bridgeMs = source.isSurround ? Double(RenderState.mcBridgeTargetFill) / rate * 1000 : 0
+        let pipeline = Double(engine.ioBufferFrames) / rate * 1000 + bridgeMs + RenderState.limiterLookaheadMs + 22
         return arrival + pipeline
     }
 
