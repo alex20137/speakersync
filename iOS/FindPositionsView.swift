@@ -369,7 +369,7 @@ struct FindPositionsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                if SyntheticApertureTracker.isSupported {
+                if SyntheticApertureTracker.isSupported, onSyntheticAperturePass != nil {
                     Button {
                         step = .arkitReady
                     } label: {
@@ -415,6 +415,12 @@ struct FindPositionsView: View {
                     .buttonStyle(.borderedProminent)
                 }
                 .controlSize(.large)
+            } else {
+                Button("Finish") {
+                    model.send(.identify(slotID: ""))
+                    step = .done(pointPlaced)
+                }
+                .buttonStyle(.borderedProminent)
             }
         case .arkitReady:
             instructions(icon: "arkit",

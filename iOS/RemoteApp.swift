@@ -15,6 +15,7 @@ struct SpeakerSyncRemoteApp: App {
             }
             .environmentObject(model)
             .onAppear { model.startBrowsing() }
+            .onOpenURL { model.handleOpenURL($0) }
             .alert("SpeakerSync", isPresented: Binding(get: { model.banner != nil }, set: { if !$0 { model.banner = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: {
@@ -27,6 +28,7 @@ struct SpeakerSyncRemoteApp: App {
 struct DiscoveryView: View {
     @EnvironmentObject var model: RemoteModel
     @State private var manualAddress: String = UserDefaults.standard.string(forKey: "lastManualHost") ?? ""
+    @State private var showStallHint = false
 
     var body: some View {
         NavigationStack {
@@ -57,6 +59,15 @@ struct DiscoveryView: View {
                                 Text(err)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                            } else if showStallHint && !model.localNetworkDenied {
+                                Text("Can't see your Mac? Check Local Network permission and Wi-Fi, scan the QR code on your Mac, or connect by IP below.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .onAppear {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                                if model.found.isEmpty { showStallHint = true }
                             }
                         }
                     }

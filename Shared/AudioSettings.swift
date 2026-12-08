@@ -151,6 +151,14 @@ struct BassSettings: Codable, Equatable {
     var dynEQ = false
     /// Sudden-bass peak/excursion cap for the bass speaker.
     var protection: BassProtection = .strong
+    /// Invert bass lane polarity (180°) to prevent crossover cancellation with mains.
+    var polarityInverted: Bool = false
+    /// Fine bass-lane phase alignment delay (ms, -6.25...+6.25 ms).
+    var phaseDelayMs: Double = 0
+    /// Subsonic 4th-order HPF cutoff on the bass lane (Hz, nil = Auto: 58 Hz for small BT, 42 Hz otherwise).
+    var subsonicHz: Double? = nil
+    /// Max digital peak ceiling for the bass lane (dBFS, nil = Auto, or -30...-1 dBFS).
+    var ceilingDB: Double? = nil
 
     init() {}
     init(from decoder: Decoder) throws {
@@ -165,6 +173,10 @@ struct BassSettings: Codable, Equatable {
         virtualBass = try c.decodeIfPresent(Double.self, forKey: .virtualBass) ?? 0.35
         dynEQ = try c.decodeIfPresent(Bool.self, forKey: .dynEQ) ?? false
         protection = try c.decodeIfPresent(BassProtection.self, forKey: .protection) ?? .strong
+        polarityInverted = try c.decodeIfPresent(Bool.self, forKey: .polarityInverted) ?? false
+        phaseDelayMs = try c.decodeIfPresent(Double.self, forKey: .phaseDelayMs) ?? 0
+        subsonicHz = try c.decodeIfPresent(Double.self, forKey: .subsonicHz)
+        ceilingDB = try c.decodeIfPresent(Double.self, forKey: .ceilingDB)
     }
 }
 

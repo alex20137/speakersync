@@ -81,6 +81,25 @@ struct SessionView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             model.setMeterSubscription(phase == .active)
+            if phase == .active { model.handleForeground() }
+        }
+        .disabled(model.reconnecting)
+        .opacity(model.reconnecting ? 0.72 : 1.0)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if model.reconnecting {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("Reconnecting to \(model.connectedName ?? "Mac")…")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                    Button("Cancel") { model.disconnect() }
+                        .font(.caption.weight(.semibold))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial)
+                .overlay(Divider(), alignment: .bottom)
+            }
         }
         .onAppear {
             model.setMeterSubscription(true)
@@ -178,7 +197,7 @@ private struct MiniTransportBar: View {
                         .foregroundStyle(muted ? .red : .secondary)
                         .frame(width: 22)
                 }
-                Slider(value: $volumeDB, in: -40...6) { editing = $0 }
+                Slider(value: $volumeDB, in: -40...12) { editing = $0 }
                     .disabled(muted)
                 Text(muted ? "Mute" : String(format: "%+.0f dB", volumeDB))
                     .font(.caption.monospacedDigit())
@@ -213,7 +232,7 @@ private struct RoomTabView: View {
                                 .font(.subheadline)
                                 .foregroundStyle(.orange)
                             Button {
-                                model.send(.quickResync)
+                                model.quickSync()
                             } label: {
                                 Label("Quick Sync", systemImage: "bolt.fill")
                                     .frame(maxWidth: .infinity)
@@ -820,12 +839,31 @@ private struct RemoteBassControls: View {
                     ForEach(slots) { s in Text(s.name).tag(s.id) }
                 }
                 sliderRow("Crossover", "\(Int(local.crossoverHz)) Hz", value: \.crossoverHz, range: 60...140, step: 5)
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Auto low cut", isOn: Binding(
+                        get: { local.subsonicHz == nil },
+                        set: { local.subsonicHz = $0 ? nil : 58; push() }
+                    ))
+                    if let subHz = local.subsonicHz {
+                        HStack {
+                            Text("Low cut")
+                            Spacer()
+                            Text("\(Int(subHz)) Hz").monospacedDigit().foregroundStyle(.secondary)
+                        }
+                        Slider(value: Binding(
+                            get: { local.subsonicHz ?? 58 },
+                            set: { local.subsonicHz = $0.rounded(); push() }
+                        ), in: 40...75, step: 1) { editing = $0 }
+                    }
+                }
                 sliderRow("Sub power", String(format: "%+.1f dB", local.levelDB), value: \.levelDB, range: -24...24, step: 0.5)
                 sliderRow("Front punch (MaxxBass)", "\(Int(local.virtualBass * 100))%", value: \.virtualBass, range: 0...1, step: 0.05)
                 Toggle("Keep front bass (Sub assist)", isOn: Binding(get: { local.keepFrontBass }, set: { local.keepFrontBass = $0; push() }))
                 Toggle("LR8 steep crossover (48 dB/oct)", isOn: Binding(get: { local.steepCrossover }, set: { local.steepCrossover = $0; push() }))
                 Toggle("Dynamic loudness (DynEQ)", isOn: Binding(get: { local.dynEQ }, set: { local.dynEQ = $0; push() }))
                 Toggle("Subwoofer only (isolated bass)", isOn: Binding(get: { local.subOnly }, set: { local.subOnly = $0; push() }))
+                Toggle("Invert bass polarity (180°)", isOn: Binding(get: { local.polarityInverted }, set: { local.polarityInverted = $0; push() }))
+                sliderRow("Bass phase align", String(format: "%+.2f ms", local.phaseDelayMs), value: \.phaseDelayMs, range: -6.25...6.25, step: 0.25)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Bass pop protection")
                     Picker("Bass pop protection", selection: Binding(
@@ -835,6 +873,25 @@ private struct RemoteBassControls: View {
                         ForEach(BassProtection.allCases) { p in Text(p.label).tag(p) }
                     }
                     .pickerStyle(.segmented)
+                }
+                if local.protection != .off {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("Auto bass limit", isOn: Binding(
+                            get: { local.ceilingDB == nil },
+                            set: { local.ceilingDB = $0 ? nil : -20; push() }
+                        ))
+                        if let ceilDB = local.ceilingDB {
+                            HStack {
+                                Text("Bass limit")
+                                Spacer()
+                                Text(String(format: "%.0f dBFS", ceilDB)).monospacedDigit().foregroundStyle(.secondary)
+                            }
+                            Slider(value: Binding(
+                                get: { local.ceilingDB ?? -20 },
+                                set: { local.ceilingDB = $0.rounded(); push() }
+                            ), in: -30...(-1), step: 1) { editing = $0 }
+                        }
+                    }
                 }
             }
         }
@@ -936,7 +993,7 @@ private struct SetupTabView: View {
             Section {
                 CalibrateCard()
             } footer: {
-                Text("Sit where you listen, hold the phone at ear height, and keep the room quiet. Measures Farina ESS impulse responses, Schroeder Room EQ, bass crossover, and post-EQ loudness.")
+                Text("Sit where you listen, hold the iPhone upright pointing at the ceiling at ear height, and keep the room quiet. Measures Farina ESS impulse responses, Schroeder Room EQ, bass crossover, and full-band K-weighted loudness.")
             }
 
             if let st = model.state, model.enabledSlots.count >= 2 {
@@ -1001,10 +1058,17 @@ private struct SetupTabView: View {
                             Spacer()
                             VStack(alignment: .trailing, spacing: 2) {
                                 Text(String(format: "+%.1f ms", m.offsetMs)).monospacedDigit()
-                                Text(String(format: "%.1f dB", m.levelDB))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
+                                if let trim = model.state?.slots.first(where: { $0.id == m.id })?.gainDB {
+                                    Text(String(format: "Trim %+.1f dB · raw %.1f dB", trim, m.levelDB))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                } else {
+                                    Text(String(format: "Measured %.1f dB", m.levelDB))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                }
                             }
                         }
                     }
@@ -1061,9 +1125,22 @@ struct CalibrateCard: View {
                 .disabled(model.calib.busy || model.state?.calibrated != true)
 
                 Button {
-                    model.send(.quickResync)
+                    model.quickSync()
                 } label: {
                     Label("Quick Sync", systemImage: "bolt.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(model.calib.busy || model.state?.running != true)
+            }
+
+            if model.state?.calibrated == true {
+                let seats = model.state?.seatCount ?? 1
+                Button {
+                    model.addSeat()
+                } label: {
+                    Label(seats >= 2 ? "Add seat (\(seats) averaged)" : "Add another seat",
+                          systemImage: "person.2.wave.2")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)

@@ -9,6 +9,8 @@ final class LineConnection<Incoming: Decodable> {
     var peerName: String = "iPhone"
     private var buffer = Data()
 
+    private static var maxBufferBytes: Int { 8 * 1024 * 1024 }
+
     init(_ connection: NWConnection) {
         self.connection = connection
     }
@@ -25,6 +27,12 @@ final class LineConnection<Incoming: Decodable> {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             if let data, !data.isEmpty {
+                if self.buffer.count + data.count > Self.maxBufferBytes {
+                    print("SpeakerSync: incoming JSON buffer exceeded \(Self.maxBufferBytes) bytes, closing")
+                    self.buffer.removeAll(keepingCapacity: false)
+                    self.connection.cancel()
+                    return
+                }
                 self.buffer.append(data)
                 self.drain()
             }

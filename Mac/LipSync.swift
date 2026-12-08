@@ -25,6 +25,8 @@ final class LipSyncDevice {
     private(set) var appliedMs: Double = 0
     /// True when driving the installed `SpeakerSync.driver` HAL plugin directly instead of a public aggregate.
     private(set) var usingVirtualDriver = false
+    private var appliedLayout: String?
+    private var appliedSurroundFormat: SurroundFormat?
 
     var isActive: Bool { deviceID != AudioObjectID(kAudioObjectUnknown) }
 
@@ -51,16 +53,26 @@ final class LipSyncDevice {
         if !usingVirtualDriver && isActive {
             destroy()
         }
-        if let layout, !SpeakerSyncDriver.setLayout(layout) {
-            // AppModel's surround read-back warns the user if the device ends up in another layout.
-            Self.log.error("driver rejected layout \(layout, privacy: .public)")
-        }
         // Latency is in the driver's own frames: use its rate, not the speakers' aggregate rate
         // (44.1 kHz with Bluetooth vs the driver's 48 kHz made the video delay ~8% short).
         let driverRate = CA.nominalRate(drvID)
         let sampleRate = driverRate > 0 ? driverRate : sampleRate
         let frames = max(0, Int((extraMs / 1000 * sampleRate).rounded()))
         let needsUpdate = !usingVirtualDriver || abs(frames - extraFrames) > Int(sampleRate * 0.002)
+        let needsLayout = layout != nil && layout != appliedLayout
+        let current = CA.defaultOutput()
+        let needsDefault = current != drvID
+        if !needsUpdate && !needsLayout && !needsDefault {
+            return true
+        }
+        if let layout, needsLayout {
+            if SpeakerSyncDriver.setLayout(layout) {
+                appliedLayout = layout
+            } else {
+                // AppModel's surround read-back warns the user if the device ends up in another layout.
+                Self.log.error("driver rejected layout \(layout, privacy: .public)")
+            }
+        }
         if needsUpdate {
             if SpeakerSyncDriver.setOutputLatency(frames: frames) {
                 extraFrames = frames
@@ -73,8 +85,7 @@ final class LipSyncDevice {
         subUID = SpeakerSyncDriver.uid
         appliedMs = Double(max(0, extraFrames)) / max(sampleRate, 1) * 1000
 
-        let current = CA.defaultOutput()
-        if current != drvID {
+        if needsDefault {
             if previousDefault == nil { previousDefault = current }
             CA.setDefaultOutput(drvID)
         }
@@ -97,6 +108,7 @@ final class LipSyncDevice {
         if usingVirtualDriver {
             SpeakerSyncDriver.setOutputLatency(frames: 0)
             usingVirtualDriver = false
+            appliedLayout = nil
             deviceID = AudioObjectID(kAudioObjectUnknown)
             extraFrames = -1
         }
@@ -104,16 +116,19 @@ final class LipSyncDevice {
         if isActive && subUID == self.subUID {
             let needsUpdate = abs(frames - extraFrames) > Int(sampleRate * 0.002)
             let needsDefault = CA.defaultOutput() != deviceID
+            let needsLayout = surroundFormat != nil && surroundFormat != appliedSurroundFormat
+            guard needsUpdate || needsDefault || needsLayout else { return }
             if needsUpdate {
                 let comp = description(frames) as CFDictionary
                 let err = CA.set(deviceID, CA.addr(kAudioAggregateDevicePropertyComposition), comp)
                 if err == noErr { extraFrames = frames } else { Self.log.error("composition update failed \(err)") }
             }
-            if let surroundFormat {
+            if let surroundFormat, needsUpdate || needsLayout {
                 let chans = CA.channelCount(deviceID, scope: kAudioObjectPropertyScopeOutput)
-                CA.setPreferredLayout(deviceID, format: surroundFormat, totalChannels: chans)
+                if CA.setPreferredLayout(deviceID, format: surroundFormat, totalChannels: chans) == noErr {
+                    appliedSurroundFormat = surroundFormat
+                }
             }
-            guard needsUpdate || needsDefault else { return }
         } else {
             destroy()
             Self.cleanUpStale()
@@ -130,7 +145,9 @@ final class LipSyncDevice {
             for _ in 0..<20 where CA.nominalRate(dev) <= 0 { Thread.sleep(forTimeInterval: 0.025) }
             if let surroundFormat {
                 let chans = CA.channelCount(dev, scope: kAudioObjectPropertyScopeOutput)
-                CA.setPreferredLayout(dev, format: surroundFormat, totalChannels: chans)
+                if CA.setPreferredLayout(dev, format: surroundFormat, totalChannels: chans) == noErr {
+                    appliedSurroundFormat = surroundFormat
+                }
             }
         }
         appliedMs = Double(extraFrames) / sampleRate * 1000
@@ -175,6 +192,8 @@ final class LipSyncDevice {
             AudioHardwareDestroyAggregateDevice(deviceID)
         }
         usingVirtualDriver = false
+        appliedLayout = nil
+        appliedSurroundFormat = nil
         deviceID = AudioObjectID(kAudioObjectUnknown)
         extraFrames = -1
         appliedMs = 0

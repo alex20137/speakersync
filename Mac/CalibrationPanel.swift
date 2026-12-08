@@ -1,10 +1,12 @@
 import SwiftUI
+import CoreImage.CIFilterBuiltins
 
 struct CalibrationPanel: View {
     @EnvironmentObject var model: AppModel
     @State private var showCheck = false
     @State private var showInspector = false
     @State private var showAdvanced = false
+    @State private var showQR = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -32,6 +34,17 @@ struct CalibrationPanel: View {
                                 .background(Capsule().fill(.quaternary.opacity(0.6)))
                                 .foregroundStyle(.secondary)
                                 .help("Enter this address under Connect by IP on iPhone if Wi-Fi blocks automatic discovery.")
+                            Button {
+                                showQR.toggle()
+                            } label: {
+                                Image(systemName: "qrcode")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Show QR code for instant iPhone pairing")
+                            .popover(isPresented: $showQR) {
+                                QRPairingPopover(address: addr)
+                            }
                         }
                     } else {
                         Text("iPhone: \(model.phones.joined(separator: ", "))")
@@ -74,6 +87,17 @@ struct CalibrationPanel: View {
                     } label: {
                         Label(model.source == .channelWalk ? "Stop walk" : "7.1 Walk",
                               systemImage: "hifispeaker.2.fill")
+                    }
+
+                    if model.isCalibrated {
+                        Button {
+                            model.beginAddSeatCalibration(phone: nil)
+                        } label: {
+                            Label(model.seatCount >= 2 ? "Add seat (\(model.seatCount))" : "Add seat",
+                                  systemImage: "person.2.wave.2")
+                        }
+                        .disabled(!model.running || busy)
+                        .help("Measure another seating position and average Room EQ & timing across seats (useful when friends pull up a chair).")
                     }
 
                     if !model.lastResponsesByUID.isEmpty || !model.lastMeasurements.isEmpty {
@@ -173,6 +197,23 @@ struct CalibrationPanel: View {
                             .frame(width: 186)
                         }
                         .help("Limits sudden sub-bass spikes to stop small speakers popping. Use Gentle or Off for larger powered subwoofers.")
+                        if model.bass.protection != .off {
+                            HStack(spacing: 8) {
+                                Text("Bass limit").font(.caption).foregroundStyle(.secondary).frame(width: 68, alignment: .leading)
+                                Slider(value: Binding(
+                                    get: { model.effectiveBassCeilingDB ?? -12.0 },
+                                    set: { model.bass.ceilingDB = $0.rounded() }
+                                ), in: -30...(-1), step: 1)
+                                Text(bassLimitLabel)
+                                    .font(.caption.monospacedDigit())
+                                    .frame(width: 64, alignment: .trailing)
+                                if model.bass.ceilingDB != nil {
+                                    Button("Auto") { model.bass.ceilingDB = nil }
+                                        .controlSize(.mini)
+                                }
+                            }
+                            .help("Max digital ceiling for the bass lane. Raise until the speaker pops, then back off 3 dB. Auto adapts to small Bluetooth speakers.")
+                        }
                     }
                 }
 
@@ -302,6 +343,21 @@ struct CalibrationPanel: View {
 
                     VideoSyncControls()
 
+                    if model.driverInstalled {
+                        Divider()
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Toggle("Hide macOS mic indicator", isOn: $model.hideMicIndicator)
+                                .help("Reads audio from SpeakerSync.driver via a private property instead of an input stream so macOS won't show the orange mic dot during playback. Adds ~20 ms latency.")
+                            if model.hideMicIndicator && !SpeakerSyncDriver.supportsAudioPull {
+                                Text("Re-run ./Scripts/install-driver.sh to update SpeakerSync.driver and activate mic-indicator-free mode.")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+
                     Divider()
 
                     Picker("Clock", selection: Binding(get: { model.clockUID ?? "" }, set: { model.clockUID = $0.isEmpty ? nil : $0 })) {
@@ -326,6 +382,12 @@ struct CalibrationPanel: View {
         case .waitingForPhone, .recording, .analyzing: true
         default: false
         }
+    }
+
+    private var bassLimitLabel: String {
+        if let c = model.bass.ceilingDB { return String(format: "%.0f dBFS", c) }
+        if let a = model.autoBassCeilingDB { return String(format: "Auto %.0f", a) }
+        return "Auto"
     }
 
     @ViewBuilder
@@ -371,15 +433,17 @@ struct CalibrationPanel: View {
         VStack(alignment: .leading, spacing: 6) {
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 4) {
                 GridRow {
-                    Text("Speaker"); Text("Arrives"); Text("Level"); Text("")
+                    Text("Speaker"); Text("Arrives"); Text("Measured"); Text("Trim"); Text("")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 ForEach(model.lastMeasurements) { m in
+                    let trim = model.configs[m.id]?.gainDB ?? 0
                     GridRow {
                         Text(m.name).lineLimit(1)
                         Text(String(format: "+%.1f ms", m.offsetMs)).monospacedDigit()
-                        Text(String(format: "%.1f dB", m.levelDB)).monospacedDigit()
+                        Text(String(format: "%.1f dB", m.levelDB)).monospacedDigit().foregroundStyle(.secondary)
+                        Text(String(format: "%+.1f dB", trim)).monospacedDigit()
                         Image(systemName: m.statusSymbol)
                             .foregroundStyle(!m.ok ? .red : m.driftMsPerSec != nil ? .yellow : .green)
                             .help(m.driftNote ?? String(format: "SNR %.0f dB, spread %.1f ms", m.snrDB, m.jitterMs))
@@ -601,6 +665,20 @@ struct BassAdvancedControls: View {
                 row("Crossover", value: $model.bass.crossoverHz, range: 60...140, step: 5,
                     text: "\(Int(model.bass.crossoverHz)) Hz",
                     help: "Keep ≤95 Hz so sub-bass stays invisible and non-localizable.")
+                HStack(spacing: 8) {
+                    Text("Low cut").font(.callout).frame(width: 74, alignment: .leading)
+                    Slider(value: Binding(
+                        get: { model.effectiveBassSubsonicHz },
+                        set: { model.bass.subsonicHz = $0.rounded() }
+                    ), in: 40...75, step: 1)
+                    Text(model.bass.subsonicHz == nil ? "Auto \(Int(model.autoBassSubsonicHz)) Hz" : "\(Int(model.effectiveBassSubsonicHz)) Hz")
+                        .font(.callout).monospacedDigit().frame(minWidth: 64, alignment: .trailing)
+                    if model.bass.subsonicHz != nil {
+                        Button("Auto") { model.bass.subsonicHz = nil }
+                            .controlSize(.mini)
+                    }
+                }
+                .help("4th-order subsonic filter removes ultra-low frequencies that small passive-radiator speakers can't play without popping (Auto: 58 Hz for small Bluetooth, 42 Hz otherwise).")
                 Toggle("Keep front bass (Sub assist)", isOn: $model.bass.keepFrontBass)
                     .font(.callout)
                     .help("Keeps full-range bass on front speakers while boosting deep non-localizable sub-bass (<crossover) on the bass speaker.")
@@ -613,6 +691,12 @@ struct BassAdvancedControls: View {
                     .font(.callout)
                 Toggle("Subwoofer only (isolated bass)", isOn: $model.bass.subOnly)
                     .font(.callout)
+                Toggle("Invert bass polarity (180°)", isOn: $model.bass.polarityInverted)
+                    .font(.callout)
+                    .help("Flips the bass speaker's polarity by 180° to fix crossover cancellation against mains.")
+                row("Bass phase align", value: $model.bass.phaseDelayMs, range: -6.25...6.25, step: 0.25,
+                    text: String(format: "%+.2f ms", model.bass.phaseDelayMs),
+                    help: "Fine sub-cycle delay for the bass lane relative to mains at the crossover.")
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Text("Bass pop protection").font(.callout)
@@ -900,5 +984,40 @@ struct SurroundCheckView: View {
         .frame(width: 520)
         .onAppear { model.startSurroundCheck() }
         .onDisappear { model.stopSurroundCheck() }
+    }
+}
+
+private struct QRPairingPopover: View {
+    let address: String
+    private static let ciContext = CIContext()
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Text("Scan with iPhone Camera")
+                .font(.headline)
+            if let img = makeQRCode(for: "speakersync://\(address)") {
+                Image(nsImage: img)
+                    .interpolation(.none)
+                    .resizable()
+                    .frame(width: 168, height: 168)
+                    .background(Color.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            Text("speakersync://\(address)")
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
+        .padding(16)
+    }
+
+    private func makeQRCode(for string: String) -> NSImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(string.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        guard let cg = Self.ciContext.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: scaled.extent.width, height: scaled.extent.height))
     }
 }

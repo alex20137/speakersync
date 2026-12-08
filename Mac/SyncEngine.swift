@@ -52,10 +52,41 @@ enum SpeakerSyncDriver {
     static let latencySelector: AudioObjectPropertySelector = 0x7373_6C74 // 'sslt'
     /// Custom property: CFString ("2.0", "5.1", "7.1", "7.1.4").
     static let layoutSelector: AudioObjectPropertySelector = 0x7373_6C79  // 'ssly'
+    /// Custom property: CFPropertyList (CFDataRef header + interleaved Float32) loopback pull.
+    static let audioPullSelector: AudioObjectPropertySelector = 0x7373_6175 // 'ssau'
 
     static var deviceID: AudioObjectID? { CA.device(forUID: uid) }
     static var loopbackDeviceID: AudioObjectID? { CA.device(forUID: loopbackUID) }
     static var isInstalled: Bool { deviceID != nil }
+    static var supportsAudioPull: Bool {
+        guard let dev = deviceID else { return false }
+        var addr = CA.addr(audioPullSelector)
+        return AudioObjectHasProperty(dev, &addr)
+    }
+
+    static func pullAudio(from dev: AudioObjectID) -> (data: Data, frames: Int, channels: Int, outActive: Bool)? {
+        var addr = CA.addr(audioPullSelector)
+        var raw: Unmanaged<CFData>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFData>?>.size)
+        let err = withUnsafeMutablePointer(to: &raw) { ptr in
+            AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, ptr)
+        }
+        guard err == noErr, let retained = raw else { return nil }
+        let data = retained.takeRetainedValue() as Data
+        guard data.count >= 16 else { return nil }
+        let (magic, channels, frames, flags) = data.withUnsafeBytes { buf -> (UInt32, UInt32, UInt32, UInt32) in
+            (
+                buf.loadUnaligned(fromByteOffset: 0, as: UInt32.self),
+                buf.loadUnaligned(fromByteOffset: 4, as: UInt32.self),
+                buf.loadUnaligned(fromByteOffset: 8, as: UInt32.self),
+                buf.loadUnaligned(fromByteOffset: 12, as: UInt32.self)
+            )
+        }
+        guard magic == 0x5353_4155, channels >= 1, channels <= 16 else { return nil }
+        let expectedBytes = 16 + Int(frames) * Int(channels) * MemoryLayout<Float>.size
+        guard data.count >= expectedBytes else { return nil }
+        return (data, Int(frames), Int(channels), (flags & 1) != 0)
+    }
 
     @discardableResult
     static func setOutputLatency(frames: Int) -> Bool {
@@ -209,6 +240,10 @@ final class SyncEngine {
     private var procID: AudioDeviceIOProcID?
     private var surroundDevID = AudioObjectID(kAudioObjectUnknown)
     private var surroundProcID: AudioDeviceIOProcID?
+    private var audioPullTimer: DispatchSourceTimer?
+    private let audioPullQueue = DispatchQueue(label: "com.speakersync.audioPull", qos: .userInteractive)
+    private let audioPullActive = OSAllocatedUnfairLock(initialState: false)
+    private(set) var usingAudioPull = false
     /// Written on the engine queue, read on main: guarded so a read never sees a half-written array.
     private let stateLock = NSLock()
     private var _sampleRate: Double = 48000
@@ -240,6 +275,7 @@ final class SyncEngine {
     /// (device UID, new total output latency in ms).
     var onLatencyChange: ((String, Double) -> Void)?
     private var rateListener: (AudioObjectID, AudioObjectPropertyListenerBlock)?
+    private var surroundRateListener: (AudioObjectID, AudioObjectPropertyListenerBlock)?
     private var latencyListeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
     private var _lastReportedLatencyMs: [String: Double] = [:]
     private var savedHardwareVolumes: [(dev: AudioObjectID, elem: AudioObjectPropertyElement, scalar: Float32)] = []
@@ -249,7 +285,7 @@ final class SyncEngine {
 
     deinit { stop() }
 
-    func start(slots requested: [AudioDeviceInfo], clockUID: String?, capture: Capture) throws {
+    func start(slots requested: [AudioDeviceInfo], clockUID: String?, capture: Capture, hideMicIndicator: Bool = false) throws {
         stop()
         guard !requested.isEmpty else { throw EngineError(message: "Turn on at least one speaker.") }
         let slots = Array(requested.prefix(RenderState.maxSlots))
@@ -435,41 +471,105 @@ final class SyncEngine {
         }
         let _ = surroundStreams
 
-        // Attach surround virtual input device (`SpeakerSync Loopback` / legacy duplex driver / BlackHole)
-        // on its own independent IOProc + lock-free bridge so lip-sync latency never leaks into `agg`.
-        let captureDev = surroundUID.flatMap { uid -> AudioObjectID? in
-            if uid == SpeakerSyncDriver.uid {
-                return SpeakerSyncDriver.loopbackDeviceID ?? CA.device(forUID: uid)
-            }
-            return CA.device(forUID: uid)
-        }
-        if let sdev = captureDev {
-            CA.setNominalRate(sdev, rate)
+        // Attach surround virtual input device (`SpeakerSync Loopback` / legacy duplex driver / BlackHole):
+        // either via the `'ssau'` custom property (no CoreAudio input stream -> hides the macOS orange
+        // mic dot during playback) or via its own independent IOProc + lock-free bridge.
+        var monitoredSurroundRateDev: AudioObjectID?
+        if surroundUID == SpeakerSyncDriver.uid && hideMicIndicator && SpeakerSyncDriver.supportsAudioPull,
+           let dev = SpeakerSyncDriver.deviceID {
+            CA.setNominalRate(dev, rate)
+            monitoredSurroundRateDev = dev
+            rs.surroundBridgeTargetFill = 2048
             rs.resetSurroundBridge()
             rs.useSurroundBridge = true
-            var spid: AudioDeviceIOProcID?
-            let sErr = AudioDeviceCreateIOProcID(sdev, surroundInputIOProc, Unmanaged.passUnretained(rs).toOpaque(), &spid)
-            guard sErr == noErr, let spid else {
-                stop()
-                throw EngineError(message: "Couldn't attach surround input (error \(sErr)).")
+            usingAudioPull = true
+
+            audioPullActive.withLock { $0 = true }
+            let timer = DispatchSource.makeTimerSource(flags: .strict, queue: audioPullQueue)
+            var lastSilenceHostTime = mach_continuous_time()
+            var lastActiveAudioHostTime = mach_continuous_time()
+            var silenceFracFrames = 0.0
+            var tb = mach_timebase_info_data_t()
+            mach_timebase_info(&tb)
+            let ticksToSeconds = tb.denom > 0 ? Double(tb.numer) / (Double(tb.denom) * 1.0e9) : 1.0e-9
+
+            func pushElapsedSilence(_ now: UInt64, channels: Int) {
+                let dt = min(0.05, max(0.0, Double(now &- lastSilenceHostTime) * ticksToSeconds))
+                lastSilenceHostTime = now
+                silenceFracFrames += dt * self.sampleRate
+                let whole = Int(silenceFracFrames)
+                if whole > 0 {
+                    silenceFracFrames -= Double(whole)
+                    rs.pushSurroundSilence(frames: whole, channels: channels)
+                }
             }
-            surroundDevID = sdev
-            surroundProcID = spid
-            let sOut = CA.ids(sdev, CA.addr(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput)).count
-            if sOut > 0 {
-                Self.setStreamUsage(sdev, spid, scope: kAudioObjectPropertyScopeOutput, [Bool](repeating: false, count: sOut))
+
+            timer.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .milliseconds(1))
+            timer.setEventHandler { [weak self, rs] in
+                guard let self, self.audioPullActive.withLock({ $0 }) else { return }
+                let now = mach_continuous_time()
+                guard let pulled = SpeakerSyncDriver.pullAudio(from: dev) else {
+                    pushElapsedSilence(now, channels: RenderState.maxInputChannels)
+                    return
+                }
+                if pulled.outActive {
+                    if pulled.frames > 0 {
+                        lastActiveAudioHostTime = now
+                        lastSilenceHostTime = now
+                        silenceFracFrames = 0
+                        pulled.data.withUnsafeBytes { rawBuf in
+                            guard let base = rawBuf.baseAddress else { return }
+                            let floatPtr = base.advanced(by: 16).assumingMemoryBound(to: Float.self)
+                            rs.pushSurroundInterleaved(floatPtr, frames: pulled.frames, channels: pulled.channels)
+                        }
+                    } else if Double(now &- lastActiveAudioHostTime) * ticksToSeconds > 0.035 {
+                        // Producer stopped producing for >35 ms while active IO is claimed: feed silence cleanly.
+                        pushElapsedSilence(now, channels: pulled.channels)
+                    }
+                } else {
+                    pushElapsedSilence(now, channels: pulled.channels)
+                }
             }
-            let sIn = CA.ids(sdev, CA.addr(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput)).count
-            if sIn > 0 {
-                Self.setStreamUsage(sdev, spid, scope: kAudioObjectPropertyScopeInput, [Bool](repeating: true, count: sIn))
-            }
-            let sStartErr = AudioDeviceStart(sdev, spid)
-            guard sStartErr == noErr else {
-                stop()
-                throw EngineError(message: "Couldn't start surround input (error \(sStartErr)).")
-            }
+            audioPullTimer = timer
+            timer.resume()
         } else {
-            rs.useSurroundBridge = false
+            rs.surroundBridgeTargetFill = RenderState.mcBridgeTargetFill
+            usingAudioPull = false
+            let captureDev = surroundUID.flatMap { uid -> AudioObjectID? in
+                if uid == SpeakerSyncDriver.uid {
+                    return SpeakerSyncDriver.loopbackDeviceID ?? CA.device(forUID: uid)
+                }
+                return CA.device(forUID: uid)
+            }
+            if let sdev = captureDev {
+                CA.setNominalRate(sdev, rate)
+                monitoredSurroundRateDev = sdev
+                rs.resetSurroundBridge()
+                rs.useSurroundBridge = true
+                var spid: AudioDeviceIOProcID?
+                let sErr = AudioDeviceCreateIOProcID(sdev, surroundInputIOProc, Unmanaged.passUnretained(rs).toOpaque(), &spid)
+                guard sErr == noErr, let spid else {
+                    stop()
+                    throw EngineError(message: "Couldn't attach surround input (error \(sErr)).")
+                }
+                surroundDevID = sdev
+                surroundProcID = spid
+                let sOut = CA.ids(sdev, CA.addr(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput)).count
+                if sOut > 0 {
+                    Self.setStreamUsage(sdev, spid, scope: kAudioObjectPropertyScopeOutput, [Bool](repeating: false, count: sOut))
+                }
+                let sIn = CA.ids(sdev, CA.addr(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput)).count
+                if sIn > 0 {
+                    Self.setStreamUsage(sdev, spid, scope: kAudioObjectPropertyScopeInput, [Bool](repeating: true, count: sIn))
+                }
+                let sStartErr = AudioDeviceStart(sdev, spid)
+                guard sStartErr == noErr else {
+                    stop()
+                    throw EngineError(message: "Couldn't start surround input (error \(sStartErr)).")
+                }
+            } else {
+                rs.useSurroundBridge = false
+            }
         }
 
         let hasBluetooth = slots.contains(where: \.isBluetooth)
@@ -488,6 +588,9 @@ final class SyncEngine {
         maximizeHardwareVolumes(slots)
         let startErr = AudioDeviceStart(agg, pid)
         ioBufferFrames = Int(CA.value(agg, CA.addr(kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeOutput), UInt32(512)))
+        if rs.useSurroundBridge {
+            rs.surroundBridgeTargetFill = max(rs.surroundBridgeTargetFill, ioBufferFrames + max(1024, ioBufferFrames))
+        }
         Self.log.notice("""
             start: clock \(clock.name, privacy: .public), rate \(self.sampleRate), subs \(active.count)/\(expectedSubs), \
             buffers \(b), tap \(tapUUID != nil), io \(self.ioBufferFrames), err \(startErr)
@@ -514,6 +617,9 @@ final class SyncEngine {
         Self.log.notice("aggregate output latency (real subs): \(self.aggregateOutputLatencyMs, format: .fixed(precision: 1)) ms (\(maxSubFrames) frames)")
         logSubdeviceDiagnostics(slots)
         installClockRateListener(clockID: clock.objectID)
+        if let sRateDev = monitoredSurroundRateDev {
+            installSurroundRateListener(deviceID: sRateDev)
+        }
         installBluetoothLatencyListeners(slots)
         if let hfpTrap = Self.defaultInputIsBluetoothOutput(slots.map(\.uid)) {
             Self.log.warning("default input device is active Bluetooth output \(hfpTrap, privacy: .public) (HFP mic trap risk)")
@@ -529,17 +635,33 @@ final class SyncEngine {
             AudioObjectRemovePropertyListenerBlock(dev, &a, .main, block)
             rateListener = nil
         }
+        if let (dev, block) = surroundRateListener {
+            var a = CA.addr(kAudioDevicePropertyNominalSampleRate)
+            AudioObjectRemovePropertyListenerBlock(dev, &a, .main, block)
+            surroundRateListener = nil
+        }
         for (obj, var addr, block) in latencyListeners {
             AudioObjectRemovePropertyListenerBlock(obj, &addr, .main, block)
         }
         latencyListeners.removeAll()
         stateLock.withLock { _lastReportedLatencyMs.removeAll() }
+        audioPullActive.withLock { $0 = false }
+        if let t = audioPullTimer {
+            t.cancel()
+            audioPullTimer = nil
+        }
+        audioPullQueue.sync {}
+        usingAudioPull = false
+        rs.surroundBridgeTargetFill = RenderState.mcBridgeTargetFill
         if let sp = surroundProcID, surroundDevID != AudioObjectID(kAudioObjectUnknown) {
             AudioDeviceStop(surroundDevID, sp)
             AudioDeviceDestroyIOProcID(surroundDevID, sp)
         }
         surroundProcID = nil
         surroundDevID = AudioObjectID(kAudioObjectUnknown)
+        if rs.mcBridgeUnderruns > 0 || rs.mcBridgeOverruns > 0 {
+            Self.log.notice("surround bridge underruns=\(self.rs.mcBridgeUnderruns) overruns=\(self.rs.mcBridgeOverruns)")
+        }
         rs.useSurroundBridge = false
         if let p = procID {
             AudioDeviceStop(aggregateID, p)
@@ -602,10 +724,14 @@ final class SyncEngine {
     /// Returns false (and plays nothing) if a planned speaker isn't in the running engine: dropping
     /// it would shift every later chirp and sweep one slot early while the analyzer expects the plan.
     @discardableResult
-    func startCalibration(_ plan: CalibrationPlan) -> Bool {
+    func startCalibration(_ plan: CalibrationPlan, slotGainDB: [String: Double] = [:]) -> Bool {
         let order = plan.slotIDs.compactMap { id in slots.firstIndex { $0.uid == id } }
         guard order.count == plan.slotIDs.count else { return false }
-        rs.startCalibration(slotOrder: order, plan: plan, leadFrames: Int(plan.preroll * sampleRate))
+        var bySlot: [Int: Double] = [:]
+        for (id, slotIdx) in zip(plan.slotIDs, order) {
+            if let db = slotGainDB[id] { bySlot[slotIdx] = db }
+        }
+        rs.startCalibration(slotOrder: order, plan: plan, leadFrames: Int(plan.preroll * sampleRate), slotGainDB: bySlot)
         return true
     }
 
@@ -624,6 +750,22 @@ final class SyncEngine {
         }
         if AudioObjectAddPropertyListenerBlock(clockID, &rateAddr, .main, listener) == noErr {
             rateListener = (clockID, listener)
+        }
+    }
+
+    private func installSurroundRateListener(deviceID devID: AudioObjectID) {
+        var rateAddr = CA.addr(kAudioDevicePropertyNominalSampleRate)
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            let targetRate = self.sampleRate
+            let curRate = CA.nominalRate(devID)
+            if curRate > 0 && targetRate > 0 && abs(curRate - targetRate) > 1 {
+                Self.log.notice("surround device rate shifted (\(curRate) Hz) -> restoring \(targetRate) Hz")
+                CA.setNominalRate(devID, targetRate)
+            }
+        }
+        if AudioObjectAddPropertyListenerBlock(devID, &rateAddr, .main, listener) == noErr {
+            surroundRateListener = (devID, listener)
         }
     }
 

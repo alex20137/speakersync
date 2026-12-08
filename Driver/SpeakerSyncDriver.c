@@ -15,6 +15,7 @@
  *     into SpeakerSync's DSP engine.
  */
 
+#include <CoreAudio/AudioHardware.h>
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreAudioTypes/CoreAudioTypes.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -57,7 +58,8 @@
 // Custom properties marshaled across coreaudiod sandbox via kAudioObjectPropertyCustomPropertyInfoList
 enum {
     kSpeakerSyncPropertyOutputLatency = 'sslt', // CFPropertyList (CFNumber SInt32 frames)
-    kSpeakerSyncPropertyChannelLayout = 'ssly'  // CFString ("2.0", "5.1", "7.1", "7.1.4")
+    kSpeakerSyncPropertyChannelLayout = 'ssly', // CFString ("2.0", "5.1", "7.1", "7.1.4")
+    kSpeakerSyncPropertyAudioPull     = 'ssau'  // CFPropertyList (CFDataRef header + interleaved Float32)
 };
 
 enum {
@@ -117,6 +119,20 @@ static mach_timebase_info_data_t gTimebase = { 0, 0 };
 static Float32*                  gRingBuffer = NULL;
 static _Atomic uint64_t          gLastWriteStart = 0;
 static _Atomic uint64_t          gLastWriteEnd = 0;
+static _Atomic uint32_t          gOutIOActive = 0;
+static _Atomic uint64_t          gPullReadPos = 0;
+
+enum {
+    kAudioPullMagic     = 0x53534155U, // 'SSAU'
+    kMaxAudioPullFrames = 4096U
+};
+
+typedef struct {
+    uint32_t magic;
+    uint32_t channels;
+    uint32_t frames;
+    uint32_t flags; // bit 0: output IO active
+} SpeakerSyncPullHeader;
 
 // MARK: - Helpers
 
@@ -668,10 +684,12 @@ static Boolean Device_HasProperty(const AudioObjectPropertyAddress* addr) {
         case kAudioDevicePropertyPreferredChannelsForStereo:
         case kAudioDevicePropertyPreferredChannelLayout:
         case kAudioDevicePropertyZeroTimeStampPeriod:
+        case kAudioDevicePropertyBufferFrameSizeRange:
         case kAudioDevicePropertyClockAlgorithm:
         case kAudioDevicePropertyClockIsStable:
         case kSpeakerSyncPropertyOutputLatency:
         case kSpeakerSyncPropertyChannelLayout:
+        case kSpeakerSyncPropertyAudioPull:
             return true;
         default:
             return false;
@@ -710,10 +728,11 @@ static OSStatus Device_GetPropertyDataSize(const AudioObjectPropertyAddress* add
             *outSize = sizeof(CFStringRef);
             return kAudioHardwareNoError;
         case kSpeakerSyncPropertyOutputLatency:
+        case kSpeakerSyncPropertyAudioPull:
             *outSize = sizeof(CFPropertyListRef);
             return kAudioHardwareNoError;
         case kAudioObjectPropertyCustomPropertyInfoList:
-            *outSize = 2 * sizeof(AudioServerPlugInCustomPropertyInfo);
+            *outSize = 3 * sizeof(AudioServerPlugInCustomPropertyInfo);
             return kAudioHardwareNoError;
         case kAudioObjectPropertyOwnedObjects:
             if (addr->mScope == kAudioObjectPropertyScopeInput) {
@@ -752,6 +771,9 @@ static OSStatus Device_GetPropertyDataSize(const AudioObjectPropertyAddress* add
             return kAudioHardwareNoError;
         case kAudioDevicePropertyNominalSampleRate:
             *outSize = sizeof(Float64);
+            return kAudioHardwareNoError;
+        case kAudioDevicePropertyBufferFrameSizeRange:
+            *outSize = sizeof(AudioValueRange);
             return kAudioHardwareNoError;
         case kAudioDevicePropertyAvailableNominalSampleRates:
             *outSize = 2 * sizeof(AudioValueRange);
@@ -806,7 +828,7 @@ static OSStatus Device_GetPropertyData(const AudioObjectPropertyAddress* addr,
             *outDataSize = sizeof(CFStringRef);
             return kAudioHardwareNoError;
         case kAudioObjectPropertyCustomPropertyInfoList: {
-            UInt32 need = 2 * sizeof(AudioServerPlugInCustomPropertyInfo);
+            UInt32 need = 3 * sizeof(AudioServerPlugInCustomPropertyInfo);
             if (inDataSize < need) return kAudioHardwareBadPropertySizeError;
             AudioServerPlugInCustomPropertyInfo* info = (AudioServerPlugInCustomPropertyInfo*)outData;
             info[0].mSelector          = kSpeakerSyncPropertyOutputLatency;
@@ -815,6 +837,9 @@ static OSStatus Device_GetPropertyData(const AudioObjectPropertyAddress* addr,
             info[1].mSelector          = kSpeakerSyncPropertyChannelLayout;
             info[1].mPropertyDataType  = kAudioServerPlugInCustomPropertyDataTypeCFString;
             info[1].mQualifierDataType = kAudioServerPlugInCustomPropertyDataTypeNone;
+            info[2].mSelector          = kSpeakerSyncPropertyAudioPull;
+            info[2].mPropertyDataType  = kAudioServerPlugInCustomPropertyDataTypeCFPropertyList;
+            info[2].mQualifierDataType = kAudioServerPlugInCustomPropertyDataTypeNone;
             *outDataSize = need;
             return kAudioHardwareNoError;
         }
@@ -929,6 +954,14 @@ static OSStatus Device_GetPropertyData(const AudioObjectPropertyAddress* addr,
             *outDataSize = need;
             return kAudioHardwareNoError;
         }
+        case kAudioDevicePropertyBufferFrameSizeRange: {
+            if (inDataSize < sizeof(AudioValueRange)) return kAudioHardwareBadPropertySizeError;
+            AudioValueRange* r = (AudioValueRange*)outData;
+            r->mMinimum = 64.0;
+            r->mMaximum = 1024.0;
+            *outDataSize = sizeof(AudioValueRange);
+            return kAudioHardwareNoError;
+        }
         case kAudioDevicePropertyPreferredChannelsForStereo: {
             if (inDataSize < 2 * sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
             UInt32* ch = (UInt32*)outData;
@@ -973,6 +1006,49 @@ static OSStatus Device_GetPropertyData(const AudioObjectPropertyAddress* addr,
             pthread_mutex_unlock(&gStateMutex);
             *(CFStringRef*)outData = CFRetain(LayoutModeToString(mode));
             *outDataSize = sizeof(CFStringRef);
+            return kAudioHardwareNoError;
+        }
+        case kSpeakerSyncPropertyAudioPull: {
+            if (inDataSize < sizeof(CFPropertyListRef)) return kAudioHardwareBadPropertySizeError;
+            uint32_t active = atomic_load_explicit(&gOutIOActive, memory_order_acquire);
+            uint64_t writeEnd = atomic_load_explicit(&gLastWriteEnd, memory_order_acquire);
+            uint64_t readPos = 0;
+            UInt32 toCopy = 0;
+            if (active && gRingBuffer && writeEnd > 0) {
+                readPos = atomic_load_explicit(&gPullReadPos, memory_order_relaxed);
+                if (readPos == 0 || readPos > writeEnd ||
+                    (writeEnd - readPos) > (uint64_t)kMaxAudioPullFrames) {
+                    readPos = (writeEnd > 512ULL) ? (writeEnd - 512ULL) : 0ULL;
+                }
+                uint64_t avail = writeEnd - readPos;
+                toCopy = (avail > (uint64_t)kMaxAudioPullFrames) ? kMaxAudioPullFrames : (UInt32)avail;
+            }
+            const size_t frameBytes = (size_t)kNumChannels * sizeof(Float32);
+            const size_t totalBytes = sizeof(SpeakerSyncPullHeader) + (size_t)toCopy * frameBytes;
+            CFMutableDataRef data = CFDataCreateMutable(NULL, (CFIndex)totalBytes);
+            if (!data) return kAudioHardwareUnspecifiedError;
+            CFDataSetLength(data, (CFIndex)totalBytes);
+            UInt8* outBytes = CFDataGetMutableBytePtr(data);
+            SpeakerSyncPullHeader hdr;
+            hdr.magic    = kAudioPullMagic;
+            hdr.channels = kNumChannels;
+            hdr.frames   = toCopy;
+            hdr.flags    = active ? 1U : 0U;
+            memcpy(outBytes, &hdr, sizeof(hdr));
+            if (toCopy > 0) {
+                UInt32 ringOffset = (UInt32)(readPos & kRingBufferMask);
+                UInt32 first = kRingBufferFrames - ringOffset;
+                if (first > toCopy) first = toCopy;
+                UInt32 second = toCopy - first;
+                Float32* dst = (Float32*)(outBytes + sizeof(hdr));
+                memcpy(dst, gRingBuffer + (size_t)ringOffset * kNumChannels, (size_t)first * frameBytes);
+                if (second > 0) {
+                    memcpy(dst + (size_t)first * kNumChannels, gRingBuffer, (size_t)second * frameBytes);
+                }
+                atomic_store_explicit(&gPullReadPos, readPos + (uint64_t)toCopy, memory_order_relaxed);
+            }
+            *(CFPropertyListRef*)outData = data;
+            *outDataSize = sizeof(CFPropertyListRef);
             return kAudioHardwareNoError;
         }
         default:
@@ -1092,6 +1168,7 @@ static Boolean LoopbackDevice_HasProperty(const AudioObjectPropertyAddress* addr
         case kAudioDevicePropertyPreferredChannelsForStereo:
         case kAudioDevicePropertyPreferredChannelLayout:
         case kAudioDevicePropertyZeroTimeStampPeriod:
+        case kAudioDevicePropertyBufferFrameSizeRange:
         case kAudioDevicePropertyClockAlgorithm:
         case kAudioDevicePropertyClockIsStable:
             return true;
@@ -1713,9 +1790,11 @@ static OSStatus SpeakerSync_StartIO(AudioServerPlugInDriverRef inDriver,
         }
         atomic_store_explicit(&gLastWriteStart, 0, memory_order_relaxed);
         atomic_store_explicit(&gLastWriteEnd, 0, memory_order_release);
+        atomic_store_explicit(&gPullReadPos, 0, memory_order_relaxed);
     }
     if (inDeviceObjectID == kObjectID_Device) {
         gOutIOClientCount += 1;
+        atomic_store_explicit(&gOutIOActive, 1U, memory_order_release);
     } else {
         gInIOClientCount += 1;
     }
@@ -1734,7 +1813,9 @@ static OSStatus SpeakerSync_StopIO(AudioServerPlugInDriverRef inDriver,
         if (gOutIOClientCount > 0) {
             gOutIOClientCount -= 1;
             if (gOutIOClientCount == 0) {
+                atomic_store_explicit(&gOutIOActive, 0U, memory_order_release);
                 atomic_store_explicit(&gLastWriteEnd, 0, memory_order_release);
+                atomic_store_explicit(&gPullReadPos, 0, memory_order_relaxed);
             }
         }
     } else {
@@ -1817,6 +1898,23 @@ static OSStatus SpeakerSync_DoIOOperation(AudioServerPlugInDriverRef inDriver,
         if (inIOCycleInfo->mOutputTime.mSampleTime < 0.0) return kAudioHardwareNoError;
         // Telemetry-only volume/mute: copy bit-perfect Float32 into the ring buffer without scaling.
         uint64_t outStart = (uint64_t)inIOCycleInfo->mOutputTime.mSampleTime;
+        uint64_t prevEnd = atomic_load_explicit(&gLastWriteEnd, memory_order_relaxed);
+        if (prevEnd > 0 && outStart > prevEnd) {
+            uint64_t gap = outStart - prevEnd;
+            if (gap >= (uint64_t)kRingBufferFrames) {
+                memset(gRingBuffer, 0, (size_t)kRingBufferFrames * frameBytes);
+            } else {
+                UInt32 gapFrames = (UInt32)gap;
+                UInt32 gapOffset = (UInt32)(prevEnd & kRingBufferMask);
+                UInt32 gFirst = kRingBufferFrames - gapOffset;
+                if (gFirst > gapFrames) gFirst = gapFrames;
+                UInt32 gSecond = gapFrames - gFirst;
+                memset(gRingBuffer + (size_t)gapOffset * kNumChannels, 0, (size_t)gFirst * frameBytes);
+                if (gSecond > 0) {
+                    memset(gRingBuffer, 0, (size_t)gSecond * frameBytes);
+                }
+            }
+        }
         UInt32 ringOffset = (UInt32)(outStart & kRingBufferMask);
         UInt32 first = kRingBufferFrames - ringOffset;
         if (first > frames) first = frames;

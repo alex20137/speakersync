@@ -29,16 +29,17 @@ final class RemoteServer {
             l.service = NWListener.Service(name: Host.current().localizedName ?? "Mac", type: ServiceInfo.bonjourType)
             l.newConnectionHandler = { [weak self] c in self?.accept(c) }
             l.stateUpdateHandler = { [weak self] state in
+                guard let self, self.listener === l else { return }
                 switch state {
                 case .ready:
                     if let p = l.port?.rawValue {
-                        self?.listeningPort = p
-                        self?.onListeningPortChanged?(p)
+                        self.listeningPort = p
+                        self.onListeningPortChanged?(p)
                     }
                 case .failed(let error):
                     print("SpeakerSync: listener failed: \(error), retrying")
-                    self?.listener?.cancel()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self?.start() }
+                    self.listener?.cancel()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.start() }
                 default:
                     break
                 }

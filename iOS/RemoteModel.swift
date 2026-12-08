@@ -41,6 +41,7 @@ final class RemoteModel: ObservableObject {
     @Published var banner: String?
     @Published var browseError: String?
     @Published var localNetworkDenied = false
+    @Published var reconnecting = false
     /// Whether the calibration in progress is a full one (not a quick check): only a full one
     /// leads straight on to finding the speaker positions.
     private(set) var calibIsFull = false
@@ -50,6 +51,10 @@ final class RemoteModel: ObservableObject {
     private var browser: NWBrowser?
     private var conn: LineConnection<ServerMessage>?
     private var connectTimeoutWorkItem: DispatchWorkItem?
+    private var reconnectWorkItem: DispatchWorkItem?
+    private var reconnectAttempt = 0
+    private var userDisconnected = false
+    private var lastTarget: (id: String, endpoint: NWEndpoint, saveLastMac: Bool)?
     private var recorder: MicRecorder?
     private var wantsMeters = true
     private var directionOrientation: AVAudioSession.StereoOrientation?
@@ -118,6 +123,7 @@ final class RemoteModel: ObservableObject {
     }
 
     func connect(_ mac: FoundMac) {
+        userDisconnected = false
         connectEndpoint(id: mac.id, endpoint: mac.endpoint, saveLastMac: true)
     }
 
@@ -141,15 +147,44 @@ final class RemoteModel: ObservableObject {
             banner = "Enter a valid Mac IP address (e.g. 10.20.72.78)."
             return
         }
+        userDisconnected = false
         lastManualHost = trimmed
         let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
         connectEndpoint(id: "\(host):\(port)", endpoint: endpoint, saveLastMac: false)
     }
 
-    private func connectEndpoint(id: String, endpoint: NWEndpoint, saveLastMac: Bool) {
+    func handleOpenURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "speakersync", let host = url.host, !host.isEmpty else { return }
+        let addr = url.port.map { "\(host):\($0)" } ?? host
+        connectManual(address: addr)
+    }
+
+    func handleForeground() {
+        guard !userDisconnected else { return }
+        if reconnecting {
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+            reconnectAttempt = 0
+            attemptReconnectNow()
+        } else if conn == nil && connectingTo == nil {
+            restartBrowsing()
+            if let last = lastMac, let mac = found.first(where: { $0.id == last }) {
+                connect(mac)
+            } else if let host = lastManualHost, !host.isEmpty, connectedName == nil, lastTarget != nil {
+                connectManual(address: host)
+            }
+        }
+    }
+
+    private func connectEndpoint(id: String, endpoint: NWEndpoint, saveLastMac: Bool, isReconnect: Bool = false) {
         connectTimeoutWorkItem?.cancel()
         connectTimeoutWorkItem = nil
-        conn?.cancel()
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        let oldConn = conn
+        conn = nil
+        oldConn?.cancel()
+        lastTarget = (id, endpoint, saveLastMac)
         let params = NWParameters.tcp
         params.includePeerToPeer = true
         let lc = LineConnection<ServerMessage>(NWConnection(to: endpoint, using: params))
@@ -160,6 +195,10 @@ final class RemoteModel: ObservableObject {
             case .ready:
                 self.connectTimeoutWorkItem?.cancel()
                 self.connectTimeoutWorkItem = nil
+                self.reconnectWorkItem?.cancel()
+                self.reconnectWorkItem = nil
+                self.reconnectAttempt = 0
+                self.reconnecting = false
                 self.localNetworkDenied = false
                 self.connectedName = id
                 self.connectingTo = nil
@@ -171,12 +210,21 @@ final class RemoteModel: ObservableObject {
             case .failed(let e):
                 self.connectTimeoutWorkItem?.cancel()
                 self.connectTimeoutWorkItem = nil
-                self.banner = "Connection lost: \(e.localizedDescription)"
-                self.reset()
+                if (self.state != nil || isReconnect), !self.userDisconnected {
+                    self.conn = nil
+                    self.connectingTo = nil
+                    lc.cancel()
+                    self.scheduleReconnect()
+                } else {
+                    self.banner = "Connection lost: \(e.localizedDescription)"
+                    self.reset()
+                }
             case .cancelled:
                 self.connectTimeoutWorkItem?.cancel()
                 self.connectTimeoutWorkItem = nil
-                self.reset()
+                if !self.reconnecting {
+                    self.reset()
+                }
             case .waiting(let e):
                 if Self.isLocalNetworkPolicyDenied(e) {
                     self.localNetworkDenied = true
@@ -187,16 +235,55 @@ final class RemoteModel: ObservableObject {
             }
         }
         conn = lc
-        connectingTo = id
+        if !isReconnect {
+            connectingTo = id
+        }
         let timeout = DispatchWorkItem { [weak self, weak lc] in
-            guard let self, let lc, self.conn === lc, self.connectingTo == id else { return }
+            guard let self, let lc, self.conn === lc else { return }
+            self.conn = nil
             lc.cancel()
-            self.reset()
-            self.banner = "Couldn't reach Mac at \(id). Check Wi-Fi and Local Network permission."
+            if (self.state != nil || isReconnect), !self.userDisconnected {
+                self.connectingTo = nil
+                self.scheduleReconnect()
+            } else {
+                self.reset()
+                self.banner = "Couldn't reach Mac at \(id). Check Wi-Fi and Local Network permission."
+            }
         }
         connectTimeoutWorkItem = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (isReconnect ? 5 : 10), execute: timeout)
         lc.start()
+    }
+
+    private func scheduleReconnect() {
+        guard !userDisconnected, lastTarget != nil || lastManualHost != nil else {
+            reconnecting = false
+            reset()
+            return
+        }
+        reconnecting = true
+        let delays: [Double] = [1.0, 2.0, 4.0, 6.0, 8.0]
+        let delay = delays[min(reconnectAttempt, delays.count - 1)]
+        reconnectAttempt += 1
+        reconnectWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.attemptReconnectNow()
+        }
+        reconnectWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func attemptReconnectNow() {
+        guard !userDisconnected else { return }
+        if let target = lastTarget {
+            if let liveMac = found.first(where: { $0.id == target.id }) {
+                connectEndpoint(id: liveMac.id, endpoint: liveMac.endpoint, saveLastMac: target.saveLastMac, isReconnect: true)
+            } else {
+                connectEndpoint(id: target.id, endpoint: target.endpoint, saveLastMac: target.saveLastMac, isReconnect: true)
+            }
+        } else if let host = lastManualHost, !host.isEmpty {
+            connectManual(address: host)
+        }
     }
 
     private static func isLocalNetworkPolicyDenied(_ error: NWError) -> Bool {
@@ -206,7 +293,12 @@ final class RemoteModel: ObservableObject {
     }
 
     func disconnect() {
+        userDisconnected = true
         lastMac = nil
+        lastTarget = nil
+        reconnecting = false
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
         conn?.cancel()
         reset()
     }
@@ -214,11 +306,19 @@ final class RemoteModel: ObservableObject {
     private func reset() {
         connectTimeoutWorkItem?.cancel()
         connectTimeoutWorkItem = nil
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        reconnecting = false
         conn = nil
         connectedName = nil
         connectingTo = nil
         state = nil
         meters.snapshot = nil
+        if let rec = recorder {
+            _ = rec.stop()
+            recorder = nil
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
         if calib.busy { calib = .idle }
     }
 
@@ -265,8 +365,20 @@ final class RemoteModel: ObservableObject {
     // MARK: Calibration
 
     func calibrate(verify: Bool) {
+        requestPhoneCalibration(isFull: !verify, message: .startCalibration(verify: verify))
+    }
+
+    func quickSync() {
+        requestPhoneCalibration(isFull: false, message: .quickResync)
+    }
+
+    func addSeat() {
+        requestPhoneCalibration(isFull: false, message: .startAddSeatCalibration)
+    }
+
+    private func requestPhoneCalibration(isFull: Bool, message: ClientMessage) {
         guard !calib.busy, directionDone == nil else { return }
-        calibIsFull = !verify
+        calibIsFull = isFull
         MicRecorder.requestPermission { [weak self] ok in
             guard let self else { return }
             guard ok else {
@@ -275,7 +387,7 @@ final class RemoteModel: ObservableObject {
             }
             guard !self.calib.busy, self.directionDone == nil else { return }
             self.calib = .requesting
-            self.send(.startCalibration(verify: verify))
+            self.send(message)
             DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
                 if self?.calib == .requesting { self?.calib = .failed("The Mac didn't respond. Is SpeakerSync playing there?") }
             }
@@ -364,7 +476,7 @@ final class RemoteModel: ObservableObject {
         calib = .recording(start: Date(), duration: plan.recordDuration)
         UIApplication.shared.isIdleTimerDisabled = true
         DispatchQueue.main.asyncAfter(deadline: .now() + plan.recordDuration + 0.3) { [weak self] in
-            guard let self else { return }
+            guard let self, self.recorder === rec else { return }
             let samples = rec.stop()
             self.recorder = nil
             UIApplication.shared.isIdleTimerDisabled = false
@@ -383,6 +495,9 @@ final class RemoteModel: ObservableObject {
                         }
                         if k < full.fineResponsesDB.count {
                             enriched.measurements[k].fineResponseDB = full.fineResponsesDB[k]
+                        }
+                        if k < full.lowComplexResponses.count {
+                            enriched.measurements[k].lowComplex = full.lowComplexResponses[k]
                         }
                         if k < full.impulses.count, let imp = full.impulses[k], imp.valid {
                             enriched.measurements[k].impulseEnvelope = CalibrationAnalyzer.analyzeImpulseEnvelope(

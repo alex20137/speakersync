@@ -514,7 +514,7 @@ struct UpmixLayout {
             if abs(az[v]) >= 165 {
                 pBack += rg2 * (1 - rho) * (backGate * 1.8) * (backGate * 1.8) * lpFrac
             } else {
-                pBal += rg2 * 1.15 * 1.15 * lr(0.64, -0.36) * hpFrac
+                pBal += rg2 * 0.85 * 0.85 * lr(0.61, -0.39) * hpFrac
                 pMus += rg2 * lr(0.75, -0.25) * hpFrac
                 pCin += rg2 * 1.2 * 1.2 * lr(0.54, -0.46) * lpFrac
             }
@@ -552,7 +552,7 @@ final class RenderState {
         case tap = 0, file = 1, noise = 2, silence = 3, orbit = 4, multichannel = 5, channelWalk = 6
     }
     static let maxInputChannels = 16
-    static let mcBridgeCap = 8192
+    static let mcBridgeCap = 16384
     static let mcBridgeMask = mcBridgeCap - 1
     static let mcBridgeTargetFill = 1024
 
@@ -702,7 +702,25 @@ final class RenderState {
     private let bmSubState = UnsafeMutablePointer<Double>.allocate(capacity: 4)
     private let bmLFELPState = UnsafeMutablePointer<Double>.allocate(capacity: 4)
     private var bmCompEnv: Float = 0
-    private var bmSubPeak: Float = 0
+    private var bmSlowEnv: Float = 0
+    private var bmHoldRem: Int32 = 0
+    private var bmExcLP: Float = 0
+    private var bmLevelCur: Float = 1
+    private var bmPolarityCur: Float = 1
+    // True 5 ms (L = limiterLookaheadFrames) O(1) lookahead bass excursion limiter buffers (RT-safe, zero-alloc).
+    private let bmSlotBuf = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxFrames)
+    private let bmPredBuf = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxFrames)
+    private let bmOutBuf = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxFrames)
+    private let bmDelay = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.limCap)
+    private let bmDequeIdx = UnsafeMutablePointer<Int64>.allocate(capacity: RenderState.limCap)
+    private let bmDequeVal = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.limCap)
+    private let bmBoxRing = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.limCap)
+    private var bmDequeHead: Int32 = 0
+    private var bmDequeTail: Int32 = 0
+    private var bmBoxPos: Int32 = 0
+    private var bmBoxSum: Double = 240
+    private var bmSlotReady = false
+    private var bmSlotIdx: Int32 = -1
     /// The mono deep-bass lane, on the same time base as the virtual speaker rings.
     private let lowRing = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.ringSize)
     /// Front-only psychoacoustic virtual bass (MaxxBass 65–160 Hz harmonics), same time base as vring.
@@ -748,11 +766,18 @@ final class RenderState {
     private var bmPendingSubOnly = false, bmPendingSteep = true, bmPendingKeepFront = true
     private var bmPendingVB: Float = 0.35
     private var bmPendingProtection: Int32 = 2
+    private var bmPendingPolarity: Float = 1
+    private var bmPendingPhaseDelayFrames: Int32 = 0
+    private var bmPendingCeilingLin: Float = 0
     private var bmOn = false
     private var bmSteep = true
     private var bmKeepFront = true
     private var bmVirtualBass: Float = 0.35
     private var bmProtection: Int32 = 2
+    private var bmPolarity: Float = 1
+    private var bmPhaseDelayFrames: Int32 = 0
+    private var bmPhaseDelayCur: Int32 = 0
+    private var bmCeilingLin: Float = 0
     /// Slot that plays the bass lane (-1 = none).
     private(set) var bassSlot: Int32 = -1
     private var bmLevel: Float = 1
@@ -902,6 +927,7 @@ final class RenderState {
     private var calibCount = 0
     private var calibUseDelays = false
     private let calibOrder = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxSlots)
+    private let calibSlotGain = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxSlots)
     private var chirp = UnsafeMutablePointer<Float>.allocate(capacity: 1)
     private var chirpLen = 0
     private var sweep = UnsafeMutablePointer<Float>.allocate(capacity: 1)
@@ -955,8 +981,8 @@ final class RenderState {
     /// Deepest gain reduction across speakers (dB, UI telemetry).
     var limiterGainReductionDB: Float = 0
 
-    /// Chirp & sweep level: follows the volume slider gently (28% of it, capped at -10 dBFS).
-    var calibGain: Float { min(0.32, max(0.03, masterTarget * 0.28)) }
+    /// Chirp & sweep level: comfortable conversational volume (~6 dB gentler, capped at -16 dBFS).
+    var calibGain: Float { min(0.16, max(0.025, masterTarget * 0.14)) }
 
     // File source
     private let fileLock: UnsafeMutablePointer<os_unfair_lock> = {
@@ -973,11 +999,17 @@ final class RenderState {
     // Discrete multichannel input (5.1 / 7.1 / 7.1.4 from a virtual surround device)
     var surroundInputBuffer = -1
     var useSurroundBridge = false
+    var surroundBridgeTargetFill: Int = RenderState.mcBridgeTargetFill
     private let mcBridgeRing = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.mcBridgeCap * RenderState.maxInputChannels)
+    private let mcBridgeLastSample = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxInputChannels)
     private var mcBridgeWritePos: Int64 = 0
     private var mcBridgeReadPos: Double = 0
     private var mcBridgePrimed = false
+    private var mcBridgeErrLP: Double = 0
     private var mcBridgeChannels: Int32 = 0
+    private var mcBridgeFadeInRem: Int32 = 0
+    private(set) var mcBridgeUnderruns: Int64 = 0
+    private(set) var mcBridgeOverruns: Int64 = 0
     private let mcIn = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxInputChannels * RenderState.maxFrames)
     let chAzimuth = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.maxInputChannels)
     let chKind = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxInputChannels)
@@ -1104,6 +1136,7 @@ final class RenderState {
         bufferSlot.initialize(repeating: -1, count: RenderState.maxBuffers)
         bufferChanOffset.initialize(repeating: 0, count: RenderState.maxBuffers)
         for p in [targetGain, curGain, slotPeak] { p.initialize(repeating: 0, count: RenderState.maxSlots) }
+        calibSlotGain.initialize(repeating: 1, count: RenderState.maxSlots)
         for p in [targetDelay, curDelay, calibOrder, toneCount, tonePendingCount] {
             p.initialize(repeating: 0, count: RenderState.maxSlots)
         }
@@ -1163,6 +1196,7 @@ final class RenderState {
         walkGain.initialize(repeating: 0, count: RenderState.maxInputChannels)
         mcIn.initialize(repeating: 0, count: RenderState.maxInputChannels * RenderState.maxFrames)
         mcBridgeRing.initialize(repeating: 0, count: RenderState.mcBridgeCap * RenderState.maxInputChannels)
+        mcBridgeLastSample.initialize(repeating: 0, count: RenderState.maxInputChannels)
         for p in [chAzimuth, chGain, inChPeak] { p.initialize(repeating: 0, count: RenderState.maxInputChannels) }
         chKind.initialize(repeating: 0, count: RenderState.maxInputChannels)
         mix.initialize(repeating: 0, count: RenderState.maxInputChannels * UpmixLayout.maxVirtual)
@@ -1189,6 +1223,13 @@ final class RenderState {
         limHoldRem.initialize(repeating: 0, count: RenderState.maxSlots)
         limBoxPos.initialize(repeating: 0, count: RenderState.maxSlots)
         limBoxSum.initialize(repeating: 0, count: RenderState.maxSlots)
+        bmSlotBuf.initialize(repeating: 0, count: RenderState.maxFrames)
+        bmPredBuf.initialize(repeating: 0, count: RenderState.maxFrames)
+        bmOutBuf.initialize(repeating: 0, count: RenderState.maxFrames)
+        bmDelay.initialize(repeating: 0, count: RenderState.limCap)
+        bmDequeIdx.initialize(repeating: 0, count: RenderState.limCap)
+        bmDequeVal.initialize(repeating: 0, count: RenderState.limCap)
+        bmBoxRing.initialize(repeating: 1, count: RenderState.limCap)
         snapGain.initialize(repeating: 0, count: RenderState.maxSlots)
         for (k, e) in RenderState.bandEdges.enumerated() { bandEdgeP[k] = Int32(e) }
         snapDelay.initialize(repeating: 0, count: RenderState.maxSlots)
@@ -1220,9 +1261,10 @@ final class RenderState {
                   ovnBufL, ovnBufR, ovnGainL, ovnGainR,
                   scratchL, scratchR, rawL, rawR, targetGain, curGain, slotPeak,
                   eqCoef, eqPending, eqState, inHistL, inHistR, window, frame, ola,
-                  chirp, sweep, slotTmp, slotBlocks, noiseBuf, mcIn, mcBridgeRing, chAzimuth, chGain, inChPeak, mix,
+                  chirp, sweep, slotTmp, slotBlocks, noiseBuf, mcIn, mcBridgeRing, mcBridgeLastSample, chAzimuth, chGain, inChPeak, mix,
                   radarDirect, walkAz, walkGain, hgtAPFBuf, sideAPFBuf, sideMix, xfBuf, foldL, foldR,
-                  limDelay, limDequeVal, limBoxRing, snapGain, limEnv] {
+                  limDelay, limDequeVal, limBoxRing, snapGain, limEnv, calibSlotGain,
+                  bmSlotBuf, bmPredBuf, bmOutBuf, bmDelay, bmDequeVal, bmBoxRing] {
             p.deallocate()
         }
         for p in [binB0, binB1, bufferSlot, bufferChanOffset, targetDelay, curDelay, slotChannels, slotActiveCh,
@@ -1231,6 +1273,7 @@ final class RenderState {
             p.deallocate()
         }
         limDequeIdx.deallocate()
+        bmDequeIdx.deallocate()
         limBoxSum.deallocate()
         for p in [limDequeHead, limDequeTail, limHoldRem, limBoxPos] { p.deallocate() }
         slotDoneMask.deallocate()
@@ -1477,7 +1520,24 @@ final class RenderState {
         limWritePos = 0
         limSampleIdx = 0
         for s in 0..<RenderState.maxSlots { resetSlotLimiter(s) }
+        resetBassLimiter()
         limiterGainReductionDB = 0
+    }
+
+    /// Clears the 5 ms lookahead bass excursion limiter and its anti-pumping detector states.
+    private func resetBassLimiter() {
+        bmDelay.update(repeating: 0, count: RenderState.limCap)
+        bmDequeIdx.update(repeating: 0, count: RenderState.limCap)
+        bmDequeVal.update(repeating: 0, count: RenderState.limCap)
+        bmDequeHead = 0
+        bmDequeTail = 0
+        bmBoxRing.update(repeating: 1, count: RenderState.limCap)
+        bmBoxPos = 0
+        bmBoxSum = Double(limiterLookaheadFrames)
+        bmCompEnv = 0
+        bmSlowEnv = 0
+        bmHoldRem = 0
+        bmExcLP = 0
     }
 
     /// Clears one speaker's limiter detector/gain state (its delay lines are handled by the caller).
@@ -1527,7 +1587,8 @@ final class RenderState {
         ambFiltState.update(repeating: 0, count: 8)
         vbState.update(repeating: 0, count: 12)
         vbEnv = 0
-        bmCompEnv = 0
+        resetBassLimiter()
+        bmLevelCur = bmLevel; bmPolarityCur = bmPolarity; bmPhaseDelayCur = bmPhaseDelayFrames
         dynState.update(repeating: 0, count: (RenderState.maxInputChannels + 2) * 4)
         dynCurAttDB = 0
         dynWasOn = false
@@ -1857,7 +1918,9 @@ final class RenderState {
     /// `keepFrontBass`: Sub Assist (LFE+Main) — keep full-range front bass (with 42 Hz subsonic protection) while boosting deep sub-bass on `slot`.
     func setBassManagement(on: Bool, slot: Int, crossoverHz: Double, levelDB: Double, subOnly: Bool = false,
                            steep: Bool = true, virtualBass: Double = 0.35, keepFrontBass: Bool = true,
-                           protection: BassProtection = .strong, sampleRate rate: Double? = nil) {
+                           protection: BassProtection = .strong, polarity: Float = 1, phaseDelayMs: Double = 0,
+                           subsonicHz: Double = 42, ceilingDB: Double? = nil,
+                           sampleRate rate: Double? = nil) {
         let sr = rate ?? sampleRate
         let q1 = 0.5411961001461970  // 1 / (2 * cos(pi/8))  -- 4th-order Butterworth section 1
         let q2 = 1.3065629648763766  // 1 / (2 * cos(3pi/8)) -- 4th-order Butterworth section 2
@@ -1866,13 +1929,14 @@ final class RenderState {
         let lpB = RenderState.biquadFilter(lowPass: true, freq: crossoverHz, q: q2, sampleRate: sr)
         let hpA = RenderState.biquadFilter(lowPass: false, freq: crossoverHz, q: useSteep ? q1 : 0.7071067811865476, sampleRate: sr)
         let hpB = RenderState.biquadFilter(lowPass: false, freq: crossoverHz, q: q2, sampleRate: sr)
-        // 42 Hz 4th-order Butterworth (24 dB/oct) subsonic protection (matched on both lowRing & mains).
-        let subA = RenderState.biquadFilter(lowPass: false, freq: 42, q: q1, sampleRate: sr)
-        let subB = RenderState.biquadFilter(lowPass: false, freq: 42, q: q2, sampleRate: sr)
+        // 4th-order Butterworth (24 dB/oct) subsonic protection (matched on both lowRing & mains).
+        let subHz = max(30.0, min(85.0, subsonicHz.isFinite ? subsonicHz : 42.0))
+        let subA = RenderState.biquadFilter(lowPass: false, freq: subHz, q: q1, sampleRate: sr)
+        let subB = RenderState.biquadFilter(lowPass: false, freq: subHz, q: q2, sampleRate: sr)
         // Independent 120 Hz LR4 LPF for discrete LFE so LFE keeps full 42–120 Hz cinema punch even at 80 Hz main xover.
         let lfeLP = RenderState.butterworth(lowPass: true, freq: 120, sampleRate: sr)
         // Sub assist front subsonic: 55 Hz BW2 keeps the small front speakers from spending headroom on
-        // 30-50 Hz they can't play (the bass speaker still gets the full lane down to its 42 Hz protection).
+        // 30-50 Hz they can't play (the bass speaker still gets the full lane down to its subsonic protection).
         let frontSub = RenderState.butterworth(lowPass: false, freq: 55, sampleRate: sr)
         beginWrite(RenderState.hkBm)
         for k in 0..<5 {
@@ -1897,6 +1961,16 @@ final class RenderState {
         case .off: 0
         case .gentle: 1
         case .strong: 2
+        }
+        bmPendingPolarity = polarity < 0 ? -1 : 1
+        let clampedPhaseMs = max(-8.0, min(8.0, phaseDelayMs))
+        let maxSafePhase = Int32(max(0, RenderState.processingLatency - 128))
+        let rawPhaseFrames = Int32((clampedPhaseMs / 1000.0 * sr).rounded())
+        bmPendingPhaseDelayFrames = max(-maxSafePhase, min(maxSafePhase, rawPhaseFrames))
+        if let db = ceilingDB, db.isFinite {
+            bmPendingCeilingLin = Float(pow(10.0, max(-36.0, min(-0.5, db)) / 20.0))
+        } else {
+            bmPendingCeilingLin = 0
         }
         endWrite(RenderState.hkBm)
     }
@@ -1939,9 +2013,10 @@ final class RenderState {
             stageD.update(from: bmPending, count: RenderState.bmCoefCount)
             let pOn = bmPendingOn, pSlot = bmPendingSlot, pLevel = bmPendingLevel, pSub = bmPendingSubOnly
             let pSteep = bmPendingSteep, pKeep = bmPendingKeepFront, pVB = bmPendingVB, pXo = bmPendingXo
-            let pProt = bmPendingProtection
+            let pProt = bmPendingProtection, pPol = bmPendingPolarity, pPhase = bmPendingPhaseDelayFrames
+            let pCeil = bmPendingCeilingLin
             if readValidate(RenderState.hkBm, seq) {
-                adoptBassManagement(pOn, pSlot, pLevel, pSub, pSteep, pKeep, pVB, pProt)
+                adoptBassManagement(pOn, pSlot, pLevel, pSub, pSteep, pKeep, pVB, pProt, pPol, pPhase, pCeil)
                 bmXo = pXo
             }
         }
@@ -1950,7 +2025,8 @@ final class RenderState {
 
     /// Render thread: commits a validated bass-management handoff from `stageD` + scalars.
     private func adoptBassManagement(_ pOn: Bool, _ pSlot: Int32, _ pLevel: Float, _ pSub: Bool,
-                                     _ pSteep: Bool, _ pKeep: Bool, _ pVB: Float, _ pProt: Int32) {
+                                     _ pSteep: Bool, _ pKeep: Bool, _ pVB: Float, _ pProt: Int32,
+                                     _ pPol: Float, _ pPhase: Int32, _ pCeil: Float) {
         do {
             bmCoef.update(from: stageD, count: RenderState.bmCoefCount)
             if (pOn && !bmOn) || (pSteep != bmSteep) || (pKeep != bmKeepFront) {
@@ -1963,9 +2039,12 @@ final class RenderState {
                 bmLFELPState.update(repeating: 0, count: 4)
                 vbState.update(repeating: 0, count: 12)
                 vbEnv = 0
-                bmCompEnv = 0
-            } else if pProt != bmProtection {
-                bmCompEnv = 0
+                bmCompEnv = 0; bmSlowEnv = 0; bmHoldRem = 0; bmExcLP = 0
+                if pOn && !bmOn {
+                    bmLevelCur = pLevel
+                    bmPolarityCur = pPol
+                    bmPhaseDelayCur = pPhase
+                }
             }
             bmOn = pOn
             bassSlot = pSlot
@@ -1975,6 +2054,9 @@ final class RenderState {
             bmKeepFront = pKeep
             bmVirtualBass = pVB
             bmProtection = pProt
+            bmPolarity = pPol
+            bmPhaseDelayFrames = pPhase
+            bmCeilingLin = pCeil
         }
     }
 
@@ -2025,18 +2107,10 @@ final class RenderState {
         let doVB = vbGain > 0.001 && source != .channelWalk
         let maxF = RenderState.maxFrames
 
-        // Dynamic bass protection parameters per mode (0 = off, 1 = gentle, 2 = strong).
-        let prot = bmProtection
-        let cAtk = Float(1.0 - exp(-1.0 / ((prot == 1 ? 0.008 : 0.002) * rtRate)))
-        let cRel = Float(1.0 - exp(-1.0 / ((prot == 1 ? 0.140 : 0.120) * rtRate)))
-        let compThresh: Float = prot == 1 ? 0.59566214 : 0.50118723  // -4.5 dBFS / -6.0 dBFS
-        let compExp: Float = prot == 1 ? (-2.0 / 3.0) : -0.75         // 3:1 / 4:1
-        let ceilKnee: Float = prot == 1 ? 0.78 : 0.58
-        let ceilHead: Float = prot == 1 ? 0.14 : 0.20
+        let paramSmooth = Float(1.0 - exp(-1.0 / (0.010 * rtRate)))
         // MaxxBass envelope constants (5 ms atk / 80 ms rel).
         let vbAtk = 1.0 - exp(-1.0 / (0.005 * rtRate))
         let vbRel = 1.0 - exp(-1.0 / (0.080 * rtRate))
-        bmSubPeak = 0
 
         // Bass-speaker room EQ on the lane: that speaker's CUT bands below crossover x 1.3 (never boosts).
         // Uses the tone filters the slot adopted last block; a band's lane state is cleared on reassignment.
@@ -2078,23 +2152,10 @@ final class RenderState {
                 let b = Int(bmLaneIdx[k])
                 subProt = biquad(subProt, laneCoef + b * 5, bmLaneState + b * 2)
             }
-            var lowOut = Float(subProt) * lvl * g
-            // Soft dynamic compressor & smooth excursion ceiling protect small drivers from popping when enabled.
-            if prot > 0 {
-                let aLow = abs(lowOut)
-                bmCompEnv += (aLow > bmCompEnv ? cAtk : cRel) * (aLow - bmCompEnv)
-                if bmCompEnv > compThresh {
-                    let over = bmCompEnv / compThresh
-                    lowOut *= powf(over, compExp)
-                }
-                let absOut = abs(lowOut)
-                if absOut > ceilKnee {
-                    let capped = ceilKnee + ceilHead * tanhf((absOut - ceilKnee) / ceilHead)
-                    lowOut = lowOut >= 0 ? capped : -capped
-                }
-            }
-            lowRing[idx] = lowOut
-            bmSubPeak = max(bmSubPeak, abs(lowOut))
+            bmLevelCur += paramSmooth * (lvl - bmLevelCur)
+            bmPolarityCur += paramSmooth * (bmPolarity - bmPolarityCur)
+            let lowOut = Float(subProt) * bmLevelCur * g
+            lowRing[idx] = lowOut * bmPolarityCur
 
             // MaxxBass missing-fundamental generator (30–65 Hz -> 2nd + 3rd harmonics -> 65–160 Hz).
             // Chebyshev polynomials on the envelope-normalised signal give exact harmonics of a sine:
@@ -2186,7 +2247,6 @@ final class RenderState {
                 stepLowAndVB(mainSum, 0, g, Int(base + Int64(i)) & mask)
             }
         }
-        radarSub = max(bmSubPeak, radarSub * 0.85)
     }
 
     /// Tone-matching EQ for one speaker: gains (dB) for `ToneMatch.eqBands` (9 bands), or nil to turn it off.
@@ -2299,7 +2359,7 @@ final class RenderState {
 
     var fileProgress: Double { fileLen > 0 ? Double(filePos) / Double(fileLen) : 0 }
 
-    func startCalibration(slotOrder: [Int], plan: CalibrationPlan, leadFrames: Int) {
+    func startCalibration(slotOrder: [Int], plan: CalibrationPlan, leadFrames: Int, slotGainDB: [Int: Double] = [:]) {
         let c = Chirp.forPlan(plan, sampleRate: sampleRate)
         let p = UnsafeMutablePointer<Float>.allocate(capacity: c.count)
         c.withUnsafeBufferPointer { p.initialize(from: $0.baseAddress!, count: c.count) }
@@ -2310,6 +2370,11 @@ final class RenderState {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { old.deallocate() }
         calibOrder.update(repeating: -1, count: RenderState.maxSlots)
         for (pos, slot) in slotOrder.enumerated() where slot < RenderState.maxSlots { calibOrder[slot] = Int32(pos) }
+        calibSlotGain.update(repeating: 1, count: RenderState.maxSlots)
+        for (slot, db) in slotGainDB where slot >= 0 && slot < RenderState.maxSlots {
+            let clamped = max(CalibrationAnalyzer.maxCalibrationPreAttenDB, min(0.0, db.isFinite ? db : 0.0))
+            calibSlotGain[slot] = Float(pow(10.0, clamped / 20.0))
+        }
         calibCount = slotOrder.count
         calibReps = plan.reps
         calibSpacing = Int(plan.spacing * sampleRate)
@@ -2857,6 +2922,8 @@ final class RenderState {
         let maxLim = RenderState.maxLimChannels
         slotActiveCh.update(repeating: 0, count: RenderState.maxSlots)
         slotDoneMask.update(repeating: 0, count: RenderState.maxSlots)
+        bmSlotReady = false
+        bmSlotIdx = -1
         for b in 0..<out.count {
             let buf = out[b]
             guard let raw = buf.mData else { continue }
@@ -2923,6 +2990,7 @@ final class RenderState {
         }
         curGain.update(from: snapGain, count: RenderState.maxSlots)
         curDelay.update(from: snapDelay, count: RenderState.maxSlots)
+        bmPhaseDelayCur = bmPhaseDelayFrames
         frameCounter = now + Int64(n)
         if calibActive && frameCounter > calibEnd { calibActive = false }
     }
@@ -2961,6 +3029,27 @@ final class RenderState {
         var d = Int32(az.rounded()) % 360
         if d < 0 { d += 360 }
         return d
+    }
+
+    /// Smoothly splats a radar azimuth (degrees, 0 = front, clockwise) across its two nearest 10° bins
+    /// so angles near 0° are strictly mirror-symmetric (eliminates integer-floor left bias).
+    @inline(__always)
+    private func splatRadar(_ azDeg: Float, amount: Float, additive: Bool = false) {
+        guard amount > 0 else { return }
+        var d = azDeg.truncatingRemainder(dividingBy: 360)
+        if d < 0 { d += 360 }
+        let pos = d * (Float(RenderState.radarBins) / 360.0)
+        let b0 = Int(pos) % RenderState.radarBins
+        let b1 = (b0 + 1) % RenderState.radarBins
+        let frac = pos - Float(Int(pos))
+        let v0 = amount * (1 - frac), v1 = amount * frac
+        if additive {
+            radarDirect[b0] = min(1, radarDirect[b0] + v0)
+            radarDirect[b1] = min(1, radarDirect[b1] + v1)
+        } else {
+            if v0 > radarDirect[b0] { radarDirect[b0] = v0 }
+            if v1 > radarDirect[b1] { radarDirect[b1] = v1 }
+        }
     }
 
     private func processFrame(_ lay: UnsafeMutablePointer<UpmixLayout>) {
@@ -3127,16 +3216,13 @@ final class RenderState {
                 }
 
                 // Accumulate radar telemetry.
-                let fBin = (frontIdx / 10) % RenderState.radarBins
-                let rBin = (rearIdx / 10) % RenderState.radarBins
                 let bAmp = (eTot / Float(max(1, hi - lo))).squareRoot() * 0.015
-                radarDirect[fBin] = min(1, radarDirect[fBin] + bAmp * wFront)
-                radarDirect[rBin] = min(1, radarDirect[rBin] + bAmp * wRear)
+                splatRadar(Float(frontIdx), amount: bAmp * wFront, additive: true)
+                splatRadar(Float(rearIdx), amount: bAmp * wRear, additive: true)
                 hopAmbEnergy += eTot * gAmb * gAmb
             }
         } else {
-            let oBin = (orbitIdx / 10) % RenderState.radarBins
-            radarDirect[oBin] = 1.0
+            splatRadar(Float(orbitIdx), amount: 1.0)
         }
         let ambRatio = min(1, (hopAmbEnergy / hopTotEnergy).squareRoot())
         radarAmbience = 0.85 * radarAmbience + 0.15 * ambRatio
@@ -3346,7 +3432,7 @@ final class RenderState {
 
             // Preset-aware LTI / attenuation-only time-domain surround matrix (zero front ducking, zero pumping):
             // - .music:    front-anchored crisp stereo wrap (0.75*L - 0.25*R, centered vocal -6 dB IN-PHASE, full 90 Hz-20 kHz highs)
-            // - .balanced: in-phase front focus ((L - 0.72*mid)*1.15, centered vocal -9.8 dB IN-PHASE, full crisp highs)
+            // - .balanced: in-phase front focus ((L - 0.78*mid)*0.85, centered vocal -14.6 dB IN-PHASE, crisp highs & front vocal clarity)
             // - .cinema:   in-phase deep dialogue focus (-20 dB center) + attenuation-only L/R steering (zero inverted ghost!)
             let mid = (lg + rg) * 0.5
             let rawS = (lg - rg) * 0.70710678
@@ -3362,8 +3448,8 @@ final class RenderState {
                 rawSL = lg - 0.50 * mid
                 rawSR = rg - 0.50 * mid
             case .balanced:
-                rawSL = (lg - 0.72 * mid) * 1.15
-                rawSR = (rg - 0.72 * mid) * 1.15
+                rawSL = (lg - 0.78 * mid) * 0.85
+                rawSR = (rg - 0.78 * mid) * 0.85
             case .cinema:
                 rawSL = (lg - 0.92 * mid) * 1.20 * panLeftAtt
                 rawSR = (rg - 0.92 * mid) * 1.20 * panRightAtt
@@ -3415,8 +3501,7 @@ final class RenderState {
 
         let avgPan = blockPanSum * invN
         let avgWide = blockWideSum * invN
-        let fBin = (Int(azIndex(avgPan * effW)) / 10) % RenderState.radarBins
-        radarDirect[fBin] = max(radarDirect[fBin], min(1, blockPeak * (1 - 0.5 * avgWide)))
+        splatRadar(avgPan * effW, amount: min(1, blockPeak * (1 - 0.5 * avgWide)))
         if avgWide > 0.65 {
             radarDirect[18] = max(radarDirect[18], min(1, blockPeak * avgWide))
         }
@@ -3447,8 +3532,7 @@ final class RenderState {
             }
             inCount += 1
         }
-        let oBin = (Int(azIndex(orbitAzimuth)) / 10) % RenderState.radarBins
-        radarDirect[oBin] = 1.0
+        splatRadar(orbitAzimuth, amount: 1.0)
         radarAmbience *= 0.85
         hopCounter = 0
     }
@@ -3690,8 +3774,7 @@ final class RenderState {
         // Update radar telemetry for discrete channels.
         for rb in 0..<RenderState.radarBins { radarDirect[rb] *= 0.85 }
         for j in 0..<countC where chKind[j] == ChannelKind.speaker.rawValue || chKind[j] == ChannelKind.overhead.rawValue {
-            let bin = (Int(azIndex(chAzimuth[j])) / 10) % RenderState.radarBins
-            radarDirect[bin] = max(radarDirect[bin], min(1, inChPeak[j] * 1.4))
+            splatRadar(chAzimuth[j], amount: min(1, inChPeak[j] * 1.4))
         }
         radarAmbience *= 0.85
 
@@ -3746,8 +3829,13 @@ final class RenderState {
         mcBridgeWritePos = 0
         mcBridgeReadPos = 0
         mcBridgePrimed = false
+        mcBridgeErrLP = 0
         mcBridgeChannels = 0
+        mcBridgeFadeInRem = 0
+        mcBridgeUnderruns = 0
+        mcBridgeOverruns = 0
         mcBridgeRing.update(repeating: 0, count: RenderState.mcBridgeCap * RenderState.maxInputChannels)
+        mcBridgeLastSample.update(repeating: 0, count: RenderState.maxInputChannels)
         OSMemoryBarrier()
     }
 
@@ -3756,53 +3844,83 @@ final class RenderState {
     func pushSurroundInput(_ inData: UnsafePointer<AudioBufferList>) {
         let inp = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
         guard inp.count > 0 else { return }
-        let bMask = RenderState.mcBridgeMask
-        let bCap = RenderState.mcBridgeCap
-        let wPos = mcBridgeWritePos
-        let ch: Int
-        let m: Int
         if inp.count == 1 || Int(inp[0].mNumberChannels) > 1 {
             guard let raw = inp[0].mData else { return }
             let bufCh = max(1, Int(inp[0].mNumberChannels))
-            m = min(bCap / 2, Int(inp[0].mDataByteSize) / (MemoryLayout<Float>.size * bufCh))
-            guard m > 0 else { return }
-            ch = min(bufCh, RenderState.maxInputChannels)
-            let p = raw.assumingMemoryBound(to: Float.self)
-            for j in 0..<RenderState.maxInputChannels {
-                let ring = mcBridgeRing + j * bCap
-                if j < ch {
-                    for i in 0..<m {
-                        let v = p[i * bufCh + j]
-                        ring[Int(wPos + Int64(i)) & bMask] = v.isFinite ? v : 0
-                    }
-                } else {
-                    for i in 0..<m {
-                        ring[Int(wPos + Int64(i)) & bMask] = 0
-                    }
+            let frames = Int(inp[0].mDataByteSize) / (MemoryLayout<Float>.size * bufCh)
+            pushSurroundInterleaved(raw.assumingMemoryBound(to: Float.self), frames: frames, channels: bufCh)
+            return
+        }
+        let bMask = RenderState.mcBridgeMask
+        let bCap = RenderState.mcBridgeCap
+        let wPos = mcBridgeWritePos
+        let ch = min(inp.count, RenderState.maxInputChannels)
+        guard inp[0].mData != nil else { return }
+        let m = min(bCap / 2, Int(inp[0].mDataByteSize) / MemoryLayout<Float>.size)
+        guard m > 0 else { return }
+        for j in 0..<RenderState.maxInputChannels {
+            let ring = mcBridgeRing + j * bCap
+            if j < ch, let raw = inp[j].mData {
+                let p = raw.assumingMemoryBound(to: Float.self)
+                let cnt = min(m, Int(inp[j].mDataByteSize) / MemoryLayout<Float>.size)
+                for i in 0..<cnt {
+                    let v = p[i]
+                    ring[Int(wPos + Int64(i)) & bMask] = v.isFinite ? v : 0
+                }
+                for i in cnt..<m {
+                    ring[Int(wPos + Int64(i)) & bMask] = 0
+                }
+            } else {
+                for i in 0..<m {
+                    ring[Int(wPos + Int64(i)) & bMask] = 0
                 }
             }
-        } else {
-            ch = min(inp.count, RenderState.maxInputChannels)
-            guard inp[0].mData != nil else { return }
-            m = min(bCap / 2, Int(inp[0].mDataByteSize) / MemoryLayout<Float>.size)
-            guard m > 0 else { return }
-            for j in 0..<RenderState.maxInputChannels {
-                let ring = mcBridgeRing + j * bCap
-                if j < ch, let raw = inp[j].mData {
-                    let p = raw.assumingMemoryBound(to: Float.self)
-                    let cnt = min(m, Int(inp[j].mDataByteSize) / MemoryLayout<Float>.size)
-                    for i in 0..<cnt {
-                        let v = p[i]
-                        ring[Int(wPos + Int64(i)) & bMask] = v.isFinite ? v : 0
-                    }
-                    for i in cnt..<m {
-                        ring[Int(wPos + Int64(i)) & bMask] = 0
-                    }
-                } else {
-                    for i in 0..<m {
-                        ring[Int(wPos + Int64(i)) & bMask] = 0
-                    }
+        }
+        OSMemoryBarrier()
+        mcBridgeChannels = Int32(ch)
+        mcBridgeWritePos = wPos + Int64(m)
+    }
+
+    /// Lock-free single-producer push of packed interleaved Float32 surround frames into `mcBridgeRing`.
+    func pushSurroundInterleaved(_ samples: UnsafePointer<Float>, frames: Int, channels: Int) {
+        let bCap = RenderState.mcBridgeCap
+        let bMask = RenderState.mcBridgeMask
+        let m = min(bCap / 2, frames)
+        let bufCh = max(1, channels)
+        guard m > 0 else { return }
+        let ch = min(bufCh, RenderState.maxInputChannels)
+        let wPos = mcBridgeWritePos
+        for j in 0..<RenderState.maxInputChannels {
+            let ring = mcBridgeRing + j * bCap
+            if j < ch {
+                for i in 0..<m {
+                    let v = samples[i * bufCh + j]
+                    ring[Int(wPos + Int64(i)) & bMask] = v.isFinite ? v : 0
                 }
+            } else {
+                for i in 0..<m {
+                    ring[Int(wPos + Int64(i)) & bMask] = 0
+                }
+            }
+        }
+        OSMemoryBarrier()
+        mcBridgeChannels = Int32(ch)
+        mcBridgeWritePos = wPos + Int64(m)
+    }
+
+    /// Lock-free single-producer push of silence into `mcBridgeRing` so paused playback drains cleanly
+    /// instead of re-looping stale samples.
+    func pushSurroundSilence(frames: Int, channels: Int = RenderState.maxInputChannels) {
+        let bCap = RenderState.mcBridgeCap
+        let bMask = RenderState.mcBridgeMask
+        let m = min(bCap / 2, frames)
+        guard m > 0 else { return }
+        let ch = min(max(1, channels), RenderState.maxInputChannels)
+        let wPos = mcBridgeWritePos
+        for j in 0..<RenderState.maxInputChannels {
+            let ring = mcBridgeRing + j * bCap
+            for i in 0..<m {
+                ring[Int(wPos + Int64(i)) & bMask] = 0
             }
         }
         OSMemoryBarrier()
@@ -3853,35 +3971,69 @@ final class RenderState {
                 OSMemoryBarrier()
                 let wPos = mcBridgeWritePos
                 let ch = min(Int(mcBridgeChannels), RenderState.maxInputChannels)
-                let target = Double(RenderState.mcBridgeTargetFill)
+                let minSafeTarget = n + max(1024, n)
+                let target = Double(max(minSafeTarget, min(RenderState.mcBridgeCap / 2, surroundBridgeTargetFill)))
                 let fill = Double(wPos) - mcBridgeReadPos
+                let fadeLen = max(16, min(n, Int((0.003 * rtRate).rounded())))
                 if !mcBridgePrimed {
-                    if fill >= target + Double(n) {
+                    if fill >= target + 64 {
                         mcBridgeReadPos = Double(wPos) - target
                         mcBridgePrimed = true
+                        mcBridgeErrLP = 0
+                        mcBridgeFadeInRem = Int32(fadeLen)
                     } else {
                         scratchL.update(repeating: 0, count: n)
                         scratchR.update(repeating: 0, count: n)
                         mcIn.update(repeating: 0, count: RenderState.maxInputChannels * maxF)
+                        mcBridgeLastSample.update(repeating: 0, count: RenderState.maxInputChannels)
                         for j in 0..<RenderState.maxInputChannels { inChPeak[j] *= 0.85 }
                         return
                     }
                 }
                 let avail = Double(wPos) - mcBridgeReadPos
-                if avail < Double(n) + 2 || avail > Double(RenderState.mcBridgeCap - 512) {
-                    mcBridgeReadPos = Double(wPos) - target
-                    if wPos < Int64(n) || (Double(wPos) - mcBridgeReadPos) < Double(n) {
-                        scratchL.update(repeating: 0, count: n)
-                        scratchR.update(repeating: 0, count: n)
-                        mcIn.update(repeating: 0, count: RenderState.maxInputChannels * maxF)
-                        for j in 0..<RenderState.maxInputChannels { inChPeak[j] *= 0.85 }
-                        return
+                if avail < Double(n) * 1.002 + 2 {
+                    // Underrun: fade out over ~3 ms from the last output sample, reset to writer head, and unprime cleanly.
+                    mcBridgeUnderruns += 1
+                    let invF = 1.0 / Float(fadeLen)
+                    for j in 0..<RenderState.maxInputChannels {
+                        let dst = mcIn + j * maxF
+                        let last = mcBridgeLastSample[j]
+                        if abs(last) > 1e-7 {
+                            for i in 0..<fadeLen { dst[i] = last * Float(fadeLen - 1 - i) * invF }
+                            if fadeLen < n { (dst + fadeLen).update(repeating: 0, count: n - fadeLen) }
+                        } else {
+                            dst.update(repeating: 0, count: n)
+                        }
+                        mcBridgeLastSample[j] = 0
+                        inChPeak[j] *= 0.85
                     }
+                    scratchL.update(from: mcIn, count: n)
+                    scratchR.update(from: mcIn + maxF, count: n)
+                    mcBridgeReadPos = Double(wPos)
+                    mcBridgePrimed = false
+                    mcBridgeErrLP = 0
+                    mcBridgeFadeInRem = 0
+                    return
+                }
+                var hadOverrun = false
+                var oldPos = mcBridgeReadPos
+                var canReadOld = false
+                if avail > target + 2048 || avail > Double(RenderState.mcBridgeCap - 512) {
+                    // Overrun / stall backlog: skip ahead to target fill with a ~3 ms crossfade.
+                    mcBridgeOverruns += 1
+                    oldPos = mcBridgeReadPos
+                    canReadOld = (Double(wPos) - oldPos) < Double(RenderState.mcBridgeCap - fadeLen - 4)
+                    mcBridgeReadPos = Double(wPos) - target
+                    mcBridgeErrLP = 0
+                    hadOverrun = true
                 }
                 let err = (Double(wPos) - mcBridgeReadPos) - target
-                let step = max(0.997, min(1.003, 1.0 + err * 2.0e-5))
+                let alpha = min(1.0, Double(n) / max(rtRate * 0.5, 1.0))
+                mcBridgeErrLP += alpha * (err - mcBridgeErrLP)
+                let step = max(0.9985, min(1.0015, 1.0 + mcBridgeErrLP * 1.5e-5))
                 let bMask = RenderState.mcBridgeMask
                 let bCap = RenderState.mcBridgeCap
+                let fadeInStart = Int(mcBridgeFadeInRem)
                 for j in 0..<RenderState.maxInputChannels {
                     let dst = mcIn + j * maxF
                     var pk: Float = 0
@@ -3893,17 +4045,40 @@ final class RenderState {
                             let frac = Float(pos - Double(idx0))
                             let a = ring[idx0 & bMask]
                             let b = ring[(idx0 + 1) & bMask]
-                            let x = a + (b - a) * frac
+                            var x = a + (b - a) * frac
+                            if hadOverrun && i < fadeLen {
+                                let oldVal: Float
+                                if canReadOld {
+                                    let oPos = oldPos + Double(i) * step
+                                    let oIdx0 = Int(oPos)
+                                    let oFrac = Float(oPos - Double(oIdx0))
+                                    let oa = ring[oIdx0 & bMask]
+                                    let ob = ring[(oIdx0 + 1) & bMask]
+                                    oldVal = oa + (ob - oa) * oFrac
+                                } else {
+                                    oldVal = mcBridgeLastSample[j]
+                                }
+                                let w = Float(i + 1) / Float(fadeLen)
+                                x = oldVal * (1.0 - w) + x * w
+                            }
+                            if fadeInStart > 0 && i < fadeInStart {
+                                let rem = fadeInStart - i
+                                let ramp = Float(max(0, fadeLen - rem)) / Float(fadeLen)
+                                x *= ramp
+                            }
                             dst[i] = x
                             pk = max(pk, abs(x))
                         }
+                        mcBridgeLastSample[j] = n > 0 ? dst[n - 1] : 0
                     } else {
                         dst.update(repeating: 0, count: n)
+                        mcBridgeLastSample[j] = 0
                     }
                     inChPeak[j] = max(pk, inChPeak[j] * 0.85)
                     if j >= 2 && j < chCount && chKind[j] != ChannelKind.unused.rawValue { surroundEnergy = max(surroundEnergy, pk) }
                     if j < 2 { frontEnergy = max(frontEnergy, pk) }
                 }
+                mcBridgeFadeInRem = Int32(max(0, fadeInStart - n))
                 mcBridgeReadPos += Double(n) * step
             } else {
                 let inp = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
@@ -4044,9 +4219,121 @@ final class RenderState {
             limPrevCh[s] = Int32(nowCh)
         }
 
+        // True 5.0 ms (L = limiterLookaheadFrames) O(1) lookahead bass excursion limiter running in lockstep
+        // with the per-speaker brickwall limiter: eliminates rising-edge waveshaping crackle even at +24 dB.
+        do {
+            let prot = bmProtection
+            let thresh: Float
+            let ceiling: Float
+            if bmCeilingLin > 1e-5 {
+                ceiling = bmCeilingLin
+                thresh = ceiling * (prot == 1 ? 0.72 : 0.65)
+            } else {
+                let bs = Int(bmSlotReady ? bmSlotIdx : bassSlot)
+                let rawSlotG: Float = (bs >= 0 && bs < RenderState.maxSlots) ? snapGain[bs] : 1
+                let slotHeadroom: Float = rawSlotG > 1e-4 ? max(0.45, min(1.0, powf(rawSlotG, 0.40))) : 1.0
+                thresh = (prot == 1 ? 0.62 : 0.56) * slotHeadroom
+                ceiling = (prot == 1 ? 0.90 : 0.72) * slotHeadroom
+            }
+            let head: Float = max(1e-4, ceiling - thresh)
+            let excScale: Float = prot == 1 ? 1.35 : 1.85
+            let excA = Float(1.0 - exp(-2.0 * Double.pi * 45.0 / rtRate))
+            let bmHoldLen = Int32((0.024 * rtRate).rounded())
+            let bmCRel = Float(1.0 - exp(-1.0 / ((prot == 1 ? 0.180 : 0.220) * rtRate)))
+            let slowAtk = Float(1.0 - exp(-1.0 / (0.060 * rtRate)))
+            let slowRel = Float(1.0 - exp(-1.0 / (0.850 * rtRate)))
+
+            var bmW = wStart
+            var bmS = sStart
+            var dqH = Int(bmDequeHead), dqT = Int(bmDequeTail)
+            var bPos = Int(bmBoxPos)
+            var bSum = bmBoxSum
+            var cEnv = bmCompEnv, sEnv = bmSlowEnv, hRem = bmHoldRem, eLP = bmExcLP
+            var subPk: Float = 0
+
+            for i in 0..<n {
+                var x: Float = bmSlotReady ? bmSlotBuf[i] : 0
+                if !x.isFinite { x = 0 }
+                bmDelay[bmW] = x
+
+                let det: Float
+                if prot > 0 && bmSlotReady {
+                    eLP += excA * (x - eLP)
+                    det = max(abs(x), excScale * abs(eLP))
+                } else {
+                    eLP = 0
+                    det = 0
+                }
+
+                while dqH != dqT {
+                    let back = (dqT - 1) & lMask
+                    if bmDequeVal[back] <= det { dqT = back } else { break }
+                }
+                bmDequeIdx[dqT] = bmS
+                bmDequeVal[dqT] = det
+                dqT = (dqT + 1) & lMask
+                let minValid = bmS - Int64(L)
+                while dqH != dqT && bmDequeIdx[dqH] < minValid { dqH = (dqH + 1) & lMask }
+                let winMax = bmDequeVal[dqH]
+
+                let gRaw: Float
+                if prot > 0 && bmSlotReady {
+                    if winMax >= cEnv {
+                        cEnv = winMax
+                        hRem = bmHoldLen
+                    } else if hRem > 0 {
+                        hRem -= 1
+                    } else {
+                        cEnv += bmCRel * (winMax - cEnv)
+                    }
+                    sEnv += (cEnv > sEnv ? slowAtk : slowRel) * (cEnv - sEnv)
+                    let effEnv = max(cEnv, sEnv * 0.88)
+                    if effEnv > thresh {
+                        let excess = effEnv - thresh
+                        let targetOut = thresh + head * (excess / (excess + head))
+                        gRaw = targetOut / max(effEnv, 1e-9)
+                    } else {
+                        gRaw = 1.0
+                    }
+                } else {
+                    cEnv *= 0.99
+                    sEnv *= 0.99
+                    hRem = 0
+                    gRaw = 1.0
+                }
+
+                let oldG = bmBoxRing[bPos]
+                bmBoxRing[bPos] = gRaw
+                bSum += Double(gRaw) - Double(oldG)
+                bPos += 1
+                if bPos >= L { bPos = 0 }
+                let bmGSmooth = Float(min(1.0, max(0.0, bSum * invL)))
+
+                bmPredBuf[i] = x * gRaw
+                let yOut = bmDelay[(bmW - L) & lMask] * bmGSmooth
+                bmOutBuf[i] = yOut
+                let ay = abs(yOut)
+                if ay > subPk { subPk = ay }
+                bmW = (bmW + 1) & lMask
+                bmS += 1
+            }
+            if (bmS & 4095) < Int64(n) {
+                var exact = 0.0
+                for k in 0..<L { exact += Double(bmBoxRing[k]) }
+                bSum = exact
+            }
+            bmDequeHead = Int32(dqH)
+            bmDequeTail = Int32(dqT)
+            bmBoxPos = Int32(bPos)
+            bmBoxSum = bSum
+            bmCompEnv = cEnv; bmSlowEnv = sEnv; bmHoldRem = hRem; bmExcLP = eLP
+            if bmSlotReady { radarSub = max(subPk, radarSub * 0.85) }
+        }
+
         for s in 0..<RenderState.maxSlots {
             let chCnt = Int(slotActiveCh[s])
             if chCnt <= 0 { continue }
+            let hasBass = bmSlotReady && Int32(s) == bmSlotIdx
             let ceilInv: Float = slotIsBluetooth[s] ? (1.0 / 0.89125094) : (1.0 / 0.94406088)
             let blk = slotBlocks + s * RenderState.maxLimChannels * maxF
             let dBase = limDelay + s * RenderState.maxLimChannels * cap
@@ -4062,12 +4349,13 @@ final class RenderState {
 
             for i in 0..<n {
                 // 1. Ceiling-normalized peak across this speaker's channels + NaN sanitizer + delay push.
+                let bassPred: Float = hasBass ? bmPredBuf[i] : 0
                 var inNormPeak: Float = 0
                 for c in 0..<chCnt {
                     var x = blk[c * maxF + i]
                     if !x.isFinite { x = 0 }
                     dBase[c * cap + wPos] = x
-                    let norm = abs(x) * ceilInv
+                    let norm = abs(x + bassPred) * ceilInv
                     if norm > inNormPeak { inNormPeak = norm }
                 }
 
@@ -4104,9 +4392,10 @@ final class RenderState {
                 if gSmooth < minG { minG = gSmooth }
 
                 // 5. Same gain on every channel of this speaker's delayed sample.
+                let bassOut: Float = hasBass ? bmOutBuf[i] : 0
                 let rPos = (wPos - L) & lMask
                 for c in 0..<chCnt {
-                    blk[c * maxF + i] = dBase[c * cap + rPos] * gSmooth
+                    blk[c * maxF + i] = (dBase[c * cap + rPos] + bassOut) * gSmooth
                 }
                 wPos = (wPos + 1) & lMask
                 sIdx += 1
@@ -4192,7 +4481,7 @@ final class RenderState {
                     for c in 0..<ch { data[i * ch + c] = d }
                 }
                 let isPair = lay.pointee.slotVirtual[s * 2] != lay.pointee.slotVirtual[s * 2 + 1]
-                let cg = calibGain * (isPair ? 0.70710678 : 1.0)
+                let cg = calibGain * calibSlotGain[s] * (isPair ? 0.70710678 : 1.0)
                 let extra: Int64 = calibUseDelays ? Int64(snapDelay[s]) : 0
                 for r in 0..<calibReps {
                     let e = calibStart + Int64((r * calibCount + pos) * calibSpacing) + extra
@@ -4284,13 +4573,19 @@ final class RenderState {
         let nTone = min(RenderState.maxToneBands, Int(toneCount[s]))
         let cf = eqCoef + s * 5
         let b0 = cf[0], b1 = cf[1], b2 = cf[2], a1 = cf[3], a2 = cf[4]
-        let d0 = Int(curDelay[s]), d1 = Int(snapDelay[s])
+        let p0: Int32 = bmOn ? bmPhaseDelayCur : 0
+        let p1: Int32 = bmOn ? bmPhaseDelayFrames : 0
+        let neg0 = Int(max(0, -p0)), neg1 = Int(max(0, -p1))
+        let pos0 = Int(max(0, p0)), pos1 = Int(max(0, p1))
+        let d0 = Int(curDelay[s]) + neg0, d1 = Int(snapDelay[s]) + neg1
+        let ld0 = Int(curDelay[s]) + pos0, ld1 = Int(snapDelay[s]) + pos1
         let invN = 1 / Float(n)
         let lat = Int64(RenderState.processingLatency)
         let isBass = bmOn && Int32(s) == bassSlot && !noise
         let subOnly = isBass && bmSubOnly
         let lowShare: Float = lay.pointee.slotVirtual[s * 2] != lay.pointee.slotVirtual[s * 2 + 1] ? 0.70710678 : 1
-        let lStart1 = now - lat - Int64(d1), lStart0 = now - lat - Int64(d0)
+        let lStart1 = now - lat - Int64(ld1)
+        let lStart0 = now - lat - Int64(ld0)
 
         for lc in limLo..<limHi {
             let bit = UInt32(1) << UInt32(lc)
@@ -4348,10 +4643,10 @@ final class RenderState {
                         x += rGain * aSig
                     }
                     if vbW > 0 {
-                        var vb = vbRing[Int(lStart1 + Int64(i)) & mask]
+                        var vb = vbRing[Int(dStart1 + Int64(i)) & mask]
                         if d0 != d1 {
                             let t = Float(i) * invN
-                            let vb0 = vbRing[Int(lStart0 + Int64(i)) & mask]
+                            let vb0 = vbRing[Int(dStart0 + Int64(i)) & mask]
                             vb = vb0 + (vb - vb0) * t
                         }
                         x += vbW * vb
@@ -4393,21 +4688,6 @@ final class RenderState {
             for i in 0..<n {
                 dst[i] = slotTmp[i] * (g0 + (g1 - g0) * Float(i) * invN)
             }
-            // ... + bass lane x bass level (already in lowRing), independent of the slot gain.
-            if isBass {
-                let btKeepAlive = subOnly && slotIsBluetooth[s] && (bg0 > 0 || bg1 > 0) && !masterMuted && inputPeak > 1e-5
-                for i in 0..<n {
-                    var lo = lowRing[Int(lStart1 + Int64(i)) & mask]
-                    if d0 != d1 {
-                        let t = Float(i) * invN
-                        let l0 = lowRing[Int(lStart0 + Int64(i)) & mask]
-                        lo = l0 + (lo - l0) * t
-                    }
-                    var outLo = lo * lowShare * (bg0 + (bg1 - bg0) * Float(i) * invN)
-                    if btKeepAlive { outLo += nextPink() * 2e-4 }   // -74 dBFS keeps BT Class-D amps awake between bass hits
-                    dst[i] += outLo
-                }
-            }
             // A/B crossfade in progress: processed x cos, Original (bypass slot only) x sin.
             if fading && !noise {
                 for i in 0..<n {
@@ -4417,6 +4697,28 @@ final class RenderState {
                 if isBypassSlot {
                     addOriginal(s, dst, lc, n, now, m0: m0, mt: mt, w0: x0, w1: x1, replace: false)
                 }
+            }
+            // Capture the bass lane once per block so the 5 ms lookahead bass excursion limiter in
+            // applyGlobalLookaheadLimiter shapes and blends it in exact sample lockstep with zero added latency.
+            if isBass && !bmSlotReady {
+                let btKeepAlive = subOnly && slotIsBluetooth[s] && (bg0 > 0 || bg1 > 0) && !masterMuted && inputPeak > 1e-5
+                for i in 0..<n {
+                    var lo = lowRing[Int(lStart1 + Int64(i)) & mask]
+                    if ld0 != ld1 {
+                        let t = Float(i) * invN
+                        let l0 = lowRing[Int(lStart0 + Int64(i)) & mask]
+                        lo = l0 + (lo - l0) * t
+                    }
+                    var outLo = lo * lowShare * (bg0 + (bg1 - bg0) * Float(i) * invN)
+                    if btKeepAlive { outLo += nextPink() * 2e-4 }   // -74 dBFS keeps BT Class-D amps awake between bass hits
+                    if fading && !noise {
+                        let x = x0 + (x1 - x0) * Float(i) * invN
+                        outLo *= cosf(x * (Float.pi / 2))
+                    }
+                    bmSlotBuf[i] = outLo
+                }
+                bmSlotIdx = Int32(s)
+                bmSlotReady = true
             }
         }
         slotActiveCh[s] = max(slotActiveCh[s], Int32(limHi))
@@ -4429,7 +4731,9 @@ final class RenderState {
                              m0: Float, mt: Float, w0: Float, w1: Float, replace: Bool) {
         let ring = lc == 0 ? rawRingL : rawRingR
         let lat = Int64(RenderState.processingLatency)
-        let d0 = Int64(curDelay[s]), d1 = Int64(snapDelay[s])
+        let neg0 = Int64(bmOn ? max(0, -bmPhaseDelayCur) : 0)
+        let neg1 = Int64(bmOn ? max(0, -bmPhaseDelayFrames) : 0)
+        let d0 = Int64(curDelay[s]) + neg0, d1 = Int64(snapDelay[s]) + neg1
         let st1 = now - lat - d1, st0 = now - lat - d0
         let sg0 = curGain[s], sg1 = snapGain[s]
         let o0 = omk0, o1 = omk1

@@ -78,6 +78,7 @@ struct AnalyzerTest {
         failures += turnAroundTest()
         failures += gyroTurnTest()
         failures += warmSweepTest()
+        failures += preAttenuationTest()
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
         exit(failures == 0 ? 0 : 1)
     }
@@ -432,11 +433,75 @@ struct AnalyzerTest {
         let g = ToneMatch.levelMatchGains([m("a", 0), m("b", -6), m("c", -3), m("x", -40, ok: false)])
         check(g["a"] == -6 && g["b"] == 0 && g["c"] == -3 && g["x"] == nil,
               "levels: matched to the quietest usable speaker (a \(g["a"] ?? 99), b \(g["b"] ?? 99), c \(g["c"] ?? 99))")
-        let far = ToneMatch.levelMatchGains([m("a", 0), m("b", -25)])
-        check(far["a"] == -14 && far["b"] == 0, "levels: clamped to −14 dB")
+        let wide16 = ToneMatch.levelMatchGains([m("a", 0), m("b", -16.8)])
+        check(wide16["a"] == -16.8 && wide16["b"] == 0,
+              "levels: −16.8 dB gap preserved without −14 dB clamp (a \(wide16["a"] ?? 99))")
+        let far = ToneMatch.levelMatchGains([m("a", 0), m("b", -30)])
+        check(far["a"] == -24 && far["b"] == 0, "levels: clamped to −24 dB (a \(far["a"] ?? 99))")
+        // bassSetup respects the widened -24 dB system matching floor across a 16 dB speaker gap (not clamped to -14).
+        let loudR = ToneMatch.analysisBands.map { _ in 0.0 as Double? }
+        let quietR = ToneMatch.analysisBands.map { _ in -16.0 as Double? }
+        let bassR = ToneMatch.analysisBands.map { _ in -14.0 as Double? }
+        let bassGap = ToneMatch.bassSetup([quietR, loudR, bassR], bassIndex: 2)
+        // True system mid = -16 dB (vs old -14 dB clamp -> +4.0 dB), so boost(4) - (-14 - (-16)) = +2.0 dB.
+        check(abs((bassGap?.levelDB ?? 99) - 2.0) <= 0.5,
+              String(format: "levels: bassSetup tracks −16 dB quietest speaker (levelDB %+.1f dB, want +2.0)", bassGap?.levelDB ?? 99))
         // A +3 dB broad EQ boost on b around 1 kHz makes it louder after EQ: less turn-down for a.
         let eq = ToneMatch.levelMatchGains([m("a", 0), m("b", -6)], filters: ["b": [ParametricBand(freq: 1000, q: 0.7, gainDB: 3)]])
-        check((eq["a"] ?? 0) > -4.5 && (eq["a"] ?? 0) < -3.0, String(format: "levels: post-EQ (a %.1f dB)", eq["a"] ?? 99))
+        check((eq["a"] ?? 0) > -5.2 && (eq["a"] ?? 0) < -3.8, String(format: "levels: post-EQ (a %.1f dB)", eq["a"] ?? 99))
+        // Regression: two speakers with identical 500 Hz–2 kHz midrange where b has +5 dB more energy
+        // in 120–450 Hz and 2.5–6 kHz must still get pulled down by broadband 120 Hz–6 kHz matching.
+        let wideA = m("a", 0)
+        var wideB = m("b", 0)
+        wideB.responseDB = ToneMatch.analysisBands.map { f in
+            (f >= 120 && f <= 450) || (f >= 2500 && f <= 6000) ? 5.0 : 0.0
+        }
+        let broadA = ToneMatch.kWeightedLevelDB(response: wideA.responseDB!)!
+        let broadB = ToneMatch.kWeightedLevelDB(response: wideB.responseDB!)!
+        wideB.levelDB = broadB - broadA
+        let wideGains = ToneMatch.levelMatchGains([wideA, wideB])
+        check((wideGains["b"] ?? 0) <= -2.5, String(format: "levels: broadband 120 Hz–6 kHz balances tilt (b %.1f dB)", wideGains["b"] ?? 99))
+
+        // Early-reflection SPL window regression: B has equal direct impulse + realistic early cabinet/wall
+        // reflections (+4 ms 0.7x, +11 ms 0.55x, +22 ms 0.4x -> ~+4.2 dB extra early acoustic energy).
+        // 50 ms early-integration loudness must hear B >= +2.5 dB louder than A while FDW responseDB stays clean.
+        do {
+            let sr = 48000.0
+            var plan = CalibrationPlan(id: UUID(), slotIDs: ["dry", "early"], slotNames: ["Dry", "EarlyRefl"])
+            plan.reps = 3
+            plan.spacing = 0.85
+            plan.sweepDuration = 1.0
+            plan.warmSweep = true
+            let total = Int(plan.recordDuration * sr)
+            var rec = noise(total, 0.0005, seed: 505)
+            let ch = Chirp.forPlan(plan, sampleRate: sr)
+            let sw = Chirp.sweepForPlan(plan, sampleRate: sr, duration: plan.sweepDuration!)
+            let refls: [(ms: Double, gain: Float)] = [(0, 1.0), (4, 0.7), (11, 0.55), (22, 0.4)]
+            func addSig(_ sig: [Float], at t0: Double, scale: Float, refs: [(ms: Double, gain: Float)]) {
+                for rf in refs {
+                    let s0 = Int((t0 + rf.ms / 1000.0) * sr)
+                    let g = scale * rf.gain
+                    for (i, v) in sig.enumerated() where s0 + i >= 0 && s0 + i < total {
+                        rec[s0 + i] += v * g
+                    }
+                }
+            }
+            for r in 0..<plan.reps {
+                addSig(ch, at: plan.preroll + 0.03 + Double(r * 2 + 0) * plan.spacing, scale: 0.25, refs: [(0, 1.0)])
+                addSig(ch, at: plan.preroll + 0.03 + Double(r * 2 + 1) * plan.spacing, scale: 0.25, refs: refls)
+            }
+            addSig(sw, at: plan.preroll + 0.03 + plan.sweepStart(0), scale: 0.25, refs: [(0, 1.0)])
+            addSig(sw, at: plan.preroll + 0.03 + plan.sweepStart(1), scale: 0.25, refs: refls)
+            if let full = try? CalibrationAnalyzer.analyzeFull(recording: rec, sampleRate: sr, plan: plan) {
+                let dryM = full.result.measurements[0], earlyM = full.result.measurements[1]
+                let diffDB = earlyM.levelDB - dryM.levelDB
+                let absDiffDB = (earlyM.loudnessDB ?? -99) - (dryM.loudnessDB ?? -99)
+                check(dryM.ok && earlyM.ok && diffDB >= 2.5 && abs(absDiffDB - diffDB) < 0.2,
+                      String(format: "levels: 50 ms early-reflection SPL captures real room loudness (%+.1f dB, abs %+.1f dB)", diffDB, absDiffDB))
+            } else {
+                check(false, "levels: early-reflection analyzeFull failed")
+            }
+        }
         return failures
     }
 
@@ -716,12 +781,14 @@ struct AnalyzerTest {
         if let b = ToneMatch.bassSetup(res.measurements.map(\.responseDB), bassIndex: 2) {
             let lowB = ToneMatch.analysisBands.filter { $0 >= 40 && $0 <= b.crossoverHz * 0.8 }
             let low = 10 * log10(lowB.map { pow(10, (20 * log10(Double(speakers[2].gain)) + magDB(speakers[2].eq, $0, sr)) / 10) }.reduce(0, +) / Double(lowB.count))
-            let sysMid = max(trueLvl.min()!, trueLvl.max()! - 14)
+            let sysMid = max(trueLvl.min()!, trueLvl.max()! + ToneMatch.maxLevelMatchCutDB)
             let expected = max(-6, min(12, ToneMatch.defaultBassBoostDB - (low - sysMid)))
             check(b.crossoverHz >= 90 && b.crossoverHz <= 170 && abs(b.levelDB - expected) <= 1.0,
                   String(format: "tone: bass setup %.0f Hz crossover, %+.1f dB bass level (expected %+.1f)", b.crossoverHz, b.levelDB, expected))
             let more = ToneMatch.bassSetup(res.measurements.map(\.responseDB), bassIndex: 2, boostDB: 8)!
             check(abs(more.levelDB - b.levelDB - 4) <= 0.5 || more.levelDB == 12, "tone: bass boost parameter (+8 dB → \(more.levelDB) dB)")
+            let capped = ToneMatch.bassSetup(res.measurements.map(\.responseDB), bassIndex: 2, maxCrossoverHz: 80.0)!
+            check(capped.crossoverHz <= 80.0, String(format: "tone: off-center bass maxCrossoverHz cap (%.0f Hz <= 80)", capped.crossoverHz))
         } else {
             check(false, "tone: no bass setup")
         }
@@ -773,6 +840,34 @@ struct AnalyzerTest {
         check(stackedMax <= ToneMatch.cascadeMaxBoostHigh + 0.01 && stackedMin >= ToneMatch.cascadeMaxCutModal - 0.01
                 && stackedMax > ToneMatch.cascadeMaxBoostHigh - 1,
               String(format: "peq: stacked filters scaled into limits (max %+.2f dB, min %+.2f dB)", stackedMax, stackedMin))
+
+        // Midrange headroom guard (M1): broad -6 dB dip confined to 600–1600 Hz must not boost > +1.5 dB K-weighted in 500–2k.
+        let midDip: [Double?] = fine.map { f in (f >= 600 && f <= 1600) ? -6.0 : 0.0 }
+        let midEq = (ToneMatch.parametricCorrections(
+            responses: [midDip], target: .flat, bands: fine, sampleRate: sr
+        ).first ?? nil) ?? []
+        let flatCheck = [Double?](repeating: 0.0, count: ToneMatch.analysisBands.count)
+        let midShift500_2k = ToneMatch.kWeightedLevelDB(
+            response: flatCheck, filters: midEq, bands: ToneMatch.analysisBands, sampleRate: sr,
+            minFreq: 500.0, maxFreq: 2000.0
+        ) ?? 0
+        check(midShift500_2k <= 1.55, String(format: "peq: 500–2k headroom guard capped mid boost (%+.2f dB <= +1.5)", midShift500_2k))
+
+        // Crossover phase & polarity optimization (Idea #1): extract valid lowComplex bins and fix 180° inversion + delay.
+        let validCxBins = full.lowComplexResponses.compactMap { $0 }.map { $0.compactMap { $0 }.count }.min() ?? 0
+        let unitMains = ToneMatch.lowPhaseBands.map { _ in Optional(ComplexBin(re: 1.0, im: 0.0)) }
+        let invertedBass = ToneMatch.lowPhaseBands.map { _ in Optional(ComplexBin(re: -1.0, im: 0.0)) }
+        let invOpt = ToneMatch.optimizeBassPhase(complexResponses: [unitMains, invertedBass], bassIndex: 1, crossoverHz: 80.0)
+        // Bass arriving 3.5 ms early relative to mains: exp(+j 2π f * 0.0035) needs positive delayMs (+3.5 ms) to realign.
+        let earlyBass = ToneMatch.lowPhaseBands.map { f -> ComplexBin? in
+            let ph = 2.0 * Double.pi * f * 0.0035
+            return ComplexBin(re: cos(ph), im: sin(ph))
+        }
+        let delayOpt = ToneMatch.optimizeBassPhase(complexResponses: [unitMains, earlyBass], bassIndex: 1, crossoverHz: 80.0)
+        check(validCxBins >= 10 && invOpt?.invertPolarity == true && abs(invOpt?.delayMs ?? 9) <= 0.5
+                && delayOpt?.invertPolarity == false && abs((delayOpt?.delayMs ?? 0) - 3.5) <= 0.75,
+              String(format: "bass phase opt: lowComplex=%d bins, inv=%@ (%+.2f ms), delay=%+.2f ms (want +3.5)",
+                     validCxBins, invOpt?.invertPolarity == true ? "yes" : "no", invOpt?.delayMs ?? 99, delayOpt?.delayMs ?? 99))
 
         // Hard limits: a comb of deep narrow dips and peaks everywhere must still give a cascade inside
         // the limits on the 1/24-octave grid, and no broadband loudness boost.
@@ -916,6 +1011,78 @@ struct AnalyzerTest {
             }
             check(maxRipple < 0.5, String(format: "%@ deconvolved response ripple ±%.2f dB (< 0.5 dB)", m.name, maxRipple))
         }
+        return failures
+    }
+
+    // MARK: Pre-attenuation calibration compensation
+
+    static func preAttenuationTest() -> Int {
+        var failures = 0
+        func check(_ ok: Bool, _ msg: String) {
+            print((ok ? "OK    " : "FAIL  ") + "preAtten: " + msg)
+            if !ok { failures += 1 }
+        }
+
+        func makeMeas(id: String, name: String, rawLvl: Double) -> SlotMeasurement {
+            var m = SlotMeasurement(id: id, name: name, offsetMs: 0, levelDB: rawLvl, snrDB: 40, jitterMs: 0.1, ok: true)
+            m.loudnessDB = -20.0 + rawLvl
+            m.responseDB = ToneMatch.analysisBands.indices.map { b in -20.0 + rawLvl + sin(Double(b) * 0.4) * 1.5 }
+            m.fineResponseDB = (0..<60).map { b in -20.0 + rawLvl + cos(Double(b) * 0.25) * 1.2 }
+            let lin = pow(10.0, (-20.0 + rawLvl) / 20.0)
+            m.lowComplex = (0..<12).map { k in ComplexBin(re: lin * cos(Double(k) * 0.3), im: lin * sin(Double(k) * 0.3)) }
+            return m
+        }
+
+        // Reference unattenuated measurements (Spark loudest = 0.0 dB, Mac = -8.8 dB, JBL = -12.4 dB).
+        let ref = [
+            makeMeas(id: "jbl", name: "JBL", rawLvl: -12.4),
+            makeMeas(id: "mac", name: "MacBook", rawLvl: -8.8),
+            makeMeas(id: "spark", name: "Spark", rawLvl: 0.0),
+        ]
+        // Simulated pre-attenuated calibration: Spark played at -12.0 dB, Mac at -3.6 dB, JBL at 0 dB.
+        let preAtten: [String: Double] = ["jbl": 0.0, "mac": -3.6, "spark": -12.0]
+        func atten(_ m: SlotMeasurement, by db: Double) -> SlotMeasurement {
+            var s = m
+            let scale = pow(10.0, db / 20.0)
+            s.levelDB += db
+            if let l = s.loudnessDB { s.loudnessDB = l + db }
+            s.responseDB = s.responseDB?.map { $0.map { $0 + db } }
+            s.fineResponseDB = s.fineResponseDB?.map { $0.map { $0 + db } }
+            s.lowComplex = s.lowComplex?.map { $0.map { ComplexBin(re: $0.re * scale, im: $0.im * scale) } }
+            return s
+        }
+        var simulated = zip(ref, [0.0, -3.6, -12.0]).map { atten($0.0, by: $0.1) }
+        if let maxSim = simulated.map(\.levelDB).max() {
+            for i in simulated.indices { simulated[i].levelDB -= maxSim }
+        }
+
+        let recovered = CalibrationAnalyzer.compensatePreAttenuation(simulated, preAttenDB: preAtten)
+        var maxErr = 0.0
+        for (a, b) in zip(ref, recovered) {
+            maxErr = max(maxErr, abs(a.levelDB - b.levelDB))
+            maxErr = max(maxErr, abs((a.loudnessDB ?? 0) - (b.loudnessDB ?? 99)))
+            if let ra = a.responseDB, let rb = b.responseDB {
+                for (va, vb) in zip(ra, rb) { maxErr = max(maxErr, abs((va ?? 0) - (vb ?? 99))) }
+            }
+            if let fa = a.fineResponseDB, let fb = b.fineResponseDB {
+                for (va, vb) in zip(fa, fb) { maxErr = max(maxErr, abs((va ?? 0) - (vb ?? 99))) }
+            }
+            if let ca = a.lowComplex, let cb = b.lowComplex {
+                for (va, vb) in zip(ca, cb) {
+                    if let va, let vb {
+                        maxErr = max(maxErr, hypot(va.re - vb.re, va.im - vb.im))
+                    }
+                }
+            }
+        }
+        let gRef = ToneMatch.levelMatchGains(ref, sampleRate: 48000)
+        let gRec = ToneMatch.levelMatchGains(recovered, sampleRate: 48000)
+        let gainErr = max(abs((gRef["jbl"] ?? 0) - (gRec["jbl"] ?? 99)),
+                          abs((gRef["mac"] ?? 0) - (gRec["mac"] ?? 99)),
+                          abs((gRef["spark"] ?? 0) - (gRec["spark"] ?? 99)))
+        check(maxErr < 1e-4 && gainErr < 1e-4,
+              String(format: "round-trip maxErr=%.2e gainErr=%.2e (Spark %.2f, Mac %.2f, JBL %.2f)",
+                     maxErr, gainErr, gRec["spark"] ?? 99, gRec["mac"] ?? 99, gRec["jbl"] ?? 99))
         return failures
     }
 }

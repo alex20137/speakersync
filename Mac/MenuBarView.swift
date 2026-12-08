@@ -89,7 +89,7 @@ struct MenuBarView: View {
                         .frame(width: 20)
                 }
                 .buttonStyle(.plain)
-                Slider(value: $model.masterDB, in: -40...6)
+                Slider(value: $model.masterDB, in: -40...12)
                     .disabled(model.masterMuted)
                 Text(model.masterMuted ? "Mute" : String(format: "%+.0f dB", model.masterDB))
                     .font(.caption.monospacedDigit())

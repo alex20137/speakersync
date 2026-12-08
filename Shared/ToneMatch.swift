@@ -38,6 +38,8 @@ enum ToneMatch {
         }
         return out
     }()
+    /// 1/12-octave low-frequency grid (40–255 Hz) used for crossover phase & polarity optimization.
+    static let lowPhaseBands: [Double] = fineBands.filter { $0 <= 255.0 }
     /// Legacy fixed octave peaking filters (Q 1.41).
     static let eqBands: [Double] = [63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
     static let eqQ = 1.41
@@ -586,12 +588,13 @@ enum ToneMatch {
         }
 
         // 3. Preserve headroom: Room EQ must never act like a broadband boost. If the K-weighted net
-        // loudness shift over the full band (or the 500 Hz–2 kHz calibration band) exceeds +1.5 dB,
+        // loudness shift over the full band (or the 500 Hz–2 kHz midrange guard) exceeds +1.5 dB,
         // smoothly scale down the positive-gain filters.
         let flatRef = [Double?](repeating: 0.0, count: bands.count)
         func netShift(_ fs: [ParametricBand]) -> Double {
             max(netLoudnessShiftDB(filters: fs, sampleRate: sampleRate),
-                kWeightedLevelDB(response: flatRef, filters: fs, bands: bands, sampleRate: sampleRate) ?? 0)
+                kWeightedLevelDB(response: flatRef, filters: fs, bands: bands, sampleRate: sampleRate,
+                                 minFreq: 500.0, maxFreq: 2000.0) ?? 0)
         }
         if netShift(curBands) > 1.5 {
             var lo = 0.0, hi = 1.0
@@ -829,17 +832,19 @@ enum ToneMatch {
     }
 
     /// Post-EQ ITU-R BS.1770 K-weighted perceived loudness (dB) integrated in linear power over
-    /// the standard 500 Hz–2 kHz band-limited pink-noise calibration band.
+    /// the broadband speech/music loudness band (`minFreq`–`maxFreq`, defaulting to `120 Hz–6 kHz`).
     /// Integrating linear power prevents a single narrow comb-filter null from dragging level down,
     /// and including `filters` ensures loudness matches *after* Room EQ is applied.
     static func kWeightedLevelDB(
         response: [Double?],
         filters: [ParametricBand]? = nil,
         bands: [Double] = analysisBands,
-        sampleRate: Double = 48000
+        sampleRate: Double = 48000,
+        minFreq: Double = 120.0,
+        maxFreq: Double = 6000.0
     ) -> Double? {
         guard response.count == bands.count else { return nil }
-        let idx = bands.indices.filter { bands[$0] >= 500.0 && bands[$0] <= 2000.0 && response[$0] != nil }
+        let idx = bands.indices.filter { bands[$0] >= minFreq && bands[$0] <= maxFreq && response[$0] != nil }
         guard idx.count >= 3 else { return nil }
         var pSum = 0.0, wSum = 0.0
         for b in idx {
@@ -874,7 +879,7 @@ enum ToneMatch {
     /// independently of level matching. Chosen so the bass speaker's measured output below the
     /// crossover = the system's mid level + `boostDB`, i.e. `boostDB − (its low-band level − system mid)`,
     /// clamped to −6…+12 dB. All from `responses` (same scale for all speakers, e.g. the absolute
-    /// `SlotMeasurement.responseDB`): system mid = the K-weighted 500 Hz–2 kHz level every speaker is
+    /// `SlotMeasurement.responseDB`): system mid = the K-weighted 120 Hz–6 kHz level every speaker is
     /// level-matched to (the quietest, within the −14 dB matching range) unless `systemMidDB` is given;
     /// the low band = power average 40 Hz…0.8 × crossover, after `bassFilters` (its Room EQ) if given.
     static func bassSetup(
@@ -885,7 +890,8 @@ enum ToneMatch {
         boostDB: Double = defaultBassBoostDB,
         systemMidDB: Double? = nil,
         bassFilters: [ParametricBand]? = nil,
-        sampleRate: Double = 48000
+        sampleRate: Double = 48000,
+        maxCrossoverHz: Double = 100.0
     ) -> (crossoverHz: Double, levelDB: Double)? {
         guard bassIndex < responses.count, let bassR = responses[bassIndex], bassR.count == bands.count,
               normalized(bassR, bands: bands) != nil else { return nil }
@@ -912,13 +918,14 @@ enum ToneMatch {
             }
             limit = max(limit, bands[b])
         }
-        // Strictly capped at 60...100 Hz so bass sent to the bass speaker remains non-localizable.
-        let crossover = max(60.0, min(100.0, (limit * 1.15 / 10.0).rounded() * 10.0))
+        // Strictly capped at 60...maxCrossoverHz (<= 80 Hz for off-center speakers) so bass remains non-localizable.
+        let xoCap = max(60.0, min(100.0, maxCrossoverHz))
+        let crossover = max(60.0, min(xoCap, (limit * 1.15 / 10.0).rounded() * 10.0))
 
         // System mid level: what level matching brings every speaker to.
         let mids = responses.compactMap { $0.flatMap { kWeightedLevelDB(response: $0, filters: nil, bands: bands, sampleRate: sampleRate) } }
         guard let quietest = mids.min(), let loudest = mids.max() else { return (crossover, 0) }
-        let systemMid = systemMidDB ?? max(quietest, loudest - 14)
+        let systemMid = systemMidDB ?? max(quietest, loudest + maxLevelMatchCutDB)
 
         // The bass speaker's own low band (absolute), power-averaged, after its Room EQ.
         var lowIdx = bands.indices.filter { bands[$0] >= 40 && bands[$0] <= crossover * 0.8 && bassR[$0] != nil }
@@ -943,12 +950,90 @@ enum ToneMatch {
         bassSetup(responses, bassIndex: bassIndex, thdByBand: nil, bands: analysisBands)
     }
 
+    /// Optimize bass-lane polarity (`±1`) and sub-cycle phase delay (`delayMs`) across the crossover
+    /// transition band `[0.65·fc, 1.5·fc]` using measured low-frequency complex transfer functions.
+    /// Avoids deep phase-cancellation dips between the bass speaker and mains right at the crossover.
+    static func optimizeBassPhase(
+        complexResponses: [[ComplexBin?]?],
+        bassIndex: Int,
+        crossoverHz: Double,
+        bands: [Double] = lowPhaseBands
+    ) -> (invertPolarity: Bool, delayMs: Double)? {
+        guard bassIndex >= 0, bassIndex < complexResponses.count,
+              let bassC = complexResponses[bassIndex], bassC.count == bands.count else { return nil }
+        let loF = crossoverHz * 0.65
+        let hiF = crossoverHz * 1.50
+        var points: [(freq: Double, mains: ComplexBin, bass: ComplexBin)] = []
+        for (i, f) in bands.enumerated() where f >= loF && f <= hiF {
+            guard let b = bassC[i], (b.re * b.re + b.im * b.im) > 1e-18 else { continue }
+            var sumRe = 0.0, sumIm = 0.0, cnt = 0
+            for (k, resp) in complexResponses.enumerated() where k != bassIndex {
+                if let resp, resp.count == bands.count, let m = resp[i],
+                   (m.re * m.re + m.im * m.im) > 1e-18 {
+                    sumRe += m.re; sumIm += m.im; cnt += 1
+                }
+            }
+            guard cnt > 0, (sumRe * sumRe + sumIm * sumIm) > 1e-18 else { continue }
+            points.append((f, ComplexBin(re: sumRe, im: sumIm), b))
+        }
+        guard points.count >= 3 else { return nil }
+
+        let rmsMains = sqrt(points.map { $0.mains.re * $0.mains.re + $0.mains.im * $0.mains.im }.reduce(0, +) / Double(points.count))
+        let rmsBass = sqrt(points.map { $0.bass.re * $0.bass.re + $0.bass.im * $0.bass.im }.reduce(0, +) / Double(points.count))
+        guard rmsMains > 1e-12, rmsBass > 1e-12 else { return nil }
+        let bassScale = rmsMains / rmsBass
+
+        let halfPeriodMs = min(6.25, 500.0 / max(crossoverHz, 40.0))
+        let steps = Int((halfPeriodMs / 0.25).rounded())
+        var bestScore = -Double.infinity
+        var bestInvert = false
+        var bestDelayMs = 0.0
+
+        for invert in [false, true] {
+            let pol = invert ? -1.0 : 1.0
+            for st in (-steps)...steps {
+                let delayMs = Double(st) * 0.25
+                var minDB = Double.infinity
+                var sumDB = 0.0
+                var wSum = 0.0
+                for pt in points {
+                    let phi = -2.0 * Double.pi * pt.freq * (delayMs / 1000.0)
+                    let c = cos(phi), s = sin(phi)
+                    let bRe = (pt.bass.re * c - pt.bass.im * s) * bassScale * pol
+                    let bIm = (pt.bass.re * s + pt.bass.im * c) * bassScale * pol
+                    let re = pt.mains.re + bRe
+                    let im = pt.mains.im + bIm
+                    let mag = max(sqrt(re * re + im * im) / rmsMains, 1e-4)
+                    let db = 20.0 * log10(mag)
+                    // Emphasize proximity to crossover center frequency.
+                    let distOct = abs(log2(pt.freq / max(crossoverHz, 40.0)))
+                    let w = exp(-distOct * distOct * 4.0)
+                    minDB = min(minDB, db)
+                    sumDB += db * w
+                    wSum += w
+                }
+                let meanDB = sumDB / max(wSum, 1e-9)
+                // Prefer constructive magnitude and minimal dip; slight tie-break for non-inverted & 0 delay.
+                let score = minDB + 0.35 * meanDB - (invert ? 0.08 : 0.0) - 0.015 * abs(delayMs)
+                if score > bestScore {
+                    bestScore = score
+                    bestInvert = invert
+                    bestDelayMs = delayMs
+                }
+            }
+        }
+        return (bestInvert, (bestDelayMs * 4.0).rounded() / 4.0)
+    }
+
     // MARK: Level Matching
 
-    /// Level-matching gains (dB per slot id, −14…0, 0.1 dB steps) for the usable (`ok`) speakers:
+    /// Maximum attenuation `levelMatchGains` will apply to pull louder speakers down to the quietest.
+    static let maxLevelMatchCutDB = -24.0
+
+    /// Level-matching gains (dB per slot id, −24…0, 0.1 dB steps) for the usable (`ok`) speakers:
     /// everyone is matched to the quietest. Uses `levelDB` (one estimator, one scale for every
     /// speaker — see `CalibrationAnalyzer.analyzeFull`) plus, when `filters` (Room EQ per slot id) are
-    /// given, the EQ's own K-weighted 500 Hz–2 kHz loudness change on that speaker's response, so
+    /// given, the EQ's own K-weighted 120 Hz–6 kHz loudness change on that speaker's response, so
     /// levels match after EQ.
     static func levelMatchGains(_ ms: [SlotMeasurement], filters: [String: [ParametricBand]] = [:],
                                 sampleRate: Double = 48000) -> [String: Double] {
@@ -966,6 +1051,6 @@ enum ToneMatch {
             post[m.id] = lvl
         }
         guard let minLevel = post.values.min() else { return [:] }
-        return post.mapValues { max(-14, min(0, ((minLevel - $0) * 10).rounded() / 10)) }
+        return post.mapValues { max(maxLevelMatchCutDB, min(0, ((minLevel - $0) * 10).rounded() / 10)) }
     }
 }

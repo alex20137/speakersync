@@ -160,6 +160,8 @@ struct SessionState: Codable, Equatable {
     var hfpMicWarning: String? = nil
     var autoLevel: AutoLevelSettings? = nil
     var testSoundBirds: Bool? = nil
+    /// Number of listening positions currently averaged into Room EQ / timing (1 = single-seat).
+    var seatCount: Int? = nil
 }
 
 /// Lightweight 12 Hz live telemetry pushed to subscribed iOS remotes while in foreground.
@@ -232,6 +234,8 @@ struct CalibrationPlan: Codable, Equatable {
     var chirpShape: ChirpShape? = .log
     /// Gentle high-frequency treble taper on Room EQ sweeps (undone in Farina deconvolution).
     var warmSweep: Bool? = nil
+    /// Multi-seat calibration: append this seat's sweeps to accumulate multi-position Room EQ & timing.
+    var addSeat: Bool? = nil
 
     /// Silence after each sweep, for the speaker's delay and the room's decay.
     static let sweepGap = 0.7
@@ -267,11 +271,16 @@ struct HeadingSample: Codable, Equatable {
     var turnDeg: Double
 }
 
+struct ComplexBin: Codable, Equatable {
+    var re: Double
+    var im: Double
+}
+
 struct SlotMeasurement: Codable, Identifiable, Equatable {
     var id: String
     var name: String
     var offsetMs: Double   // arrival time relative to expected, relative to the first speaker
-    var levelDB: Double    // received chirp level (dB, relative)
+    var levelDB: Double    // received sweep/chirp level (dB, relative)
     var snrDB: Double
     var jitterMs: Double   // spread across repetitions
     var ok: Bool
@@ -289,6 +298,10 @@ struct SlotMeasurement: Codable, Identifiable, Equatable {
     var thdBassPct: Double? = nil
     /// 1/12-octave windowed response (finer than `responseDB`), for narrow room-mode EQ. Optional.
     var fineResponseDB: [Double?]? = nil
+    /// 1/12-octave low-frequency complex transfer function (`ToneMatch.lowPhaseBands`, 40–250 Hz) for crossover phase optimization.
+    var lowComplex: [ComplexBin?]? = nil
+    /// Absolute K-weighted 50 ms early-integration transfer level (dB, same scale as `responseDB`).
+    var loudnessDB: Double? = nil
 
     var statusSymbol: String { !ok ? "xmark.octagon.fill" : driftMsPerSec != nil ? "exclamationmark.triangle.fill" : "checkmark.circle.fill" }
     var driftNote: String? {
@@ -356,6 +369,7 @@ enum ClientMessage: Codable {
     case setMeterSubscription(Bool)
     case setAutoLevel(AutoLevelSettings)
     case setTestSoundBirds(Bool)
+    case startAddSeatCalibration
 }
 
 /// Mac -> iPhone

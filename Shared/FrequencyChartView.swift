@@ -200,7 +200,8 @@ struct FrequencyChartView: View {
     private var activeSeries: [(index: Int, item: FrequencyCurveSeries)] {
         let indexed = Array(series.enumerated()).map { (index: $0.offset, item: $0.element) }
         if let id = selectedSpeakerID {
-            return indexed.filter { $0.item.id == id }
+            let filtered = indexed.filter { $0.item.id == id }
+            if !filtered.isEmpty { return filtered }
         }
         return indexed
     }
@@ -278,7 +279,7 @@ struct FrequencyChartView: View {
 
                 if showBefore {
                     ForEach(entry.item.frequencies.indices, id: \.self) { i in
-                        if let v = before[i] {
+                        if i < before.count, let v = before[i] {
                             LineMark(
                                 x: .value("Hz", entry.item.frequencies[i]),
                                 y: .value("dB", clampDB(v)),
@@ -293,7 +294,7 @@ struct FrequencyChartView: View {
 
                 if showAfter {
                     ForEach(entry.item.frequencies.indices, id: \.self) { i in
-                        if let v = after[i] {
+                        if i < after.count, let v = after[i] {
                             LineMark(
                                 x: .value("Hz", entry.item.frequencies[i]),
                                 y: .value("dB", clampDB(v)),
@@ -351,7 +352,8 @@ struct FrequencyChartView: View {
                     .font(.caption.weight(.semibold).monospacedDigit())
                 if activeSeries.count == 1 {
                     let s = activeSeries[0].item
-                    let b = s.normalizedMeasured()[idx]
+                    let norm = s.normalizedMeasured()
+                    let b = idx < norm.count ? norm[idx] : nil
                     let d = eqEnabled ? s.eqGainDB(at: idx) : 0
                     if let b {
                         Text(String(format: "Before %+.1f dB", b))

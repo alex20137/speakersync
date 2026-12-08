@@ -190,8 +190,11 @@ struct DetailedAnalysis {
     /// Per-speaker THD (%) per `ToneMatch.analysisBands` band.
     let thdByBand: [[Double?]?]
     /// Per-speaker windowed response from the timing chirps (`ToneMatch.analysisBands`, absolute
-    /// transfer dB — the source of every `levelDB`). nil when not heard.
+    /// transfer dB — baseline before sweep upgrade). nil when not heard.
     var chirpResponsesDB: [[Double?]?] = []
+    /// Per-speaker 1/12-octave complex transfer function (`ToneMatch.lowPhaseBands`, 40–255 Hz)
+    /// for crossover phase/polarity alignment. nil entries where SNR is insufficient.
+    var lowComplexResponses: [[ComplexBin?]?] = []
 }
 
 enum CalibrationError: LocalizedError {
@@ -209,6 +212,45 @@ enum CalibrationError: LocalizedError {
 }
 
 enum CalibrationAnalyzer {
+    /// Maximum per-speaker pre-attenuation applied during re-calibration to keep loud speakers comfortable.
+    static let maxCalibrationPreAttenDB: Double = -14.0
+
+    /// Restores raw unattenuated speaker transfer functions when louder speakers were played pre-attenuated
+    /// during calibration (`preAttenDB[uid] <= 0`). Re-normalizes relative `levelDB` so the loudest speaker is 0 dB.
+    static func compensatePreAttenuation(_ measurements: [SlotMeasurement], preAttenDB: [String: Double]) -> [SlotMeasurement] {
+        var out = measurements
+        var anyComp = false
+        for i in out.indices where out[i].ok {
+            let raw = preAttenDB[out[i].id] ?? 0
+            let att = max(maxCalibrationPreAttenDB, min(0.0, raw.isFinite ? raw : 0.0))
+            guard att < -1e-6 else { continue }
+            anyComp = true
+            let compDB = -att
+            let compLin = pow(10.0, compDB / 20.0)
+            if out[i].levelDB.isFinite && out[i].levelDB > -119 {
+                out[i].levelDB += compDB
+            }
+            if let l = out[i].loudnessDB, l.isFinite, l > -119 {
+                out[i].loudnessDB = l + compDB
+            }
+            if let resp = out[i].responseDB {
+                out[i].responseDB = resp.map { $0.map { $0 + compDB } }
+            }
+            if let fine = out[i].fineResponseDB {
+                out[i].fineResponseDB = fine.map { $0.map { $0 + compDB } }
+            }
+            if let cx = out[i].lowComplex {
+                out[i].lowComplex = cx.map { $0.map { ComplexBin(re: $0.re * compLin, im: $0.im * compLin) } }
+            }
+        }
+        if anyComp, let maxL = out.filter({ $0.ok && $0.levelDB.isFinite && $0.levelDB > -119 }).map(\.levelDB).max() {
+            for i in out.indices where out[i].ok && out[i].levelDB.isFinite && out[i].levelDB > -119 {
+                out[i].levelDB -= maxL
+            }
+        }
+        return out
+    }
+
     /// Finds the arrival time of every chirp in `recording` and returns per-speaker offsets.
     /// Offsets are relative (the earliest speaker is 0 ms), so no clock sync between devices is needed:
     /// all chirps are scheduled on the Mac's single output clock at exactly known spacings.
@@ -282,22 +324,28 @@ enum CalibrationAnalyzer {
         // Global Mac↔mic crystal mismatch in ppm (median across non-drifting speakers; 1 ms/s = 1000 ppm).
         let clockDriftPPM = refClockSlopes.isEmpty ? 0.0 : median(refClockSlopes) * 1000.0
 
-        // Levels: one estimator for every speaker. Each chirp is deconvolved and frequency-dependent
-        // windowed (direct sound + early reflections, like the sweep FDW), power-averaged over the
-        // reps, then K-weighted over 500 Hz–2 kHz. Too quiet for that → matched-filter amplitude,
-        // mapped onto the same scale by the speakers that have both.
+        // Levels: one estimator for every speaker. Each chirp is deconvolved and windowed over a 50 ms
+        // early-integration window (direct sound + early reflections matching ear loudness integration),
+        // power-averaged over the reps, then K-weighted across `120 Hz–6 kHz` (replaced by the full
+        // deconvolved sweep's 50 ms loudness window when present). Too quiet for that -> matched-filter
+        // amplitude, mapped onto the same scale by speakers that have both. Meanwhile `chirpResponses`
+        // keeps the narrow 8-cycle FDW for `splicedFallback` Room EQ.
         var chirpResponses = [[Double?]?](repeating: nil, count: n)
+        var chirpLoudnessResponses = [[Double?]?](repeating: nil, count: n)
         let chirpTmpl = Chirp.forPlan(plan, sampleRate: sr)
         let chirpInv = Chirp.inverseForPlan(plan, sampleRate: sr)
         let chirpRef = fftConvolve(chirpTmpl, chirpInv)
         var kLevel = [Double?](repeating: nil, count: n)
         var pkLevel = [Double?](repeating: nil, count: n)
         for k in 0..<n where ms[k].ok {
-            let resp = chirpWindowedResponse(recording, sampleRate: sr, plan: plan, template: chirpTmpl,
-                                             inverse: chirpInv, refIR: chirpRef,
-                                             arrivals: usedHits[k].map(\.index), anchor: anchor)
-            chirpResponses[k] = resp
-            kLevel[k] = resp.flatMap { ToneMatch.kWeightedLevelDB(response: $0, filters: nil, bands: ToneMatch.analysisBands, sampleRate: sr) }
+            let (fdwResp, loudResp) = chirpWindowedSpectra(recording, sampleRate: sr, plan: plan, template: chirpTmpl,
+                                                           inverse: chirpInv, refIR: chirpRef,
+                                                           arrivals: usedHits[k].map(\.index), anchor: anchor)
+            chirpResponses[k] = fdwResp
+            chirpLoudnessResponses[k] = loudResp
+            kLevel[k] = (loudResp ?? fdwResp).flatMap {
+                ToneMatch.kWeightedLevelDB(response: $0, filters: nil, bands: ToneMatch.analysisBands, sampleRate: sr)
+            }
             let vals = usedHits[k].map { Double($0.value) }
             if !vals.isEmpty { pkLevel[k] = 20 * log10(max(median(vals), 1e-9)) }
         }
@@ -306,13 +354,16 @@ enum CalibrationAnalyzer {
             return a - b
         })
         for k in 0..<n where ms[k].ok {
-            ms[k].levelDB = kLevel[k] ?? pkLevel[k].map { $0 + calib } ?? -120
+            let lvl = kLevel[k] ?? pkLevel[k].map { $0 + calib } ?? -120
+            ms[k].levelDB = lvl
+            if lvl > -119 { ms[k].loudnessDB = lvl }
         }
 
         var impulses = [ImpulseAnalysis?](repeating: nil, count: n)
         var fineResponses = [[Double?]?](repeating: nil, count: n)
         var thdBass = [Double?](repeating: nil, count: n)
         var thdBands = [[Double?]?](repeating: nil, count: n)
+        var lowComplex = [[ComplexBin?]?](repeating: nil, count: n)
 
         if let sweepDur = plan.sweepDuration {
             let fallbackResp = sweepResponses(recording, sr: sr, plan: plan, sweepDuration: sweepDur, anchor: anchor,
@@ -334,6 +385,8 @@ enum CalibrationAnalyzer {
             let midBands = ToneMatch.analysisBands.indices.filter {
                 ToneMatch.analysisBands[$0] >= 300 && ToneMatch.analysisBands[$0] <= 3200
             }
+            var sweepLoudSpecs = [[Double?]?](repeating: nil, count: n)
+            var sweepKLevel = [Double?](repeating: nil, count: n)
 
             for k in 0..<n where ms[k].ok {
                 let start = anchor + Int((plan.sweepStart(k) * sr).rounded()) + Int((rawOffset[k] / 1000 * sr).rounded()) - pre
@@ -378,10 +431,59 @@ enum CalibrationAnalyzer {
                             fineResponses[k] = fdwFine
                             thdBands[k] = imp.thdByBand
                             thdBass[k] = imp.thdBassPct
+                            lowComplex[k] = fdwLowComplex(
+                                rir: imp.rir, peakIndex: imp.peakIndex,
+                                refIR: refIR, refPeakIndex: refPeak,
+                                sampleRate: sr, bands: ToneMatch.lowPhaseBands
+                            )
+                            let loudSpec = loudnessSpectrum(
+                                rir: imp.rir, peakIndex: imp.peakIndex,
+                                refIR: refIR, refPeakIndex: refPeak,
+                                sampleRate: sr, bands: ToneMatch.analysisBands
+                            )
+                            sweepLoudSpecs[k] = loudSpec
+                            sweepKLevel[k] = ToneMatch.kWeightedLevelDB(
+                                response: loudSpec,
+                                filters: nil,
+                                bands: ToneMatch.analysisBands,
+                                sampleRate: sr
+                            ) ?? ToneMatch.kWeightedLevelDB(
+                                response: fdwCoarse,
+                                filters: nil,
+                                bands: ToneMatch.analysisBands,
+                                sampleRate: sr
+                            )
                         }
                     }
                 }
                 ms[k].responseDB = chosenResp
+            }
+
+            // Upgrade perceived loudness from the 40 ms timing chirp to the full-band (120 Hz–6 kHz)
+            // 50 ms early-integration sweep response, mapping any non-FDW speakers onto the exact same scale
+            // using the shared 200 Hz–6 kHz chirp passband so fallback offsets have zero low-band tilt bias.
+            let diffs = (0..<n).compactMap { k -> Double? in
+                guard ms[k].ok, sweepKLevel[k] != nil,
+                      let fullR = sweepLoudSpecs[k] ?? ms[k].responseDB,
+                      let chirpR = chirpLoudnessResponses[k] ?? chirpResponses[k],
+                      let sShared = ToneMatch.kWeightedLevelDB(response: fullR, filters: nil, bands: ToneMatch.analysisBands, sampleRate: sr, minFreq: 200.0, maxFreq: 6000.0),
+                      let cShared = ToneMatch.kWeightedLevelDB(response: chirpR, filters: nil, bands: ToneMatch.analysisBands, sampleRate: sr, minFreq: 200.0, maxFreq: 6000.0) else { return nil }
+                return sShared - cShared
+            }
+            if !diffs.isEmpty {
+                let sweepOffset = median(diffs)
+                for k in 0..<n where ms[k].ok {
+                    let absLvl = sweepKLevel[k] ?? (ms[k].levelDB + sweepOffset)
+                    ms[k].levelDB = absLvl
+                    if absLvl > -119 { ms[k].loudnessDB = absLvl }
+                }
+            } else if sweepKLevel.contains(where: { $0 != nil }) {
+                for k in 0..<n where ms[k].ok {
+                    if let sk = sweepKLevel[k] {
+                        ms[k].levelDB = sk
+                        if sk > -119 { ms[k].loudnessDB = sk }
+                    }
+                }
             }
         }
 
@@ -403,7 +505,8 @@ enum CalibrationAnalyzer {
             fineResponsesDB: fineResponses,
             thdBassPct: thdBass,
             thdByBand: thdBands,
-            chirpResponsesDB: chirpResponses
+            chirpResponsesDB: chirpResponses,
+            lowComplexResponses: lowComplex
         )
     }
 
@@ -724,49 +827,65 @@ enum CalibrationAnalyzer {
 
     // MARK: Windowed Chirp Response (levels, and the fallback when a sweep can't be deconvolved)
 
-    /// A speaker's windowed frequency response from its timing chirps: each chirp is deconvolved
-    /// into an impulse response and frequency-dependent windowed exactly like the sweep FDW (direct
-    /// sound + early reflections, no reverb), band powers are averaged over the chirps, and bands
-    /// that don't clear the room noise (8×) or lie outside the chirp's range are nil.
-    static func chirpWindowedResponse(_ rec: [Float], sampleRate sr: Double, plan: CalibrationPlan,
-                                      template: [Float], inverse: [Float], refIR: [Float],
-                                      arrivals: [Int], anchor: Int) -> [Double?]? {
+    /// Computes both the 8-cycle FDW spectrum (for EQ) and the 50 ms early-integration spectrum
+    /// (for SPL level matching) from the speaker's timing chirps with a single convolution per hit.
+    static func chirpWindowedSpectra(_ rec: [Float], sampleRate sr: Double, plan: CalibrationPlan,
+                                     template: [Float], inverse: [Float], refIR: [Float],
+                                     arrivals: [Int], anchor: Int) -> (fdw: [Double?]?, loudness: [Double?]?) {
         let m = template.count
         let pre = Int(0.02 * sr), post = Int(0.10 * sr)
         let segLen = pre + m + post
         let bands = ToneMatch.analysisBands
         let center = pre + m - 1
-        var sig = [Double](repeating: 0, count: bands.count)
+        var sigFDW = [Double](repeating: 0, count: bands.count)
+        var sigLoud = [Double](repeating: 0, count: bands.count)
         var used = 0
         for a in arrivals {
             let start = a - pre
             guard start >= 0, start + segLen <= rec.count else { continue }
             let rir = fftConvolve(Array(rec[start..<(start + segLen)]), inverse)
-            let p = fdwBandPowers(rir, center: center, sampleRate: sr, bands: bands, cycles: 8, averageCluster: true)
-            for b in bands.indices { sig[b] += p[b] }
+            let pf = fdwBandPowers(rir, center: center, sampleRate: sr, bands: bands, cycles: 8, averageCluster: true)
+            let pl = loudnessBandPowers(rir, center: center, sampleRate: sr, bands: bands)
+            for b in bands.indices {
+                sigFDW[b] += pf[b]
+                sigLoud[b] += pl[b]
+            }
             used += 1
         }
-        guard used > 0 else { return nil }
-        let ref = fdwBandPowers(refIR, center: m - 1, sampleRate: sr, bands: bands, cycles: 8, averageCluster: true)
-        var noise: [Double]?
+        guard used > 0 else { return (nil, nil) }
+        let refFDW = fdwBandPowers(refIR, center: m - 1, sampleRate: sr, bands: bands, cycles: 8, averageCluster: true)
+        let refLoud = loudnessBandPowers(refIR, center: m - 1, sampleRate: sr, bands: bands)
+        var noiseFDW: [Double]?
+        var noiseLoud: [Double]?
         let nzStart = anchor - Int(0.03 * sr) - segLen
         if nzStart >= 0, nzStart + segLen <= rec.count {
             let rir = fftConvolve(Array(rec[nzStart..<(nzStart + segLen)]), inverse)
-            noise = fdwBandPowers(rir, center: center, sampleRate: sr, bands: bands, cycles: 8, averageCluster: true)
+            noiseFDW = fdwBandPowers(rir, center: center, sampleRate: sr, bands: bands, cycles: 8, averageCluster: true)
+            noiseLoud = loudnessBandPowers(rir, center: center, sampleRate: sr, bands: bands, noiseWindow: true)
         }
         let fLo = plan.f0 * 1.3, fHi = plan.f1 / 1.3
-        let out: [Double?] = bands.indices.map { b in
-            let f = bands[b]
-            guard f >= fLo, f <= fHi, ref[b] > 1e-18 else { return nil }
-            var s = sig[b] / Double(used)
-            if let nz = noise?[b] {
-                guard s > nz * 8 else { return nil }
-                s -= nz
+        func build(_ sig: [Double], _ ref: [Double], _ noise: [Double]?) -> [Double?]? {
+            let out: [Double?] = bands.indices.map { b in
+                let f = bands[b]
+                guard f >= fLo, f <= fHi, ref[b] > 1e-18 else { return nil }
+                var s = sig[b] / Double(used)
+                if let nz = noise?[b] {
+                    guard s > nz * 8 else { return nil }
+                    s -= nz
+                }
+                guard s > 1e-18 else { return nil }
+                return 10 * log10(s / ref[b])
             }
-            guard s > 1e-18 else { return nil }
-            return 10 * log10(s / ref[b])
+            return out.contains { $0 != nil } ? out : nil
         }
-        return out.contains { $0 != nil } ? out : nil
+        return (build(sigFDW, refFDW, noiseFDW), build(sigLoud, refLoud, noiseLoud))
+    }
+
+    static func chirpWindowedResponse(_ rec: [Float], sampleRate sr: Double, plan: CalibrationPlan,
+                                      template: [Float], inverse: [Float], refIR: [Float],
+                                      arrivals: [Int], anchor: Int) -> [Double?]? {
+        chirpWindowedSpectra(rec, sampleRate: sr, plan: plan, template: template, inverse: inverse,
+                             refIR: refIR, arrivals: arrivals, anchor: anchor).fdw
     }
 
     /// Fallback response for a speaker whose sweep couldn't be deconvolved: the windowed chirp
@@ -939,58 +1058,145 @@ enum CalibrationAnalyzer {
         }
     }
 
+    private static func fdwWindowSeconds(freq: Double, cycles: Double) -> (left: Double, right: Double) {
+        let left = min(0.004, max(0.0015, 0.5 * cycles / freq))
+        let right = freq < ToneMatch.schroederHz
+            ? min(0.25, max(0.08, 15.0 / freq))
+            : min(0.10, max(0.0025, cycles / freq))
+        return (left, right)
+    }
+
+    private static func fdwComplexDFT(_ buf: [Float], center: Int, sampleRate sr: Double,
+                                      freq: Double, leftSec: Double, rightSec: Double,
+                                      fadeFrac: Double = 0.65) -> ComplexBin {
+        let nL = max(8, Int((leftSec * sr).rounded()))
+        let nR = max(16, Int((rightSec * sr).rounded()))
+        let start = max(0, center - nL)
+        let end = min(buf.count, center + nR)
+        guard end > start + 4 else { return ComplexBin(re: 0, im: 0) }
+        let fadeStart = center + Int(Double(nR) * fadeFrac)
+        let fadeLen = max(1, (center + nR) - fadeStart)
+        let w = 2.0 * Double.pi * freq / sr
+        var re = 0.0, im = 0.0
+        for i in start..<end {
+            let win: Double
+            if i < center {
+                let t = Double(i - (center - nL)) / Double(nL)
+                win = 0.5 - 0.5 * cos(Double.pi * max(0, min(1, t)))
+            } else if i >= fadeStart {
+                let t = Double(i - fadeStart) / Double(fadeLen)
+                win = 0.5 + 0.5 * cos(Double.pi * max(0, min(1, t)))
+            } else {
+                win = 1.0
+            }
+            let v = Double(buf[i]) * win
+            let ph = w * Double(i - center)
+            re += v * cos(ph)
+            im -= v * sin(ph)
+        }
+        return ComplexBin(re: re, im: im)
+    }
+
+    /// Frequency-independent early-integration spectrum (−4 ms…+50 ms around `peakIndex`)
+    /// matching human ear loudness integration across direct sound and early cabinet/wall reflections
+    /// (instead of the narrow 2.5 ms HF FDW window used for Room EQ), while rejecting late reverb
+    /// and negative-time Farina harmonics.
+    static func loudnessSpectrum(
+        rir: [Float],
+        peakIndex: Int,
+        refIR: [Float],
+        refPeakIndex: Int,
+        sampleRate sr: Double,
+        bands: [Double] = ToneMatch.analysisBands
+    ) -> [Double?] {
+        let nzCenter = peakIndex - Int(0.66 * sr)
+        let hasNoiseRef = nzCenter - Int(0.05 * sr) >= 0 && nzCenter + Int(0.05 * sr) < rir.count
+        let sig = loudnessBandPowers(rir, center: peakIndex, sampleRate: sr, bands: bands)
+        let ref = loudnessBandPowers(refIR, center: refPeakIndex, sampleRate: sr, bands: bands)
+        let nz: [Double]? = hasNoiseRef
+            ? loudnessBandPowers(rir, center: nzCenter, sampleRate: sr, bands: bands, noiseWindow: true)
+            : nil
+        return bands.indices.map { b -> Double? in
+            guard ref[b] > 1e-18, sig[b] > 1e-18 else { return nil }
+            if let nz, sig[b] < nz[b] * 10.0 { return nil }
+            return 10.0 * log10(sig[b] / ref[b])
+        }
+    }
+
+    static func loudnessBandPowers(_ buf: [Float], center: Int, sampleRate sr: Double, bands: [Double],
+                                   noiseWindow: Bool = false) -> [Double] {
+        let offsets: [Double] = [pow(2.0, -1.0 / 12.0), 1.0, pow(2.0, 1.0 / 12.0)]
+        let leftSec = 0.004
+        let rightSec = 0.050
+        return bands.map { fc -> Double in
+            var p = 0.0
+            for mult in offsets {
+                let f = fc * mult
+                if f < ToneMatch.sweepF0 * 0.9 || f > ToneMatch.sweepF1 * 1.05 { continue }
+                let _ = noiseWindow
+                let c = fdwComplexDFT(buf, center: center, sampleRate: sr, freq: f,
+                                      leftSec: leftSec, rightSec: rightSec, fadeFrac: 0.70)
+                p += c.re * c.re + c.im * c.im
+            }
+            return p
+        }
+    }
+
+    /// Frequency-dependent windowed complex transfer function `S(f) / R(f)` across `bands` (40–255 Hz)
+    /// for sub-to-mains crossover phase/polarity optimization.
+    static func fdwLowComplex(
+        rir: [Float],
+        peakIndex: Int,
+        refIR: [Float],
+        refPeakIndex: Int,
+        sampleRate sr: Double,
+        bands: [Double] = ToneMatch.lowPhaseBands,
+        cycles: Double = 8.0
+    ) -> [ComplexBin?] {
+        let nzCenter = peakIndex - Int(0.66 * sr)
+        let hasNoiseRef = nzCenter - Int(0.05 * sr) >= 0 && nzCenter + Int(0.05 * sr) < rir.count
+        return bands.map { fc -> ComplexBin? in
+            if fc < ToneMatch.sweepF0 * 0.9 || fc > ToneMatch.sweepF1 * 1.05 { return nil }
+            let win = fdwWindowSeconds(freq: fc, cycles: cycles)
+            let s = fdwComplexDFT(rir, center: peakIndex, sampleRate: sr, freq: fc, leftSec: win.left, rightSec: win.right)
+            let r = fdwComplexDFT(refIR, center: refPeakIndex, sampleRate: sr, freq: fc, leftSec: win.left, rightSec: win.right)
+            let sSq = s.re * s.re + s.im * s.im
+            let rSq = r.re * r.re + r.im * r.im
+            guard sSq > 1e-18, rSq > 1e-18 else { return nil }
+            if hasNoiseRef {
+                let nzRight = min(win.right, 0.05), nzLeft = min(win.left, 0.004)
+                let lenScale = (win.left + win.right) / max(nzLeft + nzRight, 1e-4)
+                let nz = fdwComplexDFT(rir, center: nzCenter, sampleRate: sr, freq: fc, leftSec: nzLeft, rightSec: nzRight)
+                let nzSq = (nz.re * nz.re + nz.im * nz.im) * lenScale
+                if sSq < nzSq * 10.0 { return nil }
+            }
+            return ComplexBin(
+                re: (s.re * r.re + s.im * r.im) / rSq,
+                im: (s.im * r.re - s.re * r.im) / rSq
+            )
+        }
+    }
+
     /// Windowed DFT band powers of `buf` around `center` with the FDW windows (left 1.5–4 ms; right
     /// `cycles` cycles above Schroeder, 15 cycles / 80–250 ms below). `noiseWindow`: the shorter
     /// noise-reference window, scaled to the signal window's length.
     static func fdwBandPowers(_ buf: [Float], center: Int, sampleRate sr: Double, bands: [Double],
                               cycles: Double = 8, averageCluster: Bool = true, noiseWindow: Bool = false) -> [Double] {
-        func evalBandPower(_ freq: Double, leftSec: Double, rightSec: Double) -> Double {
-            let nL = max(8, Int((leftSec * sr).rounded()))
-            let nR = max(16, Int((rightSec * sr).rounded()))
-            let start = max(0, center - nL)
-            let end = min(buf.count, center + nR)
-            guard end > start + 4 else { return 0 }
-            let fadeStart = center + Int(Double(nR) * 0.65)
-            let fadeLen = max(1, (center + nR) - fadeStart)
-            let w = 2.0 * Double.pi * freq / sr
-            var re = 0.0, im = 0.0
-            for i in start..<end {
-                let win: Double
-                if i < center {
-                    let t = Double(i - (center - nL)) / Double(nL)
-                    win = 0.5 - 0.5 * cos(Double.pi * max(0, min(1, t)))
-                } else if i >= fadeStart {
-                    let t = Double(i - fadeStart) / Double(fadeLen)
-                    win = 0.5 + 0.5 * cos(Double.pi * max(0, min(1, t)))
-                } else {
-                    win = 1.0
-                }
-                let v = Double(buf[i]) * win
-                let ph = w * Double(i - center)
-                re += v * cos(ph)
-                im -= v * sin(ph)
-            }
-            return re * re + im * im
-        }
         let offsets: [Double] = averageCluster ? [pow(2.0, -1.0 / 12.0), 1.0, pow(2.0, 1.0 / 12.0)] : [1.0]
         return bands.map { fc -> Double in
-            let leftSec = min(0.004, max(0.0015, 0.5 * cycles / fc))
-            let rightSec: Double
-            if fc < ToneMatch.schroederHz {
-                rightSec = min(0.25, max(0.08, 15.0 / fc))
-            } else {
-                rightSec = min(0.10, max(0.0025, cycles / fc))
-            }
+            let win = fdwWindowSeconds(freq: fc, cycles: cycles)
             var p = 0.0
             for mult in offsets {
                 let f = fc * mult
                 if f < ToneMatch.sweepF0 * 0.9 || f > ToneMatch.sweepF1 * 1.05 { continue }
                 if noiseWindow {
-                    let nzRight = min(rightSec, 0.05), nzLeft = min(leftSec, 0.004)
-                    let lenScale = (leftSec + rightSec) / max(nzLeft + nzRight, 1e-4)
-                    p += evalBandPower(f, leftSec: nzLeft, rightSec: nzRight) * lenScale
+                    let nzRight = min(win.right, 0.05), nzLeft = min(win.left, 0.004)
+                    let lenScale = (win.left + win.right) / max(nzLeft + nzRight, 1e-4)
+                    let c = fdwComplexDFT(buf, center: center, sampleRate: sr, freq: f, leftSec: nzLeft, rightSec: nzRight)
+                    p += (c.re * c.re + c.im * c.im) * lenScale
                 } else {
-                    p += evalBandPower(f, leftSec: leftSec, rightSec: rightSec)
+                    let c = fdwComplexDFT(buf, center: center, sampleRate: sr, freq: f, leftSec: win.left, rightSec: win.right)
+                    p += c.re * c.re + c.im * c.im
                 }
             }
             return p

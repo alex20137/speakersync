@@ -5,16 +5,17 @@ import AudioToolbox
 
 struct Rig {
     let rs = RenderState()
-    let n = 512
+    let n: Int
     let slots: [SlotLayout]
     let outABL: UnsafeMutableAudioBufferListPointer
     let bufs: [UnsafeMutablePointer<Float>]
     let inABL: UnsafeMutableAudioBufferListPointer
     var file: (l: [Float], r: [Float]) = ([], [])
 
-    init(slots: [SlotLayout], settings: UpmixSettings, delays: [Int32]? = nil) {
+    init(slots: [SlotLayout], settings: UpmixSettings, delays: [Int32]? = nil, n: Int = 512, sampleRate: Double = 48000) {
+        self.n = n
         self.slots = slots
-        rs.configure(sampleRate: 48000)
+        rs.configure(sampleRate: sampleRate)
         for s in slots.indices {
             rs.bufferSlot[s] = Int32(s); rs.bufferChanOffset[s] = 0
             rs.slotChannels[s] = Int32(slots[s].channels); rs.targetGain[s] = 1
@@ -26,7 +27,7 @@ struct Rig {
         rs.levelMatchModes = false
         rs.setLayout(slots, settings: settings)
         outABL = AudioBufferList.allocate(maximumBuffers: slots.count)
-        bufs = slots.map { UnsafeMutablePointer<Float>.allocate(capacity: 512 * max($0.channels, 1)) }
+        bufs = slots.map { UnsafeMutablePointer<Float>.allocate(capacity: n * max($0.channels, 1)) }
         for s in slots.indices {
             outABL[s] = AudioBuffer(mNumberChannels: UInt32(slots[s].channels),
                                     mDataByteSize: UInt32(n * slots[s].channels * 4), mData: bufs[s])
@@ -1660,7 +1661,7 @@ struct RenderTest {
             let D = 9600 + 240                                     // MacBook waits 200 ms for Bluetooth
             func level(_ l: [Float], _ r: [Float]) -> (out: [Float], gain: [Float]) {
                 var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
-                var rig = Rig(slots: lay, settings: st, delays: [9600, 0, 720])
+                let rig = Rig(slots: lay, settings: st, delays: [9600, 0, 720])
                 rig.rs.slotIsBluetooth[1] = true; rig.rs.slotIsBluetooth[2] = true
                 rig.rs.masterTarget = Float(pow(10, -3.0 / 20))
                 rig.rs.setBassManagement(on: true, slot: 2, crossoverHz: 85, levelDB: 0, virtualBass: 0.35, keepFrontBass: true, sampleRate: 48000)
@@ -2170,7 +2171,7 @@ struct RenderTest {
             }
             // Channel walk: chimes mode plays gently across 7.1.4 steps with strong 60 Hz LFE at step 3 and < 4% hiss.
             var st = UpmixSettings(); st.mode = .surround
-            var rig = Rig(slots: lay, settings: st)
+            let rig = Rig(slots: lay, settings: st)
             rig.rs.startChannelWalk(format: .s714)
             let zero = [Float](repeating: 0, count: 512)
             rig.rs.setFile(left: zero, right: zero)
@@ -2266,7 +2267,7 @@ struct RenderTest {
         // 53. Decoupled surround SPSC bridge: pushSurroundInput + useSurroundBridge routes 5.1 discrete channels cleanly.
         do {
             var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
-            var rig = Rig(slots: ringLay, settings: st)
+            let rig = Rig(slots: ringLay, settings: st)
             rig.rs.setDiscreteChannels(chans(.s51))
             rig.rs.resetSurroundBridge()
             rig.rs.useSurroundBridge = true
@@ -2300,6 +2301,551 @@ struct RenderTest {
                   String(format: "surround SPSC bridge (Ls 400Hz): discrete=%@, rearE=%.3f macE=%.4f",
                          rig.rs.discreteActive ? "yes" : "no", eRear, eMac))
             inP.deallocate()
+        }
+
+        // 54. Property-pull surround bridge + silence drain (pushSurroundInterleaved -> pushSurroundSilence).
+        do {
+            var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+            let rig = Rig(slots: ringLay, settings: st)
+            rig.rs.setDiscreteChannels(chans(.s51))
+            rig.rs.resetSurroundBridge()
+            rig.rs.surroundBridgeTargetFill = 2048
+            rig.rs.useSurroundBridge = true
+            rig.rs.source = .multichannel
+            let nB = 512, chB = 6
+            let inP = UnsafeMutablePointer<Float>.allocate(capacity: nB * chB)
+            defer { inP.deallocate() }
+            var outRearL = [Float]()
+            var ph = 0.0
+            let w0 = 2.0 * Double.pi * 400.0 / 48000.0
+            for cyc in 0..<32 {
+                inP.update(repeating: 0, count: nB * chB)
+                for i in 0..<nB {
+                    inP[i * chB + 4] = Float(0.25 * sin(ph))
+                    ph += w0
+                }
+                rig.rs.pushSurroundInterleaved(inP, frames: nB, channels: chB)
+                if cyc >= 4 {
+                    rig.rs.render(UnsafePointer(rig.inABL.unsafePointer), rig.outABL.unsafeMutablePointer)
+                    for i in 0..<nB { outRearL.append(rig.bufs[1][i]) }
+                }
+            }
+            let activeE = energy(outRearL, from: 4096)
+            let isDiscrete = rig.rs.discreteActive
+            var drainPeak: Float = 0
+            for cyc in 0..<14 {
+                rig.rs.pushSurroundSilence(frames: nB, channels: chB)
+                rig.rs.render(UnsafePointer(rig.inABL.unsafePointer), rig.outABL.unsafeMutablePointer)
+                if cyc >= 10 {
+                    for i in 0..<nB { drainPeak = max(drainPeak, abs(rig.bufs[1][i])) }
+                }
+            }
+            check(isDiscrete && activeE > 10.0 && drainPeak < 1e-4,
+                  String(format: "property-pull surround bridge + silence drain: discrete=%@, activeE=%.2f drainPeak=%.2e",
+                         isDiscrete ? "yes" : "no", activeE, drainPeak))
+        }
+
+        // 55. Surround bridge H1 underrun unprime & M3 overrun forward jump.
+        do {
+            var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+            let rig = Rig(slots: ringLay, settings: st)
+            rig.rs.setDiscreteChannels(chans(.s51))
+            rig.rs.resetSurroundBridge()
+            rig.rs.surroundBridgeTargetFill = 2048
+            rig.rs.useSurroundBridge = true
+            rig.rs.source = .multichannel
+            let nB = 512, chB = 6
+            let inP = UnsafeMutablePointer<Float>.allocate(capacity: nB * chB)
+            defer { inP.deallocate() }
+            var ph = 0.0
+            let w0 = 2.0 * Double.pi * 400.0 / 48000.0
+            func fillTone() {
+                inP.update(repeating: 0, count: nB * chB)
+                for i in 0..<nB {
+                    inP[i * chB + 4] = Float(0.25 * sin(ph))
+                    ph += w0
+                }
+            }
+            for cyc in 0..<12 {
+                fillTone()
+                rig.rs.pushSurroundInterleaved(inP, frames: nB, channels: chB)
+                if cyc >= 4 {
+                    rig.rs.render(UnsafePointer(rig.inABL.unsafePointer), rig.outABL.unsafeMutablePointer)
+                }
+            }
+            // H1 underrun: stop pushing and render 12 cycles -> unprimes cleanly to silence.
+            var stallTailPeak: Float = 0
+            for cyc in 0..<12 {
+                rig.rs.render(UnsafePointer(rig.inABL.unsafePointer), rig.outABL.unsafeMutablePointer)
+                if cyc >= 8 {
+                    for i in 0..<nB { stallTailPeak = max(stallTailPeak, abs(rig.bufs[1][i])) }
+                }
+            }
+            // M3 overrun: burst > target + 2048 frames, single render forward-jumps to target, then 12 silent cycles drain cleanly.
+            for _ in 0..<10 {
+                fillTone()
+                rig.rs.pushSurroundInterleaved(inP, frames: nB, channels: chB)
+            }
+            rig.rs.render(UnsafePointer(rig.inABL.unsafePointer), rig.outABL.unsafeMutablePointer)
+            var overrunDrainPeak: Float = 0
+            for cyc in 0..<12 {
+                rig.rs.pushSurroundSilence(frames: nB, channels: chB)
+                rig.rs.render(UnsafePointer(rig.inABL.unsafePointer), rig.outABL.unsafeMutablePointer)
+                if cyc >= 8 {
+                    for i in 0..<nB { overrunDrainPeak = max(overrunDrainPeak, abs(rig.bufs[1][i])) }
+                }
+            }
+            check(stallTailPeak < 1e-4 && overrunDrainPeak < 1e-4,
+                  String(format: "bridge H1 underrun / M3 overrun: stallTail=%.2e overrunDrain=%.2e",
+                         stallTailPeak, overrunDrainPeak))
+        }
+
+        // 56. Bass lane polarity inversion & phase alignment delay.
+        do {
+            let mac = SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2)
+            let bassLay = [mac,
+                           SlotLayout(azimuth: -145, stereoPair: false, spread: 0, channels: 1),
+                           SlotLayout(azimuth: 115, stereoPair: false, spread: 0, channels: 1)]
+            var st = UpmixSettings(); st.mode = .stereo; st.bassToAll = false
+            let sine60 = (0..<48000).map { Float(0.25 * sin(2.0 * Double.pi * 60.0 * Double($0) / 48000.0)) }
+            func runBass(polarity: Float, delayMs: Double) -> [Float] {
+                var rig = Rig(slots: bassLay, settings: st)
+                rig.rs.setBassManagement(on: true, slot: 2, crossoverHz: 80, levelDB: 0, subOnly: true,
+                                         steep: true, virtualBass: 0, keepFrontBass: false, protection: .off,
+                                         polarity: polarity, phaseDelayMs: delayMs, sampleRate: 48000)
+                return rig.run(left: sine60, right: sine60, cycles: 45)[2][0]
+            }
+            let pos = runBass(polarity: 1, delayMs: 0)
+            let inv = runBass(polarity: -1, delayMs: 0)
+            let del = runBass(polarity: 1, delayMs: 4.0)
+            let skip = 20 * 512
+            let nS = pos.count - skip
+            var pp = 0.0, ii = 0.0, dd = 0.0, piCorr = 0.0, pdCorr = 0.0
+            for k in skip..<pos.count {
+                let p = Double(pos[k]), iv = Double(inv[k]), d = Double(del[k])
+                pp += p * p; ii += iv * iv; dd += d * d
+                piCorr += p * iv; pdCorr += p * d
+            }
+            let posRMS = (pp / Double(nS)).squareRoot()
+            let delRMS = (dd / Double(nS)).squareRoot()
+            let corrInv = piCorr / max((pp * ii).squareRoot(), 1e-12)
+            let corrDel = pdCorr / max((pp * dd).squareRoot(), 1e-12)
+            let expectedCos = cos(2.0 * Double.pi * 60.0 * 0.004)
+            check(corrInv < -0.99 && delRMS > posRMS * 0.85 && abs(corrDel - expectedCos) < 0.25,
+                  String(format: "bass polarity & phase: corrInv=%.4f delRMS/posRMS=%.3f corrDel=%.3f (exp %.3f)",
+                         corrInv, delRMS / max(posRMS, 1e-12), corrDel, expectedCos))
+        }
+
+        // 57. BT 1024-frame surround bridge minSafeTarget regression.
+        do {
+            var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+            let rig = Rig(slots: ringLay, settings: st, n: 1024)
+            rig.rs.setDiscreteChannels(chans(.s51))
+            rig.rs.resetSurroundBridge()
+            rig.rs.surroundBridgeTargetFill = RenderState.mcBridgeTargetFill
+            rig.rs.useSurroundBridge = true
+            rig.rs.source = .multichannel
+            let nIn = 512, chB = 6
+            let inP = UnsafeMutablePointer<Float>.allocate(capacity: nIn * chB)
+            defer { inP.deallocate() }
+            var outRearL = [Float]()
+            var ph = 0.0
+            let w0 = 2.0 * Double.pi * 400.0 / 48000.0
+            for cyc in 0..<24 {
+                for _ in 0..<2 {
+                    inP.update(repeating: 0, count: nIn * chB)
+                    for i in 0..<nIn {
+                        inP[i * chB + 4] = Float(0.25 * sin(ph))
+                        ph += w0
+                    }
+                    rig.rs.pushSurroundInterleaved(inP, frames: nIn, channels: chB)
+                }
+                if cyc >= 2 {
+                    rig.rs.render(UnsafePointer(rig.inABL.unsafePointer), rig.outABL.unsafeMutablePointer)
+                    for i in 0..<1024 { outRearL.append(rig.bufs[1][i]) }
+                }
+            }
+            let eRear = energy(outRearL, from: 4096)
+            check(rig.rs.discreteActive && eRear > 10.0,
+                  String(format: "BT 1024-frame surround bridge: discrete=%@, eRear=%.2f",
+                         rig.rs.discreteActive ? "yes" : "no", eRear))
+        }
+
+        // 58. Sound-field radar mirror symmetry around 0° & .balanced vocal clarity.
+        do {
+            var st = UpmixSettings(); st.mode = .surround; st.stageWidth = 80; st.bassToAll = false
+            var rigL = Rig(slots: ringLay, settings: st); rigL.rs.upmixPreset = .balanced
+            var rigR = Rig(slots: ringLay, settings: st); rigR.rs.upmixPreset = .balanced
+            let sBig = (0..<48000).map { Float(0.30 * sin(2.0 * Double.pi * 1000.0 * Double($0) / 48000.0)) }
+            let sSml = (0..<48000).map { Float(0.285 * sin(2.0 * Double.pi * 1000.0 * Double($0) / 48000.0)) }
+            _ = rigL.run(left: sBig, right: sSml, cycles: 20)
+            _ = rigR.run(left: sSml, right: sBig, cycles: 20)
+            let sym35vs1 = abs(rigL.rs.radarDirect[35] - rigR.rs.radarDirect[1])
+            let sym0 = abs(rigL.rs.radarDirect[0] - rigR.rs.radarDirect[0])
+            check(sym35vs1 < 1e-3 && sym0 < 1e-3 && rigL.rs.radarDirect[0] > rigL.rs.radarDirect[35] * 2,
+                  String(format: "radar 0° mirror symmetry: bin0=%.3f (R %.3f) bin35=%.3f bin1(R)=%.3f",
+                         rigL.rs.radarDirect[0], rigR.rs.radarDirect[0], rigL.rs.radarDirect[35], rigR.rs.radarDirect[1]))
+
+            st.rearDelayMs = 12
+            let skip = 25 * 512
+            var rigV = Rig(slots: asymLayout, settings: st); rigV.rs.upmixPreset = .balanced
+            let outV = rigV.run(left: a.map { $0 * 0.2 }, right: a.map { $0 * 0.2 }, cycles: 70)
+            let fV = energy(outV[0][0], from: skip) + energy(outV[0][1], from: skip)
+            let rV = energy(outV[1][0], from: skip) + energy(outV[2][0], from: skip)
+            let vocalBleedDB = 10 * log10(rV / max(fV, 1e-20))
+
+            var rigW = Rig(slots: asymLayout, settings: st); rigW.rs.upmixPreset = .balanced
+            let outW = rigW.run(left: a.map { $0 * 0.2 }, right: a.map { -$0 * 0.2 }, cycles: 70)
+            let fW = energy(outW[0][0], from: skip) + energy(outW[0][1], from: skip)
+            let rW = energy(outW[1][0], from: skip) + energy(outW[2][0], from: skip)
+            let wideRatio = rW / max(fW, 1e-20)
+            check(vocalBleedDB < -10.5 && wideRatio < 0.95,
+                  String(format: ".balanced vocal clarity: centered rear=%.2f dB (< -10.5), wide r/f=%.3f (< 0.95)",
+                         vocalBleedDB, wideRatio))
+        }
+
+        // 59. Gentler calibration playback (-16 dBFS cap) + per-slot pre-attenuation scaling.
+        do {
+            let twoMono = [SlotLayout(azimuth: -45, stereoPair: false, spread: 0, channels: 1),
+                           SlotLayout(azimuth: 45, stereoPair: false, spread: 0, channels: 1)]
+            var st = UpmixSettings(); st.mode = .stereo; st.bassToAll = false
+            let rig = Rig(slots: twoMono, settings: st)
+            rig.rs.masterTarget = Float(pow(10.0, 12.0 / 20.0)) // +12 dB master ceiling
+            let capGain = rig.rs.calibGain
+            var plan = CalibrationPlan(id: UUID(), slotIDs: ["a", "b"], slotNames: ["A", "B"])
+            plan.reps = 1
+            plan.spacing = 0.6
+            plan.chirpDuration = 0.10
+            rig.rs.startCalibration(slotOrder: [0, 1], plan: plan, leadFrames: 0, slotGainDB: [0: 0.0, 1: -12.0])
+            let cycles = Int(ceil(1.5 * 48000.0 / 512.0))
+            var pk0: Float = 0, pk1: Float = 0
+            for _ in 0..<cycles {
+                rig.rs.render(UnsafePointer(rig.inABL.unsafePointer), rig.outABL.unsafeMutablePointer)
+                for i in 0..<512 {
+                    pk0 = max(pk0, abs(rig.bufs[0][i]))
+                    pk1 = max(pk1, abs(rig.bufs[1][i]))
+                }
+            }
+            let diffDB = 20.0 * log10(Double(pk1) / max(Double(pk0), 1e-12))
+            check(capGain <= 0.1601 && pk0 > 0.05 && abs(diffDB + 12.0) < 0.25,
+                  String(format: "calibration pre-atten & ceiling: capGain=%.3f (<=0.160) pk0=%.3f diff=%+.2f dB (want -12.00)",
+                         capGain, pk0, diffDB))
+        }
+
+        // 60. Clean bass excursion & pop protection: zero waveshaper THD, 1/f^2 subsonic tightening,
+        //     hot-amp headroom scaling, and click-free live level/polarity switching.
+        do {
+            var st = UpmixSettings(); st.mode = .stereo; st.bassToAll = false
+            // (a) Zero waveshaper buzz: +12 dB 50 Hz slam in Strong has < 2% harmonic distortion (no tanhf clipping).
+            let slam = (0..<48000).map { Float(sin(2 * Double.pi * 50.0 * Double($0) / 48000)) }
+            let keep = (0..<48000).map { Float(3.5e-4 * sin(2 * Double.pi * 3000 * Double($0) / 48000)) }
+            var rigTHD = Rig(slots: userLay, settings: st)
+            rigTHD.rs.setDiscreteChannels(chans(.s51))
+            rigTHD.rs.setBassManagement(on: true, slot: 2, crossoverHz: 100, levelDB: 12, subOnly: true, steep: true,
+                                        virtualBass: 0, keepFrontBass: false, protection: .strong, sampleRate: 48000)
+            let outTHD = rigTHD.runMulti([3: slam, 4: keep], cycles: 45)[2][0]
+            let tail = outTHD[(25 * 512)...]
+            let p50 = pow(10.0, toneAt(tail, 50).db / 10.0)
+            let p150 = pow(10.0, toneAt(tail, 150).db / 10.0)
+            let p250 = pow(10.0, toneAt(tail, 250).db / 10.0)
+            let p350 = pow(10.0, toneAt(tail, 350).db / 10.0)
+            let thdRatio = sqrt((p150 + p250 + p350) / max(p50, 1e-20))
+
+            // (b) Frequency-dependent excursion protection: 45 Hz cone-killer capped tighter than 85 Hz punch.
+            func runTone(_ hz: Double, targetG: Float = 1.0) -> Float {
+                var r = Rig(slots: userLay, settings: st)
+                r.rs.targetGain[2] = targetG
+                r.rs.setBassManagement(on: true, slot: 2, crossoverHz: 120, levelDB: 6, subOnly: true, steep: true,
+                                       virtualBass: 0, keepFrontBass: false, protection: .strong, sampleRate: 48000)
+                let s = (0..<48000).map { Float(0.9 * sin(2 * Double.pi * hz * Double($0) / 48000)) }
+                let y = r.run(left: s, right: s, cycles: 35)[2][0]
+                return y[(25 * 512)...].map { abs($0) }.max() ?? 0
+            }
+            let pk45 = runTone(45), pk85 = runTone(85)
+
+            // (c) Hot-amp headroom scaling: -12 dB speaker gets tighter digital ceiling than 0 dB speaker.
+            let pkNorm = runTone(50, targetG: 1.0), pkHot = runTone(50, targetG: 0.25)
+
+            // (d) Click-free live level (+6 dB) and polarity (-1) switch mid-stream.
+            var rigSw = Rig(slots: userLay, settings: st)
+            rigSw.rs.setBassManagement(on: true, slot: 2, crossoverHz: 100, levelDB: 0, subOnly: true, steep: true,
+                                       virtualBass: 0, keepFrontBass: false, protection: .strong, polarity: 1, sampleRate: 48000)
+            let s60 = (0..<48000).map { Float(0.3 * sin(2 * Double.pi * 60.0 * Double($0) / 48000)) }
+            let pre = rigSw.run(left: s60, right: s60, cycles: 15)[2][0]
+            rigSw.rs.setBassManagement(on: true, slot: 2, crossoverHz: 100, levelDB: 6, subOnly: true, steep: true,
+                                       virtualBass: 0, keepFrontBass: false, protection: .strong, polarity: -1, sampleRate: 48000)
+            let post = rigSw.run(left: s60, right: s60, cycles: 10)[2][0]
+            var prev = pre.last ?? 0
+            var maxStep: Float = 0
+            for v in post.prefix(1024) {
+                maxStep = max(maxStep, abs(v - prev))
+                prev = v
+            }
+            check(thdRatio < 0.02 && pk45 < pk85 * 0.85 && pkHot < pkNorm * 0.60 && pkHot > 0.20 && maxStep < 0.05,
+                  String(format: "clean bass pop protection: THD=%.2f%% (<2%%), 45/85Hz=%.3f (<0.85), hotAmp=%.3f/%.3f (<0.60), switchStep=%.4f (<0.05)",
+                         thdRatio * 100, pk45 / max(pk85, 1e-6), pkHot, pkNorm, maxStep))
+
+            // (e) 120 BPM pumping regression: no "suction cup" gain-recovery swell on quiet tail between kicks.
+            var rigPump = Rig(slots: userLay, settings: st)
+            rigPump.rs.targetGain[2] = 0.28 // ~-11 dB Spark MINI
+            rigPump.rs.setBassManagement(on: true, slot: 2, crossoverHz: 80, levelDB: 10, subOnly: true, steep: true,
+                                         virtualBass: 0, keepFrontBass: false, protection: .strong, sampleRate: 48000)
+            let pumpLen = 48000 * 5
+            let pulseSig = (0..<pumpLen).map { i -> Float in
+                let beatPhase = (Double(i) / 48000.0).truncatingRemainder(dividingBy: 0.5) // 120 BPM = 0.5 s/beat
+                let amp = beatPhase < 0.10 ? 0.9 : 0.15
+                return Float(amp * sin(2.0 * Double.pi * 55.0 * Double(i) / 48000.0))
+            }
+            let outPump = rigPump.run(left: pulseSig, right: pulseSig, cycles: (9 * 24000) / 512)[2][0]
+            var startTails: [Float] = [], endTails: [Float] = []
+            for beat in 5...8 {
+                let b0 = beat * 24000
+                let s0 = b0 + 9600, s1 = b0 + 11520   // +200..240 ms (past LR8 kick decay)
+                let e0 = b0 + 21600, e1 = b0 + 23500 // +450..490 ms (end of quiet tail)
+                if e1 < outPump.count {
+                    startTails.append(outPump[s0..<s1].map { abs($0) }.max() ?? 0)
+                    endTails.append(outPump[e0..<e1].map { abs($0) }.max() ?? 0)
+                }
+            }
+            let meanStart = Double(startTails.reduce(0, +)) / Double(max(1, startTails.count))
+            let meanEnd = Double(endTails.reduce(0, +)) / Double(max(1, endTails.count))
+            let tailSwellDB = 20.0 * log10(max(meanEnd, 1e-6) / max(meanStart, 1e-6))
+            let pumpPeak = outPump.map { abs($0) }.max() ?? 0
+            check(abs(tailSwellDB) < 2.5 && pumpPeak <= 0.50,
+                  String(format: "no bass suction-cup pumping (120 BPM): tailSwell=%+.2f dB (<2.5 dB), peak=%.3f (<=0.50)",
+                         tailSwellDB, pumpPeak))
+
+            // (f) +24 dB sudden kick-onset crackle test: lookahead prevents rising-edge square-wave crackle (> 300 Hz).
+            var rigCrk = Rig(slots: userLay, settings: st)
+            rigCrk.rs.targetGain[2] = 0.28 // ~-11 dB Spark MINI
+            rigCrk.rs.setBassManagement(on: true, slot: 2, crossoverHz: 80, levelDB: 24, subOnly: true, steep: true,
+                                        virtualBass: 0, keepFrontBass: false, protection: .strong, sampleRate: 48000)
+            let sil = [Float](repeating: 0, count: 48000)
+            _ = rigCrk.run(left: sil, right: sil, cycles: 5)
+            let kick55 = (0..<48000).map { Float(0.8 * sin(2.0 * Double.pi * 55.0 * Double($0) / 48000.0)) }
+            let onsetOut = rigCrk.run(left: kick55, right: kick55, cycles: 25)[2][0]
+            let q1 = 0.5411961001461970, q2 = 1.3065629648763766
+            let hp1 = RenderState.biquadFilter(lowPass: false, freq: 300, q: q1, sampleRate: 48000)
+            let hp2 = RenderState.biquadFilter(lowPass: false, freq: 300, q: q2, sampleRate: 48000)
+            var z1a = 0.0, z2a = 0.0, z1b = 0.0, z2b = 0.0
+            var hpE = 0.0, totE = 0.0
+            var slam24Peak: Float = 0
+            for v in onsetOut {
+                let x = Double(v)
+                totE += x * x
+                slam24Peak = max(slam24Peak, abs(v))
+                let y1 = hp1[0] * x + z1a; z1a = hp1[1] * x - hp1[3] * y1 + z2a; z2a = hp1[2] * x - hp1[4] * y1
+                let y2 = hp2[0] * y1 + z1b; z1b = hp2[1] * y1 - hp2[3] * y2 + z2b; z2b = hp2[2] * y1 - hp2[4] * y2
+                hpE += y2 * y2
+            }
+            let crackleDB = 10.0 * log10(max(hpE, 1e-20) / max(totE, 1e-20))
+            check(crackleDB < -32.0 && slam24Peak <= 0.45,
+                  String(format: "+24 dB kick onset crackle (>300 Hz): %.1f dB (<-32 dB), peak=%.3f (<=0.45)",
+                         crackleDB, slam24Peak))
+        }
+
+        // 61. Small-BT Spark MINI pop protection: configurable subsonic low cut, -20 dBFS lane ceiling,
+        //     and surround-bridge underrun fade-out / overrun crossfade.
+        do {
+            var st = UpmixSettings(); st.mode = .stereo; st.bassToAll = false
+            // (a) 58 Hz subsonic low cut attenuates 40 Hz by > 11 dB relative to 80 Hz while keeping 80 Hz punch.
+            func runSubCut(_ hz: Double) -> Double {
+                var r = Rig(slots: userLay, settings: st)
+                r.rs.setBassManagement(on: true, slot: 2, crossoverHz: 100, levelDB: 0, subOnly: true, steep: true,
+                                       virtualBass: 0, keepFrontBass: false, protection: .off, subsonicHz: 58, sampleRate: 48000)
+                let s = (0..<48000).map { Float(0.25 * sin(2.0 * Double.pi * hz * Double($0) / 48000.0)) }
+                let y = r.run(left: s, right: s, cycles: 35)[2][0]
+                return sqrt(energy(y, from: 20 * 512) / Double(y.count - 20 * 512))
+            }
+            let rms40 = runSubCut(40), rms80 = runSubCut(80)
+            let cutDB = 20.0 * log10(max(rms80, 1e-9) / max(rms40, 1e-9))
+
+            // (b) -20 dBFS bass limit caps a +12 dB 65 Hz slam strictly <= 0.105 with < -32 dB crackle,
+            //     while leaving quiet -34 dBFS bass linear (within +-1.5 dB of protection off).
+            var rigHot = Rig(slots: userLay, settings: st)
+            rigHot.rs.setBassManagement(on: true, slot: 2, crossoverHz: 100, levelDB: 12, subOnly: true, steep: true,
+                                        virtualBass: 0, keepFrontBass: false, protection: .strong,
+                                        subsonicHz: 58, ceilingDB: -20.0, sampleRate: 48000)
+            let sil61 = [Float](repeating: 0, count: 48000)
+            _ = rigHot.run(left: sil61, right: sil61, cycles: 5)
+            let slam65 = (0..<48000).map { Float(0.8 * sin(2.0 * Double.pi * 65.0 * Double($0) / 48000.0)) }
+            let hotOut = rigHot.run(left: slam65, right: slam65, cycles: 25)[2][0]
+            let hotPeak = hotOut.map { abs($0) }.max() ?? 0
+            let q1 = 0.5411961001461970, q2 = 1.3065629648763766
+            let hp1 = RenderState.biquadFilter(lowPass: false, freq: 300, q: q1, sampleRate: 48000)
+            let hp2 = RenderState.biquadFilter(lowPass: false, freq: 300, q: q2, sampleRate: 48000)
+            var z1a = 0.0, z2a = 0.0, z1b = 0.0, z2b = 0.0
+            var hpE = 0.0, totE = 0.0
+            for v in hotOut {
+                let x = Double(v)
+                totE += x * x
+                let y1 = hp1[0] * x + z1a; z1a = hp1[1] * x - hp1[3] * y1 + z2a; z2a = hp1[2] * x - hp1[4] * y1
+                let y2 = hp2[0] * y1 + z1b; z1b = hp2[1] * y1 - hp2[3] * y2 + z2b; z2b = hp2[2] * y1 - hp2[4] * y2
+                hpE += y2 * y2
+            }
+            let hotCrackleDB = 10.0 * log10(max(hpE, 1e-20) / max(totE, 1e-20))
+
+            func runQuiet(prot: BassProtection) -> Double {
+                var r = Rig(slots: userLay, settings: st)
+                r.rs.setBassManagement(on: true, slot: 2, crossoverHz: 100, levelDB: 0, subOnly: true, steep: true,
+                                       virtualBass: 0, keepFrontBass: false, protection: prot,
+                                       subsonicHz: 58, ceilingDB: -20.0, sampleRate: 48000)
+                let q = (0..<48000).map { Float(0.02 * sin(2.0 * Double.pi * 65.0 * Double($0) / 48000.0)) }
+                let y = r.run(left: q, right: q, cycles: 25)[2][0]
+                return sqrt(energy(y, from: 15 * 512) / Double(y.count - 15 * 512))
+            }
+            let qOn = runQuiet(prot: .strong), qOff = runQuiet(prot: .off)
+            let qDiffDB = abs(20.0 * log10(max(qOn, 1e-9) / max(qOff, 1e-9)))
+            check(cutDB > 11.0 && rms80 > 0.14 && hotPeak <= 0.105 && hotPeak > 0.05 && hotCrackleDB < -32.0 && qDiffDB < 1.5,
+                  String(format: "small-BT low cut & -20 dBFS limit: cut=%.1f dB (>11), rms80=%.3f, hotPk=%.3f (<=0.105), crk=%.1f dB, qDiff=%.2f dB",
+                         cutDB, rms80, hotPeak, hotCrackleDB, qDiffDB))
+
+            // (c) Surround bridge underrun 3 ms fade-out and overrun 3 ms crossfade.
+            var stBr = UpmixSettings(); stBr.mode = .surround; stBr.bassToAll = false
+            let rigBr = Rig(slots: ringLay, settings: stBr)
+            rigBr.rs.setDiscreteChannels(chans(.s51))
+            rigBr.rs.resetSurroundBridge()
+            rigBr.rs.surroundBridgeTargetFill = 2048
+            rigBr.rs.useSurroundBridge = true
+            rigBr.rs.source = .multichannel
+            let nB = 512, chB = 6
+            let inB = UnsafeMutablePointer<Float>.allocate(capacity: nB * chB)
+            defer { inB.deallocate() }
+            var phB = 0.0
+            let wB = 2.0 * Double.pi * 400.0 / 48000.0
+            func pushSineBlock() {
+                inB.update(repeating: 0, count: nB * chB)
+                for i in 0..<nB {
+                    inB[i * chB + 4] = Float(0.40 * sin(phB))
+                    phB += wB
+                }
+                rigBr.rs.pushSurroundInterleaved(inB, frames: nB, channels: chB)
+            }
+            var prevLast: Float = 0
+            for cyc in 0..<12 {
+                pushSineBlock()
+                if cyc >= 4 {
+                    rigBr.rs.render(UnsafePointer(rigBr.inABL.unsafePointer), rigBr.outABL.unsafeMutablePointer)
+                    prevLast = rigBr.bufs[1][nB - 1]
+                }
+            }
+            // Drain enough blocks to trigger an underrun with smooth fade-out.
+            var underMaxStep: Float = 0
+            var underZeroTail: Float = 0
+            var pS = prevLast
+            for cyc in 0..<10 {
+                rigBr.rs.render(UnsafePointer(rigBr.inABL.unsafePointer), rigBr.outABL.unsafeMutablePointer)
+                for i in 0..<nB {
+                    let s = rigBr.bufs[1][i]
+                    underMaxStep = max(underMaxStep, abs(s - pS))
+                    pS = s
+                    if cyc >= 7 { underZeroTail = max(underZeroTail, abs(s)) }
+                }
+            }
+            // Re-prime and reach steady playback, then burst 10 blocks while already primed to trigger overrun crossfade.
+            for cyc in 0..<10 {
+                pushSineBlock()
+                if cyc >= 4 {
+                    rigBr.rs.render(UnsafePointer(rigBr.inABL.unsafePointer), rigBr.outABL.unsafeMutablePointer)
+                    prevLast = rigBr.bufs[1][nB - 1]
+                }
+            }
+            for _ in 0..<10 { pushSineBlock() }
+            rigBr.rs.render(UnsafePointer(rigBr.inABL.unsafePointer), rigBr.outABL.unsafeMutablePointer)
+            var overMaxStep: Float = 0
+            pS = prevLast
+            for i in 0..<nB {
+                let s = rigBr.bufs[1][i]
+                overMaxStep = max(overMaxStep, abs(s - pS))
+                pS = s
+            }
+            var overDrain: Float = 0
+            for cyc in 0..<12 {
+                rigBr.rs.pushSurroundSilence(frames: nB, channels: chB)
+                rigBr.rs.render(UnsafePointer(rigBr.inABL.unsafePointer), rigBr.outABL.unsafeMutablePointer)
+                if cyc >= 9 {
+                    for i in 0..<nB { overDrain = max(overDrain, abs(rigBr.bufs[1][i])) }
+                }
+            }
+            check(rigBr.rs.mcBridgeUnderruns >= 1 && rigBr.rs.mcBridgeOverruns >= 1
+                  && underMaxStep < 0.06 && overMaxStep < 0.08 && underZeroTail < 1e-4 && overDrain < 1e-4,
+                  String(format: "bridge fade/crossfade: u=%lld o=%lld uStep=%.4f oStep=%.4f tails=%.1e/%.1e",
+                         rigBr.rs.mcBridgeUnderruns, rigBr.rs.mcBridgeOverruns,
+                         underMaxStep, overMaxStep, underZeroTail, overDrain))
+        }
+
+        // 62. Negative bass phaseDelayMs (-0.75 ms, -4.0 ms) never reads future/stale lowRing samples
+        //     when the bass speaker has targetDelay = 0, and switches click-free live (+2 -> -2 ms).
+        do {
+            let mac = SlotLayout(azimuth: 0, stereoPair: true, spread: 15, channels: 2)
+            let bassLay = [mac,
+                           SlotLayout(azimuth: -145, stereoPair: false, spread: 0, channels: 1),
+                           SlotLayout(azimuth: 60, stereoPair: false, spread: 0, channels: 1)]
+            var st = UpmixSettings(); st.mode = .stereo; st.bassToAll = false
+            let sr62 = 44100.0, n62 = 1024
+            let sine60 = (0..<44100).map { Float(0.30 * sin(2.0 * Double.pi * 60.0 * Double($0) / sr62)) }
+
+            func runPhase(_ delayMs: Double, subOnly: Bool) -> (main: [Float], bass: [Float]) {
+                var rig = Rig(slots: bassLay, settings: st, n: n62, sampleRate: sr62)
+                rig.rs.setBassManagement(on: true, slot: 2, crossoverHz: 80, levelDB: 1, subOnly: subOnly,
+                                         steep: true, virtualBass: 0, keepFrontBass: true, protection: .strong,
+                                         polarity: -1, phaseDelayMs: delayMs, subsonicHz: 58, ceilingDB: -20.0,
+                                         sampleRate: sr62)
+                let out = rig.run(left: sine60, right: sine60, cycles: 50)
+                return (out[0][0], out[2][0])
+            }
+
+            let res075 = runPhase(-0.75, subOnly: false)
+            let resZero = runPhase(0.0, subOnly: true)
+            let res400 = runPhase(-4.0, subOnly: true)
+
+            let skip = 15 * n62
+            var maxStep075: Float = 0
+            for k in (skip + 1)..<res075.bass.count {
+                maxStep075 = max(maxStep075, abs(res075.bass[k] - res075.bass[k - 1]))
+            }
+            var mm0 = 0.0, mm4 = 0.0, m04Corr = 0.0, b00 = 0.0, b44 = 0.0, b04Corr = 0.0
+            for k in skip..<resZero.bass.count {
+                let m0 = Double(resZero.main[k]), m4 = Double(res400.main[k])
+                mm0 += m0 * m0; mm4 += m4 * m4; m04Corr += m0 * m4
+                let b0 = Double(resZero.bass[k]), b4 = Double(res400.bass[k])
+                b00 += b0 * b0; b44 += b4 * b4; b04Corr += b0 * b4
+            }
+            let corrMain = m04Corr / max((mm0 * mm4).squareRoot(), 1e-12)
+            let corrBass = b04Corr / max((b00 * b44).squareRoot(), 1e-12)
+            let expCos = cos(2.0 * Double.pi * 60.0 * 0.004)
+
+            // Live +2.0 ms -> -2.0 ms transition without restarting the input file: no sample click on mains or bass.
+            var rigSw = Rig(slots: bassLay, settings: st, n: n62, sampleRate: sr62)
+            rigSw.rs.setBassManagement(on: true, slot: 2, crossoverHz: 80, levelDB: 1, subOnly: false,
+                                       steep: true, virtualBass: 0, keepFrontBass: true, protection: .strong,
+                                       polarity: -1, phaseDelayMs: 2.0, subsonicHz: 58, ceilingDB: -20.0,
+                                       sampleRate: sr62)
+            let pre = rigSw.run(left: sine60, right: sine60, cycles: 15)
+            rigSw.rs.setBassManagement(on: true, slot: 2, crossoverHz: 80, levelDB: 1, subOnly: false,
+                                       steep: true, virtualBass: 0, keepFrontBass: true, protection: .strong,
+                                       polarity: -1, phaseDelayMs: -2.0, subsonicHz: 58, ceilingDB: -20.0,
+                                       sampleRate: sr62)
+            var postMain: [Float] = [], postBass: [Float] = []
+            for _ in 0..<8 {
+                rigSw.rs.render(UnsafePointer(rigSw.inABL.unsafePointer), rigSw.outABL.unsafeMutablePointer)
+                for i in 0..<n62 {
+                    postMain.append(rigSw.bufs[0][i * 2])
+                    postBass.append(rigSw.bufs[2][i])
+                }
+            }
+            var swMaxStep: Float = 0
+            for chArr in [(pre[0][0], postMain), (pre[2][0], postBass)] {
+                var prev = chArr.0.last ?? 0
+                for v in chArr.1.prefix(4096) {
+                    swMaxStep = max(swMaxStep, abs(v - prev))
+                    prev = v
+                }
+            }
+
+            check(maxStep075 < 0.015 && abs(corrMain - expCos) < 0.25 && corrBass > 0.995 && swMaxStep < 0.03,
+                  String(format: "negative bass phaseDelayMs (-0.75/-4ms): step=%.4f (<0.015), corrMain=%.3f (exp %.3f), corrBass=%.4f, swStep=%.4f (<0.03)",
+                         maxStep075, corrMain, expCos, corrBass, swMaxStep))
         }
 
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")

@@ -334,7 +334,7 @@ struct TransportBar: ToolbarContent {
                 }
                 .buttonStyle(.plain)
                 .help("Mute master output")
-                Slider(value: $model.masterDB, in: -40...6)
+                Slider(value: $model.masterDB, in: -40...12)
                     .frame(width: 120)
                     .disabled(model.masterMuted)
                 Text(model.masterMuted ? "Mute" : String(format: "%+.0f dB", model.masterDB))
