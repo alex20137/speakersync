@@ -94,6 +94,8 @@ struct UpmixSettings: Codable, Equatable {
     var seatCalibrated: Bool? = nil
     /// Optional opt-in wider sides (compatibility with RenderState/Tests). nil = off.
     var widerSides: Bool? = nil
+    /// Vocal / center clarity lift (dB, 0...6; nil = 0 dB). Boosts Center in Atmos and front Mid in 3D Surround.
+    var vocalBoostDB: Double? = nil
 }
 
 struct SlotInfo: Codable, Identifiable, Equatable {

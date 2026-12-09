@@ -2848,6 +2848,131 @@ struct RenderTest {
                          maxStep075, corrMain, expCos, corrBass, swMaxStep))
         }
 
+        // 63. Discrete Atmos surroundLevel & vocalBoostDB, 3D Surround vocalBoostDB, and piano-clean MaxxBass LR4.
+        do {
+            // (a) Discrete 7.1.4: surroundLevel = 0.5 (-6 dB) scales Lss/Ltr by -6 dB, vocalBoostDB = 4.0 lifts C by +4 dB,
+            //     and leaves front L unchanged.
+            func runDisc(_ ch: Int, surr: Double, voc: Double?) -> Double {
+                var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+                st.surroundLevel = surr; st.vocalBoostDB = voc
+                var r = Rig(slots: ringLay, settings: st)
+                r.rs.setDiscreteChannels(chans(.s714))
+                let s = (0..<48000).map { Float(0.20 * sin(2.0 * Double.pi * 1000.0 * Double($0) / 48000.0)) }
+                var feeds: [Int: [Float]] = [ch: s]
+                // Keep discreteActive locked on when testing front-only channels L or C (Rss wake tone on right rear).
+                if ch < 2 {
+                    feeds[5] = (0..<48000).map { Float(2e-3 * sin(2.0 * Double.pi * 700.0 * Double($0) / 48000.0)) }
+                }
+                let out = r.runMulti(feeds, cycles: 40)
+                let slotIdx = (ch == 4 || ch == 10) ? 1 : 0
+                return 10.0 * log10(max(energy(out[slotIdx][0], from: 15 * 512), 1e-20))
+            }
+            let dLss = runDisc(4, surr: 0.5, voc: 4.0) - runDisc(4, surr: 1.0, voc: nil)
+            let dLtr = runDisc(10, surr: 0.5, voc: 4.0) - runDisc(10, surr: 1.0, voc: nil)
+            let dC   = runDisc(2, surr: 0.5, voc: 4.0) - runDisc(2, surr: 1.0, voc: nil)
+            let dL   = runDisc(0, surr: 0.5, voc: 4.0) - runDisc(0, surr: 1.0, voc: nil)
+
+            // (b) 3D Upmix: vocalBoostDB = 4.0 lifts centered mono vocal (L == R) by +4 dB on fronts
+            //     while leaving anti-phase wide stereo (L == -R) untouched (< 0.2 dB).
+            func run3D(mono: Bool, voc: Double?) -> Double {
+                var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+                st.vocalBoostDB = voc
+                var r = Rig(slots: ringLay, settings: st)
+                let lSig = (0..<48000).map { Float(0.20 * sin(2.0 * Double.pi * 1000.0 * Double($0) / 48000.0)) }
+                let rSig = mono ? lSig : lSig.map { -$0 }
+                let out = r.run(left: lSig, right: rSig, cycles: 40)
+                return 10.0 * log10(max(energy(out[0][0], from: 15 * 512), 1e-20))
+            }
+            let d3dMono = run3D(mono: true, voc: 4.0) - run3D(mono: true, voc: nil)
+            let d3dWide = run3D(mono: false, voc: 4.0) - run3D(mono: false, voc: nil)
+
+            // (c) Piano-clean MaxxBass LR4: 130 Hz (C3) piano note at vb=1.0 leaks < -45 dBFS at 260/390 Hz on front speakers.
+            var stVB = UpmixSettings(); stVB.mode = .stereo; stVB.bassToAll = false
+            var rigPiano = Rig(slots: userLay, settings: stVB)
+            rigPiano.rs.setBassManagement(on: true, slot: 2, crossoverHz: 100, levelDB: 0, subOnly: true,
+                                          steep: true, virtualBass: 1.0, keepFrontBass: false, sampleRate: 48000)
+            let p130 = (0..<48000).map { Float(0.35 * sin(2.0 * Double.pi * 130.0 * Double($0) / 48000.0)) }
+            let outPiano = rigPiano.run(left: p130, right: p130, cycles: 60)[0][0]
+            let h2Piano = toneAt(outPiano[(20 * 512)...], 260).db
+            let h3Piano = toneAt(outPiano[(20 * 512)...], 390).db
+
+            check(abs(dLss + 6.02) < 0.3 && abs(dLtr + 6.02) < 0.3 && abs(dC - 4.0) < 0.3 && abs(dL) < 0.25
+                  && abs(d3dMono - 4.0) < 0.35 && abs(d3dWide) < 0.2 && max(h2Piano, h3Piano) < -45.0,
+                  String(format: "Atmos surr/vocal & piano MaxxBass: dLss=%+.2f dLtr=%+.2f dC=%+.2f dL=%+.2f | 3D mono=%+.2f wide=%+.2f | pianoH2/H3=%.1f/%.1f dBFS",
+                         dLss, dLtr, dC, dL, d3dMono, d3dWide, h2Piano, h3Piano))
+        }
+
+        // 64. Source-time linked soft-knee pile-up tamer & small-BT 62 Hz sustained bass excursion tracking.
+        do {
+            // (a) Atmos 7.1.4 pile-up taming, pre-master triggering, acoustic-time spatial lockstep, solo neutrality, and low THD.
+            var st = UpmixSettings(); st.mode = .surround; st.bassToAll = false
+            let delays: [Int32] = [4800, 0, 2400]
+            func toneSig(_ hz: Double, _ amp: Float) -> [Float] {
+                (0..<48000).map { Float(Double(amp) * sin(2.0 * Double.pi * hz * Double($0) / 48000.0)) }
+            }
+            let chorusAmp: Float = 0.50
+            let hotChorus: [Int: [Float]] = [
+                0: toneSig(400, chorusAmp),  1: toneSig(550, chorusAmp),  2: toneSig(700, chorusAmp),
+                4: toneSig(400, chorusAmp),  5: toneSig(550, chorusAmp),  6: toneSig(700, chorusAmp),
+                7: toneSig(400, chorusAmp),  8: toneSig(550, chorusAmp),  9: toneSig(700, chorusAmp),
+                10: toneSig(400, chorusAmp), 11: toneSig(550, chorusAmp)
+            ]
+            let masterM73 = Float(pow(10.0, -7.3 / 20.0))
+            var rHot = Rig(slots: ringLay, settings: st, delays: delays)
+            rHot.rs.setDiscreteChannels(chans(.s714))
+            rHot.rs.masterTarget = masterM73
+            let outHot = rHot.runMulti(hotChorus, cycles: 80)
+            let grHot = rHot.rs.pileupGainReductionDB
+
+            let quietChorus = hotChorus.mapValues { $0.map { $0 * 0.1 } }
+            var rQuiet = Rig(slots: ringLay, settings: st, delays: delays)
+            rQuiet.rs.setDiscreteChannels(chans(.s714))
+            rQuiet.rs.masterTarget = masterM73
+            let outQuiet = rQuiet.runMulti(quietChorus, cycles: 80)
+
+            let skipHot = 35 * 512
+            let ratioHotDB = 10.0 * log10(max(energy(outHot[0][0], from: skipHot), 1e-20) / max(energy(outHot[1][0], from: skipHot - 4800), 1e-20))
+            let ratioQuietDB = 10.0 * log10(max(energy(outQuiet[0][0], from: skipHot), 1e-20) / max(energy(outQuiet[1][0], from: skipHot - 4800), 1e-20))
+
+            // Solo C vocal at 0.50 stays 100% linear (pileupGainReductionDB ~ 0).
+            var rSolo = Rig(slots: ringLay, settings: st, delays: delays)
+            rSolo.rs.setDiscreteChannels(chans(.s714))
+            rSolo.rs.masterTarget = masterM73
+            _ = rSolo.runMulti([2: toneSig(700, 0.50), 5: toneSig(700, 2e-3)], cycles: 60)
+            let grSolo = rSolo.rs.pileupGainReductionDB
+
+            // Coherent 400 Hz pile-up across Lss + Lrs + Ltr at 0.60 each -> clean gain reduction (< 1.3% THD).
+            var rCoh = Rig(slots: ringLay, settings: st)
+            rCoh.rs.setDiscreteChannels(chans(.s714))
+            let c400 = toneSig(400, 0.60)
+            let outCoh = rCoh.runMulti([4: c400, 6: c400, 10: c400], cycles: 60)
+            let rearTail = outCoh[1][0][(25 * 512)...]
+            let f400 = toneAt(rearTail, 400).db
+            let h1200 = toneAt(rearTail, 1200).db
+            let cohThdDB = h1200 - f400
+
+            // (b) Small-BT 62 Hz sustained bass ("In the Night" stress test) with 58 Hz subsonic & -17.9 dBFS ceiling.
+            var stBass = UpmixSettings(); stBass.mode = .surround; stBass.bassToAll = false
+            var rBass = Rig(slots: userLay, settings: stBass)
+            rBass.rs.setBassManagement(on: true, slot: 2, crossoverHz: 80, levelDB: 24, subOnly: true,
+                                       steep: true, virtualBass: 0, keepFrontBass: false, protection: .strong,
+                                       subsonicHz: 58, ceilingDB: -17.9, sampleRate: 48000)
+            let s62 = toneSig(62, 0.55)
+            let outBass = rBass.run(left: s62, right: s62, cycles: 80)[2][0]
+            let steadyBass = Array(outBass[(30 * 512)...])
+            let peakBass = steadyBass.map { abs($0) }.max() ?? 0
+            var stepBass: Float = 0
+            for k in 1..<steadyBass.count { stepBass = max(stepBass, abs(steadyBass[k] - steadyBass[k - 1])) }
+            let bassF1 = toneAt(steadyBass[...], 62).db
+            let bassH3 = toneAt(steadyBass[...], 186).db
+            let bassThdDB = bassH3 - bassF1
+
+            check(grHot < -2.5 && abs(ratioHotDB - ratioQuietDB) < 0.25 && abs(grSolo) < 0.05 && cohThdDB < -38.0
+                  && peakBass <= Float(pow(10.0, -17.3 / 20.0)) && stepBass < 0.015 && bassThdDB < -34.0,
+                  String(format: "pile-up tamer & 62Hz small-BT: grHot=%.2f (<-2.5), balDiff=%.2f (<0.25), grSolo=%.2f, cohTHD=%.1f dB | bassPk=%.4f (<=0.1365), step=%.4f (<0.015), bassTHD=%.1f dB",
+                         grHot, abs(ratioHotDB - ratioQuietDB), grSolo, cohThdDB, peakBass, stepBass, bassThdDB))
+        }
+
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
         exit(failures == 0 ? 0 : 1)
     }

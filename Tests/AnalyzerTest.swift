@@ -461,6 +461,10 @@ struct AnalyzerTest {
         wideB.levelDB = broadB - broadA
         let wideGains = ToneMatch.levelMatchGains([wideA, wideB])
         check((wideGains["b"] ?? 0) <= -2.5, String(format: "levels: broadband 120 Hz–6 kHz balances tilt (b %.1f dB)", wideGains["b"] ?? 99))
+        let pairGains = ToneMatch.levelMatchGains([m("mac", 0), m("spark", 0)], stereoPairIDs: ["mac"])
+        check(pairGains["mac"] == 0 && abs((pairGains["spark"] ?? 99) + 2.0) < 0.05,
+              String(format: "levels: narrow stereo-pair coherence bias trims mono rear (mac=%.1f, spark=%.1f dB)",
+                     pairGains["mac"] ?? 99, pairGains["spark"] ?? 99))
 
         // Early-reflection SPL window regression: B has equal direct impulse + realistic early cabinet/wall
         // reflections (+4 ms 0.7x, +11 ms 0.55x, +22 ms 0.4x -> ~+4.2 dB extra early acoustic energy).

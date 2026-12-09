@@ -165,7 +165,22 @@ struct CalibrationPanel: View {
                         }
                         Slider(value: $model.upmix.surroundLevel, in: 0...2.0, step: 0.05)
                     }
-                    .help("How loud the side and rear speakers play surround information (up to 200%).")
+                    .help("How loud the side and rear speakers play surround channels in both 3D Surround and Dolby Atmos (up to 200%).")
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text("Vocal clarity")
+                            Spacer()
+                            let vb = model.upmix.vocalBoostDB ?? 0
+                            Text(vb < 0.05 ? "Off" : String(format: "+%.1f dB", vb))
+                                .monospacedDigit().foregroundStyle(.secondary)
+                        }
+                        Slider(value: Binding(
+                            get: { model.upmix.vocalBoostDB ?? 0 },
+                            set: { model.upmix.vocalBoostDB = $0 < 0.05 ? nil : ($0 * 2).rounded() / 2 }
+                        ), in: 0...6, step: 0.5)
+                    }
+                    .help("Lifts the Center channel in Dolby Atmos and centered vocals in 3D Surround so voices cut clearly through dense mixes.")
                 }
 
                 VStack(alignment: .leading, spacing: 8) {

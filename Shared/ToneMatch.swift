@@ -1029,6 +1029,10 @@ enum ToneMatch {
 
     /// Maximum attenuation `levelMatchGains` will apply to pull louder speakers down to the quietest.
     static let maxLevelMatchCutDB = -24.0
+    /// Narrow stereo pairs (e.g. built-in laptop speakers ~30 cm apart) play the same mono sweep on
+    /// both drivers during calibration, summing coherently (+3 dB) in low-mids at the mic; subtract
+    /// 2.0 dB before level matching so external mono surround speakers aren't left ~2 dB too hot.
+    static let stereoPairCoherenceBiasDB = 2.0
 
     /// Level-matching gains (dB per slot id, −24…0, 0.1 dB steps) for the usable (`ok`) speakers:
     /// everyone is matched to the quietest. Uses `levelDB` (one estimator, one scale for every
@@ -1036,7 +1040,8 @@ enum ToneMatch {
     /// given, the EQ's own K-weighted 120 Hz–6 kHz loudness change on that speaker's response, so
     /// levels match after EQ.
     static func levelMatchGains(_ ms: [SlotMeasurement], filters: [String: [ParametricBand]] = [:],
-                                sampleRate: Double = 48000) -> [String: Double] {
+                                sampleRate: Double = 48000,
+                                stereoPairIDs: Set<String> = []) -> [String: Double] {
         var post: [String: Double] = [:]
         for m in ms where m.ok && m.levelDB.isFinite && m.levelDB > -119 {
             var lvl = m.levelDB
@@ -1048,6 +1053,7 @@ enum ToneMatch {
                     lvl += a - b
                 }
             }
+            if stereoPairIDs.contains(m.id) { lvl -= stereoPairCoherenceBiasDB }
             post[m.id] = lvl
         }
         guard let minLevel = post.values.min() else { return [:] }

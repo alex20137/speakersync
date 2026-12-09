@@ -56,6 +56,10 @@ struct UpmixLayout {
     var makeupStereo: Float = 1
     var makeupMusic: Float = 1
     var makeupCinema: Float = 1
+    /// Surround channel scaling in discrete surround (5.1/7.1/7.1.4), tracking `settings.surroundLevel`.
+    var discreteSurroundLevel: Float = 1
+    /// Linear Center / front-Mid clarity lift, tracking `settings.vocalBoostDB`.
+    var vocalBoostLin: Float = 1
 
     static func allocate() -> UpmixLayout {
         let mv = UpmixLayout.maxVirtual
@@ -528,6 +532,8 @@ struct UpmixLayout {
         makeupStereo = makeup(pStereo)
         makeupMusic = makeup(pFront + pBack + pMus)
         makeupCinema = makeup(pFront + pBack + pCin)
+        discreteSurroundLevel = Float(max(0.0, min(2.0, settings.surroundLevel)))
+        vocalBoostLin = Float(pow(10.0, max(0.0, min(6.0, settings.vocalBoostDB ?? 0.0)) / 20.0))
         count = n
     }
 }
@@ -694,6 +700,8 @@ final class RenderState {
     private let bmLaneIdx = UnsafeMutablePointer<Int32>.allocate(capacity: RenderState.maxToneBands)
     private var bmPendingXo: Double = 85
     private var bmXo: Double = 85
+    private var bmPendingSubHz: Double = 42
+    private var bmSubsonicHz: Double = 42
     /// Mains HPF state (4 biquads x 2 = 8 Doubles/ch) + matched 42 Hz subsonic HPF state (2 biquads x 2 = 4 Doubles/ch).
     private let bmHPState = UnsafeMutablePointer<Double>.allocate(capacity: (RenderState.maxInputChannels + 2) * 8)
     private let bmMainSubState = UnsafeMutablePointer<Double>.allocate(capacity: (RenderState.maxInputChannels + 2) * 4)
@@ -727,8 +735,8 @@ final class RenderState {
     private let vbRing = UnsafeMutablePointer<Float>.allocate(capacity: RenderState.ringSize)
     // MaxxBass biquads (20 Doubles): [30 Hz HP 0..<5, 65 Hz LP 5..<10, 65 Hz HP 10..<15, 160 Hz LP 15..<20]
     private let vbCoef = UnsafeMutablePointer<Double>.allocate(capacity: 20)
-    // State: 30 Hz HP (2), 65 Hz LP (2), 65 Hz LR4 HP (4), 160 Hz LR4 LP (4) = 12 Doubles
-    private let vbState = UnsafeMutablePointer<Double>.allocate(capacity: 12)
+    // State: 30 Hz HP (2), 65 Hz LR4 LP (4), 65 Hz LR4 HP (4), 160 Hz LR4 LP (4) = 14 Doubles
+    private let vbState = UnsafeMutablePointer<Double>.allocate(capacity: 14)
     private var vbEnv: Double = 0
     /// Virtual-bass output scale: at the default amount (0.35) the harmonics sit ~12-15 dB under the programme.
     static let vbOutputGain: Float = 1.2
@@ -981,6 +989,20 @@ final class RenderState {
     /// Deepest gain reduction across speakers (dB, UI telemetry).
     var limiterGainReductionDB: Float = 0
 
+    // Source-time linked soft-knee pile-up tamer (synchronized pre-delay content time).
+    private let pileTmp = UnsafeMutablePointer<Float>.allocate(capacity: UpmixLayout.maxVirtual)
+    private var pileEnv: Float = 0
+    private var pileSlowEnv: Float = 0
+    private var pileHoldRem: Int32 = 0
+    private var pileGainSmooth: Float = 1
+    private var pileAtk: Float = 0.0069
+    private var pileRel: Float = 0.00012
+    private var pileSlowAtk: Float = 0.00032
+    private var pileSlowRel: Float = 0.000028
+    private var pileGainAlpha: Float = 0.0083
+    private var pileHoldSamples: Int32 = 720
+    var pileupGainReductionDB: Float = 0
+
     /// Chirp & sweep level: comfortable conversational volume (~6 dB gentler, capped at -16 dBFS).
     var calibGain: Float { min(0.16, max(0.025, masterTarget * 0.14)) }
 
@@ -1166,7 +1188,7 @@ final class RenderState {
             p.initialize(repeating: 0, count: RenderState.ringSize)
         }
         vbCoef.initialize(repeating: 0, count: 20)
-        vbState.initialize(repeating: 0, count: 12)
+        vbState.initialize(repeating: 0, count: 14)
         ovnBufL.initialize(repeating: 0, count: RenderState.ovnBufSize)
         ovnBufR.initialize(repeating: 0, count: RenderState.ovnBufSize)
         ovnDelayL.initialize(repeating: 0, count: RenderState.ovnTaps)
@@ -1243,6 +1265,7 @@ final class RenderState {
         toneFreq.initialize(repeating: 0, count: RenderState.maxSlots * RenderState.maxToneBands)
         tonePendingGain.initialize(repeating: 0, count: RenderState.maxSlots * RenderState.maxToneBands)
         toneGain.initialize(repeating: 0, count: RenderState.maxSlots * RenderState.maxToneBands)
+        pileTmp.initialize(repeating: 0, count: UpmixLayout.maxVirtual)
 
         configureRateDependentDSP()
     }
@@ -1263,7 +1286,7 @@ final class RenderState {
                   eqCoef, eqPending, eqState, inHistL, inHistR, window, frame, ola,
                   chirp, sweep, slotTmp, slotBlocks, noiseBuf, mcIn, mcBridgeRing, mcBridgeLastSample, chAzimuth, chGain, inChPeak, mix,
                   radarDirect, walkAz, walkGain, hgtAPFBuf, sideAPFBuf, sideMix, xfBuf, foldL, foldR,
-                  limDelay, limDequeVal, limBoxRing, snapGain, limEnv, calibSlotGain,
+                  limDelay, limDequeVal, limBoxRing, snapGain, limEnv, calibSlotGain, pileTmp,
                   bmSlotBuf, bmPredBuf, bmOutBuf, bmDelay, bmDequeVal, bmBoxRing] {
             p.deallocate()
         }
@@ -1344,7 +1367,7 @@ final class RenderState {
     /// Clears the state of filters whose coefficients `configureRateDependentDSP` just replaced.
     private func resetRateDependentState() {
         ambFiltState.update(repeating: 0, count: 8)
-        vbState.update(repeating: 0, count: 12)
+        vbState.update(repeating: 0, count: 14)
         vbEnv = 0
         hgtEqState.update(repeating: 0, count: RenderState.maxInputChannels * 6)
         hgtAPFBuf.update(repeating: 0, count: RenderState.maxInputChannels * 2 * RenderState.hgtAPFCap)
@@ -1357,6 +1380,7 @@ final class RenderState {
         alS2State.update(repeating: 0, count: RenderState.maxInputChannels * 2)
         dynState.update(repeating: 0, count: (RenderState.maxInputChannels + 2) * 4)
         limPrevCh.update(repeating: 0, count: RenderState.maxSlots)
+        pileEnv = 0; pileSlowEnv = 0; pileHoldRem = 0; pileGainSmooth = 1; pileupGainReductionDB = 0
     }
 
     /// Positions of the discrete input channels (UI thread).
@@ -1478,6 +1502,12 @@ final class RenderState {
         limiterLookaheadFrames = min(RenderState.limCap - 16, max(16, Int((RenderState.limiterLookaheadMs / 1000.0 * sr).rounded())))
         limHoldSamples = max(1, Int((0.010 * sr).rounded()))
         limReleaseCoef = Float(exp(-1.0 / (0.080 * sr)))
+        pileAtk = Float(1.0 - exp(-1.0 / (0.0030 * sr)))
+        pileRel = Float(1.0 - exp(-1.0 / (0.180 * sr)))
+        pileSlowAtk = Float(1.0 - exp(-1.0 / (0.065 * sr)))
+        pileSlowRel = Float(1.0 - exp(-1.0 / (0.750 * sr)))
+        pileGainAlpha = Float(1.0 - exp(-1.0 / (0.0025 * sr)))
+        pileHoldSamples = Int32((0.015 * sr).rounded())
         // 8. Time-domain active surround servo (symmetrical 200 ms smoother), 90 Hz BW2 HPF & 11 kHz air softener.
         tdAtk = Float(1.0 - exp(-1.0 / (0.200 * sr)))
         tdRel = tdAtk
@@ -1585,13 +1615,14 @@ final class RenderState {
         ovnBufR.update(repeating: 0, count: RenderState.ovnBufSize)
         ovnPos = 0
         ambFiltState.update(repeating: 0, count: 8)
-        vbState.update(repeating: 0, count: 12)
+        vbState.update(repeating: 0, count: 14)
         vbEnv = 0
         resetBassLimiter()
         bmLevelCur = bmLevel; bmPolarityCur = bmPolarity; bmPhaseDelayCur = bmPhaseDelayFrames
         dynState.update(repeating: 0, count: (RenderState.maxInputChannels + 2) * 4)
         dynCurAttDB = 0
         dynWasOn = false
+        pileEnv = 0; pileSlowEnv = 0; pileHoldRem = 0; pileGainSmooth = 1; pileupGainReductionDB = 0
         hgtEqState.update(repeating: 0, count: RenderState.maxInputChannels * 6)
         hgtAPFBuf.update(repeating: 0, count: RenderState.maxInputChannels * 2 * RenderState.hgtAPFCap)
         hgtAPFPos.update(repeating: 0, count: RenderState.maxInputChannels * 2)
@@ -1950,6 +1981,7 @@ final class RenderState {
             bmPending[35 + k] = frontSub[k]
         }
         bmPendingXo = crossoverHz
+        bmPendingSubHz = subHz
         bmPendingOn = on && slot >= 0 && slot < RenderState.maxSlots
         bmPendingSlot = Int32(bmPendingOn ? slot : -1)
         bmPendingLevel = Float(pow(10, levelDB / 20))
@@ -2014,10 +2046,11 @@ final class RenderState {
             let pOn = bmPendingOn, pSlot = bmPendingSlot, pLevel = bmPendingLevel, pSub = bmPendingSubOnly
             let pSteep = bmPendingSteep, pKeep = bmPendingKeepFront, pVB = bmPendingVB, pXo = bmPendingXo
             let pProt = bmPendingProtection, pPol = bmPendingPolarity, pPhase = bmPendingPhaseDelayFrames
-            let pCeil = bmPendingCeilingLin
+            let pCeil = bmPendingCeilingLin, pSubHz = bmPendingSubHz
             if readValidate(RenderState.hkBm, seq) {
                 adoptBassManagement(pOn, pSlot, pLevel, pSub, pSteep, pKeep, pVB, pProt, pPol, pPhase, pCeil)
                 bmXo = pXo
+                bmSubsonicHz = pSubHz
             }
         }
         runBassManagementBody(n, discrete: discrete, zeroLatency: zeroLatency, m0, mt)
@@ -2037,7 +2070,7 @@ final class RenderState {
                 bmLPState.update(repeating: 0, count: 8)
                 bmSubState.update(repeating: 0, count: 4)
                 bmLFELPState.update(repeating: 0, count: 4)
-                vbState.update(repeating: 0, count: 12)
+                vbState.update(repeating: 0, count: 14)
                 vbEnv = 0
                 bmCompEnv = 0; bmSlowEnv = 0; bmHoldRem = 0; bmExcLP = 0
                 if pOn && !bmOn {
@@ -2163,7 +2196,7 @@ final class RenderState {
             if doVB {
                 let vbIn = mainSum + lfeRaw * 0.5
                 let sub30 = biquad(vbIn, vbCoef, vbState)
-                let subBP = biquad(sub30, vbCoef + 5, vbState + 2)
+                let subBP = lr4(sub30, vbCoef + 5, vbState + 2)
                 let aSub = abs(subBP)
                 vbEnv += (aSub > vbEnv ? vbAtk : vbRel) * (aSub - vbEnv)
                 let norm = max(vbEnv, 1e-4)
@@ -2171,8 +2204,8 @@ final class RenderState {
                 let harm2 = (2 * u * u - 1) * norm
                 let harm3 = (4 * u * u - 3) * u * norm
                 let rawH = 0.5 * harm2 + 0.5 * harm3
-                let shapedHP = lr4(rawH, vbCoef + 10, vbState + 4)
-                let shapedBP = lr4(shapedHP, vbCoef + 15, vbState + 8)
+                let shapedHP = lr4(rawH, vbCoef + 10, vbState + 6)
+                let shapedBP = lr4(shapedHP, vbCoef + 15, vbState + 10)
                 let vbRaw = Float(shapedBP) * RenderState.vbOutputGain * vbGain * g
                 vbRing[idx] = vbRaw / (1.0 + 2.5 * abs(vbRaw))
             } else {
@@ -2904,9 +2937,11 @@ final class RenderState {
             ranUpmixLast = false
         } else if direct {
             renderDirectStereo(lay, n, pm0, pmt, &ip)
+            decayPileupTamer(n: n)
             ranUpmixLast = false
         } else if orbit {
             renderOrbitTimeDomain(lay, n, pm0, pmt, &ip)
+            decayPileupTamer(n: n)
             ranUpmixLast = true    // (as before: the envelopes are only reset coming from discrete / direct)
         } else {
             if !ranUpmixLast { resetUpmixEnvelopes() }
@@ -3379,6 +3414,55 @@ final class RenderState {
 
     // MARK: Time-Domain Active Surround & Orbit (zero FFT, zero latency)
 
+    /// Source-time linked soft-knee bus tamer shared across discrete surround and multi-speaker 3D upmix.
+    @inline(__always)
+    private func stepPileupTamer(det: Float, thresh: Float, ceil: Float) -> Float {
+        if det >= pileEnv {
+            pileEnv += pileAtk * (det - pileEnv)
+            pileHoldRem = pileHoldSamples
+        } else if pileHoldRem > 0 {
+            pileHoldRem -= 1
+        } else {
+            pileEnv += pileRel * (det - pileEnv)
+        }
+        pileSlowEnv += (pileEnv > pileSlowEnv ? pileSlowAtk : pileSlowRel) * (pileEnv - pileSlowEnv)
+        let effEnv = max(pileEnv, pileSlowEnv * 0.85)
+        let gTarget: Float
+        if effEnv > thresh {
+            let excess = effEnv - thresh
+            let head = max(1e-4, ceil - thresh)
+            let targetOut = thresh + head * (excess / (excess + head))
+            gTarget = targetOut / max(effEnv, 1e-9)
+        } else {
+            gTarget = 1.0
+        }
+        pileGainSmooth += pileGainAlpha * (gTarget - pileGainSmooth)
+        return pileGainSmooth
+    }
+
+    @inline(__always)
+    private func updatePileupTelemetry(minGain: Float, n: Int) {
+        let blockGRDB: Float = minGain < 0.999 ? 20.0 * log10f(max(minGain, 1e-4)) : 0
+        if blockGRDB < pileupGainReductionDB {
+            pileupGainReductionDB = blockGRDB
+        } else {
+            let relCoef = Float(exp(-Double(n) / (0.300 * rtRate)))
+            pileupGainReductionDB = blockGRDB + relCoef * (pileupGainReductionDB - blockGRDB)
+            if pileupGainReductionDB > -0.02 && blockGRDB == 0 { pileupGainReductionDB = 0 }
+        }
+    }
+
+    @inline(__always)
+    private func decayPileupTamer(n: Int) {
+        let k = Float(exp(-Double(n) / (0.180 * rtRate)))
+        pileEnv *= k
+        pileSlowEnv *= k
+        pileHoldRem = 0
+        let gk = Float(exp(-Double(n) / (0.050 * rtRate)))
+        pileGainSmooth = 1.0 + gk * (pileGainSmooth - 1.0)
+        updatePileupTelemetry(minGain: 1.0, n: n)
+    }
+
     /// Crystal-clear time-domain Pro Logic II / Mid-Side servo upmixer:
     /// - Front speakers play untouched time-domain stereo (only ducking on strong anti-phase).
     /// - Rear/side speakers receive a center-nulled directional surround feed (`L - c·M`, `R - c·M`, or `S`)
@@ -3386,7 +3470,7 @@ final class RenderState {
     private func renderSurroundTimeDomain(_ lay: UnsafeMutablePointer<UpmixLayout>, _ n: Int,
                                           _ m0: Float, _ mt: Float, _ ip: inout Float) {
         let V = lay.pointee.count
-        guard V > 0 else { inCount += Int64(n); return }
+        guard V > 0 else { inCount += Int64(n); decayPileupTamer(n: n); return }
         let invN = 1 / Float(n)
         let atk = tdAtk, rel = tdRel, airA = tdAirAlpha
         let ring = RenderState.ringSize
@@ -3402,6 +3486,9 @@ final class RenderState {
         let panoMix = max(Float(0), min(Float(1), (stageWidth - 60) / 60))
 
         for rb in 0..<RenderState.radarBins { radarDirect[rb] *= 0.85 }
+        let vBoost = lay.pointee.vocalBoostLin
+        let activePile = V > 2 && source != .orbit && source != .noise && source != .silence
+        var minPileG: Float = 1.0
         var blockPanSum: Float = 0, blockWideSum: Float = 0, blockPeak: Float = 0
 
         for i in 0..<n {
@@ -3428,7 +3515,17 @@ final class RenderState {
             let phi = (pan + 1) * (Float.pi / 4)
             let cp = cosf(phi), sp = sinf(phi)
             let frontIdx = Int(azIndex(pan * effW))
-            let dirSig = cp * lg + sp * rg
+            let fL: Float
+            let fR: Float
+            if vBoost > 1.001 {
+                let midF = 0.5 * (lg + rg)
+                let sideF = 0.5 * (lg - rg)
+                fL = midF * vBoost + sideF
+                fR = midF * vBoost - sideF
+            } else {
+                fL = lg; fR = rg
+            }
+            let dirSig = cp * fL + sp * fR
 
             // Preset-aware LTI / attenuation-only time-domain surround matrix (zero front ducking, zero pumping):
             // - .music:    front-anchored crisp stereo wrap (0.75*L - 0.25*R, centered vocal -6 dB IN-PHASE, full 90 Hz-20 kHz highs)
@@ -3460,18 +3557,19 @@ final class RenderState {
             tdAirB += airA * (hpSB - tdAirB)
 
             let idx = Int(inCount - Int64(N)) & mask
+            let ambRL: Float
+            let ambRR: Float
             if preset == .cinema {
                 tdAirL += airA * (hpSL - tdAirL)
                 tdAirR += airA * (hpSR - tdAirR)
-                ambRearRingL[idx] = tdAirL
-                ambRearRingR[idx] = tdAirR
+                ambRL = tdAirL
+                ambRR = tdAirR
             } else {
                 // Keep 90 Hz–20 kHz highs as crisp as Stereo (clean) for Music & Balanced.
-                ambRearRingL[idx] = hpSL
-                ambRearRingR[idx] = hpSR
+                ambRL = hpSL
+                ambRR = hpSR
             }
-            ambRingL[idx] = tdAirB
-            ambRingR[idx] = tdAirB
+            let ambB = tdAirB
 
             for v in 0..<V {
                 let rearSpk = lay.pointee.isRear[v]
@@ -3480,15 +3578,50 @@ final class RenderState {
                     // Front speakers play rock-steady stereo on pairs or asymmetric fronts; symmetric
                     // multi-front arrays keep full center/side pan steering.
                     if directFrontStereo {
-                        y = lay.pointee.frontStereoL[v] * lg + lay.pointee.frontStereoR[v] * rg
+                        y = lay.pointee.frontStereoL[v] * fL + lay.pointee.frontStereoR[v] * fR
                     } else {
                         let directness = 1 - 0.5 * wideness
-                        let ste = lay.pointee.frontStereoL[v] * lg + lay.pointee.frontStereoR[v] * rg
+                        let ste = lay.pointee.frontStereoL[v] * fL + lay.pointee.frontStereoR[v] * fR
                         let panSig = lay.pointee.pan[frontIdx * mv + v] * dirSig
                         y = directness * panSig + (1 - directness) * ste
                     }
                 }
-                vring[v * ring + idx] = y
+                pileTmp[v] = y
+            }
+
+            let gPile: Float
+            if activePile {
+                let detVal: Float
+                if g > 1e-4 {
+                    let invG = 1.0 / g
+                    var sumSq: Float = 0
+                    for v in 0..<V {
+                        if lay.pointee.isRear[v] {
+                            let azV = lay.pointee.azimuth[v]
+                            let aSig = abs(azV) >= 165 ? ambB : (azV < 0 ? ambRL : ambRR)
+                            let s = lay.pointee.rearGain[v] * aSig * invG
+                            sumSq += s * s
+                        } else {
+                            let s = pileTmp[v] * invG
+                            sumSq += s * s
+                        }
+                    }
+                    detVal = (sumSq * 0.5).squareRoot()
+                } else {
+                    detVal = 0
+                }
+                gPile = stepPileupTamer(det: detVal, thresh: 0.72, ceil: 0.94)
+                if gPile < minPileG { minPileG = gPile }
+            } else {
+                gPile = 1.0
+            }
+
+            ambRearRingL[idx] = ambRL * gPile
+            ambRearRingR[idx] = ambRR * gPile
+            ambRingL[idx] = ambB * gPile
+            ambRingR[idx] = ambB * gPile
+            for v in 0..<V {
+                vring[v * ring + idx] = pileTmp[v] * gPile
             }
 
             let w = Int(inCount & Int64(N - 1))
@@ -3497,6 +3630,12 @@ final class RenderState {
             inCount += 1
             blockPanSum += pan
             blockWideSum += wideness
+        }
+
+        if activePile {
+            updatePileupTelemetry(minGain: minPileG, n: n)
+        } else {
+            decayPileupTamer(n: n)
         }
 
         let avgPan = blockPanSum * invN
@@ -3704,7 +3843,10 @@ final class RenderState {
         let kind = chKind[j]
         let az = chAzimuth[j]
         if kind == ChannelKind.speaker.rawValue {
-            return lay.pointee.pan[Int(azIndex(az)) * mv + v] * chGain[j]
+            var g = lay.pointee.pan[Int(azIndex(az)) * mv + v] * chGain[j]
+            if abs(az) < 5 { g *= lay.pointee.vocalBoostLin }
+            else if abs(az) >= 65 { g *= lay.pointee.discreteSurroundLevel }
+            return g
         } else if kind == ChannelKind.lfe.rawValue {
             // LFE to every speaker when bass management is off (120 Hz LR4 low-passed first).
             return 1.4 / Float(max(1, lay.pointee.count)).squareRoot() * chGain[j]
@@ -3712,7 +3854,9 @@ final class RenderState {
             // Heights play at their own azimuth (a top-centre channel from every speaker). No front/rear
             // mirror leak: it was lopsided on asymmetric layouts.
             if abs(az) < 1 { return chGain[j] / Float(max(1, lay.pointee.count)).squareRoot() }
-            return lay.pointee.pan[Int(azIndex(az)) * mv + v] * chGain[j]
+            var g = lay.pointee.pan[Int(azIndex(az)) * mv + v] * chGain[j]
+            if abs(az) >= 65 { g *= lay.pointee.discreteSurroundLevel }
+            return g
         }
         return 0
     }
@@ -3782,15 +3926,22 @@ final class RenderState {
         let sm = sideAPFMask
         let sd = Int(sideAPFDelay)
         let invN = 1 / Float(n)
+        let isWalk = source == .channelWalk
+        var minPileG: Float = 1.0
         for i in 0..<n {
             let g = m0 + (mt - m0) * Float(i) * invN
             let idx = Int(inCount - Int64(N)) & mask   // zero added STFT latency
+            var busPeak: Float = 0
+            var sumSq: Float = 0
             for v in 0..<V {
                 var acc: Float = 0
                 for j in 0..<countC {
                     let mg = mix[j * mv + v]
                     if mg != 0 { acc += mg * mcIn[j * maxF + i] }
                 }
+                let rawA = abs(acc)
+                if rawA > busPeak { busPeak = rawA }
+                sumSq += acc * acc
                 if lay.pointee.isRear[v] {
                     // Rear speaker: the whole feed through one all-pass (see sideAPFBuf).
                     let b = sideAPFBuf + v * RenderState.sideAPFCap
@@ -3802,13 +3953,31 @@ final class RenderState {
                     sideAPFPos[v] = Int32(p)
                     acc = wd - gs * w
                 }
-                vring[v * RenderState.ringSize + idx] = acc * g
+                pileTmp[v] = acc
+            }
+            let gp: Float
+            if isWalk {
+                gp = 1.0
+            } else {
+                let roomNorm = (sumSq * 0.5).squareRoot()
+                let det = max(busPeak, roomNorm * 0.85)
+                let gPile = stepPileupTamer(det: det, thresh: 0.65, ceil: 0.92)
+                if gPile < minPileG { minPileG = gPile }
+                gp = gPile
+            }
+            for v in 0..<V {
+                vring[v * RenderState.ringSize + idx] = pileTmp[v] * gp * g
             }
             // Keep the upmixer's history fresh so switching back is seamless.
             let w = Int(inCount & Int64(N - 1))
             inHistL[w] = mcIn[i] * g
             inHistR[w] = mcIn[maxF + i] * g
             inCount += 1
+        }
+        if isWalk {
+            decayPileupTamer(n: n)
+        } else {
+            updatePileupTelemetry(minGain: minPileG, n: n)
         }
         hopCounter = 0
     }
@@ -4237,7 +4406,8 @@ final class RenderState {
             }
             let head: Float = max(1e-4, ceiling - thresh)
             let excScale: Float = prot == 1 ? 1.35 : 1.85
-            let excA = Float(1.0 - exp(-2.0 * Double.pi * 45.0 / rtRate))
+            let excHz = max(45.0, min(72.0, bmSubsonicHz * 1.10))
+            let excA = Float(1.0 - exp(-2.0 * Double.pi * excHz / rtRate))
             let bmHoldLen = Int32((0.024 * rtRate).rounded())
             let bmCRel = Float(1.0 - exp(-1.0 / ((prot == 1 ? 0.180 : 0.220) * rtRate)))
             let slowAtk = Float(1.0 - exp(-1.0 / (0.060 * rtRate)))

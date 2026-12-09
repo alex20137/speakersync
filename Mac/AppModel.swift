@@ -1251,7 +1251,7 @@ final class AppModel: ObservableObject {
     var autoBassCeilingDB: Double? {
         guard let d = activeBassDevice, Self.isSmallBluetoothBassSpeaker(d) else { return nil }
         let trim = configs[d.uid]?.gainDB ?? 0
-        return max(-24.0, min(-6.0, -9.0 + min(0.0, trim)))
+        return max(-22.0, min(-17.5, -17.0 + min(0.0, trim) * 0.25))
     }
 
     var effectiveBassCeilingDB: Double? {
@@ -2055,7 +2055,8 @@ final class AppModel: ObservableObject {
                 if tone.on {
                     for m in good { if let f = cfgs[m.id]?.toneFilters { filters[m.id] = f } }
                 }
-                let gains = ToneMatch.levelMatchGains(good, filters: filters, sampleRate: engine.sampleRate)
+                let pairIDs = Set(good.compactMap { cfgs[$0.id]?.stereoPair == true ? $0.id : nil })
+                let gains = ToneMatch.levelMatchGains(good, filters: filters, sampleRate: engine.sampleRate, stereoPairIDs: pairIDs)
                 for (id, g) in gains { cfgs[id]?.gainDB = g }
             }
         }

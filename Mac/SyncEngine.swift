@@ -278,7 +278,7 @@ final class SyncEngine {
     private var surroundRateListener: (AudioObjectID, AudioObjectPropertyListenerBlock)?
     private var latencyListeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
     private var _lastReportedLatencyMs: [String: Double] = [:]
-    private var savedHardwareVolumes: [(dev: AudioObjectID, elem: AudioObjectPropertyElement, scalar: Float32)] = []
+    private var savedHardwareVolumes: [(dev: AudioObjectID, sel: AudioObjectPropertySelector, elem: AudioObjectPropertyElement, scalar: Float32)] = []
     private func reportedLatency(_ uid: String) -> Double? { stateLock.withLock { _lastReportedLatencyMs[uid] } }
     private func setReportedLatency(_ uid: String, _ ms: Double?) { stateLock.withLock { _lastReportedLatencyMs[uid] = ms } }
     var isRunning: Bool { procID != nil }
@@ -300,17 +300,7 @@ final class SyncEngine {
         let rate = Self.chooseRate(slots, clock: clock)
         for d in slots {
             CA.setNominalRate(d.objectID, rate)
-            for elem in [AudioObjectPropertyElement(kAudioObjectPropertyElementMain), 1, 2] {
-                var muteAddr = CA.addr(kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, elem)
-                var settable: DarwinBoolean = false
-                if AudioObjectHasProperty(d.objectID, &muteAddr),
-                   AudioObjectIsPropertySettable(d.objectID, &muteAddr, &settable) == noErr,
-                   settable.boolValue,
-                   CA.value(d.objectID, muteAddr, UInt32(0)) != 0 {
-                    let err = CA.set(d.objectID, muteAddr, UInt32(0))
-                    Self.log.notice("unmuted hardware-muted subdevice \(d.name, privacy: .public) elem \(elem) (err \(err))")
-                }
-            }
+            unmuteSubdevice(d)
         }
         var surroundDevice: AudioObjectID?
         if case .device(let uid) = capture, let sdev = CA.device(forUID: uid) {
@@ -680,27 +670,65 @@ final class SyncEngine {
         restoreHardwareVolumes()
     }
 
+    private func unmuteSubdevice(_ d: AudioDeviceInfo) {
+        for elem in [AudioObjectPropertyElement(kAudioObjectPropertyElementMain), 1, 2] {
+            var muteAddr = CA.addr(kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, elem)
+            var settable: DarwinBoolean = false
+            if AudioObjectHasProperty(d.objectID, &muteAddr),
+               AudioObjectIsPropertySettable(d.objectID, &muteAddr, &settable) == noErr,
+               settable.boolValue,
+               CA.value(d.objectID, muteAddr, UInt32(0)) != 0 {
+                let err = CA.set(d.objectID, muteAddr, UInt32(0))
+                Self.log.notice("unmuted hardware-muted subdevice \(d.name, privacy: .public) elem \(elem) (err \(err))")
+            }
+        }
+    }
+
     private func maximizeHardwareVolumes(_ slots: [AudioDeviceInfo]) {
-        var raised: [(dev: AudioObjectID, elem: AudioObjectPropertyElement, scalar: Float32)] = []
+        var raised: [(dev: AudioObjectID, sel: AudioObjectPropertySelector, elem: AudioObjectPropertyElement, scalar: Float32)] = []
+        let mainElem = AudioObjectPropertyElement(kAudioObjectPropertyElementMain)
         for d in slots {
-            for elem in [AudioObjectPropertyElement(kAudioObjectPropertyElementMain), 1, 2] {
+            unmuteSubdevice(d)
+            var foundScalar = false
+            for elem in [mainElem, 1, 2] {
                 var volAddr = CA.addr(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, elem)
                 var settable: DarwinBoolean = false
                 guard AudioObjectHasProperty(d.objectID, &volAddr),
                       AudioObjectIsPropertySettable(d.objectID, &volAddr, &settable) == noErr,
                       settable.boolValue else { continue }
+                foundScalar = true
                 let cur = CA.value(d.objectID, volAddr, Float32(1.0))
                 if cur < 0.99 {
                     let err = CA.set(d.objectID, volAddr, Float32(1.0))
                     if err == noErr {
-                        raised.append((d.objectID, elem, cur))
+                        raised.append((d.objectID, kAudioDevicePropertyVolumeScalar, elem, cur))
                         Self.log.notice("raised subdevice \(d.name, privacy: .public) elem \(elem) hardware volume \(cur, format: .fixed(precision: 3)) -> 1.000")
+                    }
+                }
+            }
+            if !foundScalar {
+                var vmAddr = CA.addr(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioObjectPropertyScopeOutput, mainElem)
+                var settable: DarwinBoolean = false
+                if AudioObjectHasProperty(d.objectID, &vmAddr),
+                   AudioObjectIsPropertySettable(d.objectID, &vmAddr, &settable) == noErr,
+                   settable.boolValue {
+                    let cur = CA.value(d.objectID, vmAddr, Float32(1.0))
+                    if cur < 0.99 {
+                        let err = CA.set(d.objectID, vmAddr, Float32(1.0))
+                        if err == noErr {
+                            raised.append((d.objectID, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, mainElem, cur))
+                            Self.log.notice("raised subdevice \(d.name, privacy: .public) virtual main volume \(cur, format: .fixed(precision: 3)) -> 1.000")
+                        }
                     }
                 }
             }
         }
         if !raised.isEmpty {
-            stateLock.withLock { savedHardwareVolumes.append(contentsOf: raised) }
+            stateLock.withLock {
+                for entry in raised where !savedHardwareVolumes.contains(where: { $0.dev == entry.dev && $0.sel == entry.sel && $0.elem == entry.elem }) {
+                    savedHardwareVolumes.append(entry)
+                }
+            }
         }
     }
 
@@ -710,8 +738,8 @@ final class SyncEngine {
             savedHardwareVolumes.removeAll()
             return copy
         }
-        for (dev, elem, scalar) in entries {
-            var volAddr = CA.addr(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, elem)
+        for (dev, sel, elem, scalar) in entries {
+            var volAddr = CA.addr(sel, kAudioObjectPropertyScopeOutput, elem)
             var settable: DarwinBoolean = false
             guard AudioObjectHasProperty(dev, &volAddr),
                   AudioObjectIsPropertySettable(dev, &volAddr, &settable) == noErr,
@@ -725,8 +753,10 @@ final class SyncEngine {
     /// it would shift every later chirp and sweep one slot early while the analyzer expects the plan.
     @discardableResult
     func startCalibration(_ plan: CalibrationPlan, slotGainDB: [String: Double] = [:]) -> Bool {
-        let order = plan.slotIDs.compactMap { id in slots.firstIndex { $0.uid == id } }
+        let currentSlots = slots
+        let order = plan.slotIDs.compactMap { id in currentSlots.firstIndex { $0.uid == id } }
         guard order.count == plan.slotIDs.count else { return false }
+        maximizeHardwareVolumes(currentSlots)
         var bySlot: [Int: Double] = [:]
         for (id, slotIdx) in zip(plan.slotIDs, order) {
             if let db = slotGainDB[id] { bySlot[slotIdx] = db }

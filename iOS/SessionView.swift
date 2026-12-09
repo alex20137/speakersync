@@ -793,6 +793,19 @@ struct SoundFieldControls: View {
                 .pickerStyle(.segmented)
                 row("Stage width", "\(Int(local.stageWidth))°", value: \.stageWidth, range: 20...150)
                 row("Surround", "\(Int(local.surroundLevel * 100))%", value: \.surroundLevel, range: 0...2.0)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text("Vocal clarity")
+                        Spacer()
+                        let vb = local.vocalBoostDB ?? 0
+                        Text(vb < 0.05 ? "Off" : String(format: "+%.1f dB", vb))
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    Slider(value: Binding(
+                        get: { local.vocalBoostDB ?? 0 },
+                        set: { local.vocalBoostDB = $0 < 0.05 ? nil : ($0 * 2).rounded() / 2; push() }
+                    ), in: 0...6, step: 0.5) { editing = $0 }
+                }
                 row("Rear steering", "\(Int(local.rearSteering * 100))%", value: \.rearSteering, range: 0...1)
                 row("Rear delay", "\(Int(local.rearDelayMs)) ms", value: \.rearDelayMs, range: 0...30)
             }
